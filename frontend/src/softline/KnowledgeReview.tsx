@@ -28,10 +28,18 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const [conflictDetail, setConflictDetail] = useState('');
   const [entriesStale, setEntriesStale] = useState(false);
   const [refreshError, setRefreshError] = useState('');
+  const [acceptedSave, setAcceptedSave] = useState<{ eventId: string; answer: string } | null>(null);
+  const [saveFailure, setSaveFailure] = useState<{ eventId: string; answer: string; detail: string }>();
   const deciding = useRef(false);
+  const saving = useRef(false);
   const refreshSequence = useRef(0);
   const context = review?.eventId === eventId ? review?.context : undefined;
   const decisionsLocked = busy || entriesStale;
+  const acceptedHere = Boolean(
+    eventId && acceptedSave?.eventId === eventId && acceptedSave.answer === answer,
+  );
+  const saveError = saveFailure && saveFailure.eventId === eventId && saveFailure.answer === answer
+    ? saveFailure.detail : '';
 
   async function refresh() {
     const sequence = ++refreshSequence.current;
@@ -72,15 +80,23 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!eventId || !context || busy) return;
+    if (!eventId || !context || busy || saving.current) return;
+    const submitted = answer;
+    if (acceptedSave?.eventId === eventId && acceptedSave.answer === submitted) return;
+    saving.current = true;
     setBusy(true);
     setError('');
+    setSaveFailure(undefined);
+    let posted = false;
     try {
-      await api(prefix + '/drafts', { event_id: eventId, answer });
+      await api(prefix + '/drafts', { event_id: eventId, answer: submitted });
+      posted = true;
+      setAcceptedSave({ eventId, answer: submitted });
       await refresh();
     } catch (problem) {
-      setError(errorText(problem));
+      if (!posted) setSaveFailure({ eventId, answer: submitted, detail: errorText(problem) });
     } finally {
+      saving.current = false;
       setBusy(false);
     }
   }
@@ -130,7 +146,9 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
           readOnly={!context.editable} value={answer} onChange={event => setAnswer(event.target.value)} />
       </label>
       <p><a href={context.source_url} target="_blank" rel="noreferrer">Официальная справка Softline</a></p>
-      <button type="submit" disabled={busy}>Сохранить черновик ответа</button>
+      {acceptedHere && <p role="status">Сервер подтвердил сохранение ответа.</p>}
+      {saveError && <p role="alert">{saveError}</p>}
+      <button type="submit" disabled={busy || acceptedHere}>Сохранить черновик ответа</button>
     </form>}
     {records.map(entry => <article key={entry.revision} className="sl-selection">
       <h3>{entry.record.title}</h3>
