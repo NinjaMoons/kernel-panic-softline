@@ -6,21 +6,34 @@ type Props = {
   sessionId: string;
   status: MemoryStatus;
   disabled: boolean;
+  automatic: boolean;
   onUpdate: (status: MemoryStatus) => void;
   onRefresh: () => void;
 };
 
-export function SessionFinishControls({ sessionId, status, disabled, onUpdate, onRefresh }: Props) {
+export function SessionFinishControls({ sessionId, status, disabled, automatic, onUpdate, onRefresh }: Props) {
   const [submitted, setSubmitted] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const active = useRef(false);
   const sending = useRef(false);
+  const checks = useRef(0);
 
   useEffect(() => {
     active.current = true;
     return () => { active.current = false; };
   }, []);
+
+  useEffect(() => {
+    if (!automatic || disabled || !(submitted || status.state === 'running')
+      || status.state === 'done' || status.state === 'failed' || checks.current >= 12) return;
+    const timer = window.setInterval(() => {
+      checks.current += 1;
+      onRefresh();
+      if (checks.current >= 12) window.clearInterval(timer);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [automatic, disabled, onRefresh, status.state, submitted]);
 
   if (status.state === 'done' || status.state === 'failed') return null;
 

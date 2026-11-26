@@ -1,5 +1,6 @@
 """Contest profile of the unified application, backed by a read-only local index."""
 
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import sqlite3
@@ -64,10 +65,6 @@ def contest_profile(root: Path):
     path = Path(os.getenv("IK5_SOFTLINE_INDEX") or root / "data" / "softline" / "index.sqlite3")
     snapshot_dir = os.getenv("IK5_SOFTLINE_SNAPSHOT_DIR")
     dist = root / "frontend" / "dist"
-    app = FastAPI(title="KERNEL PANIC · Подбор ПО", docs_url=None, redoc_url=None, openapi_url=None)
-    hosts = ["127.0.0.1", "localhost", "testserver"]
-    hosts.extend(host.strip() for host in os.getenv("IK5_SOFTLINE_HOSTS", "").split(",") if host.strip())
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     planner = local_planner()
     published_hints = None
     if hint_path := os.getenv("IK5_SOFTLINE_QUESTION_HINTS_FILE"):
@@ -77,6 +74,9 @@ def contest_profile(root: Path):
     journal_enabled = os.getenv("IK5_SOFTLINE_JOURNAL", "0") == "1"
     knowledge_enabled = os.getenv("IK5_SOFTLINE_KNOWLEDGE", "0") == "1"
     memory_enabled = os.getenv("IK5_SOFTLINE_SESSION_MEMORY", "0") == "1"
+    worker_seconds = int(os.getenv("IK5_SOFTLINE_SESSION_WORKER_SECONDS", "0"))
+    if worker_seconds < 0 or (worker_seconds and not memory_enabled):
+        raise ValueError("Softline session worker requires session memory and a positive interval or zero to disable")
     if memory_enabled and not journal_enabled:
         raise ValueError("Softline session memory requires the protected journal")
     if knowledge_enabled and not (quote_enabled and journal_enabled):
@@ -87,6 +87,19 @@ def contest_profile(root: Path):
         journal_path = Path(os.getenv("IK5_SOFTLINE_JOURNAL_DB") or root / "data" / "softline" / "journal.sqlite3")
         idle = int(os.getenv("IK5_SOFTLINE_SESSION_IDLE_SECONDS", "120")) if memory_enabled else None
         journal = ConsultationJournal(journal_path, memory_idle_seconds=idle)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if worker_seconds:
+            async with journal.memory.background_worker(worker_seconds):
+                yield
+        else:
+            yield
+
+    app = FastAPI(title="KERNEL PANIC · Подбор ПО", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    hosts = ["127.0.0.1", "localhost", "testserver"]
+    hosts.extend(host.strip() for host in os.getenv("IK5_SOFTLINE_HOSTS", "").split(",") if host.strip())
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     knowledge = None
     if knowledge_enabled:
         from .feedback import FeedbackKnowledge, feedback_router
@@ -178,6 +191,8 @@ def contest_profile(root: Path):
                     "knowledge": knowledge_enabled}
         if memory_enabled:
             features["session_memory"] = True
+        if worker_seconds:
+            features["session_memory_worker"] = True
         if published_hints is not None:
             hint_lookup = published_hints.get()
             features["question_hints"] = hint_lookup is not None and hint_lookup.catalog_revision == manifest["revision"]

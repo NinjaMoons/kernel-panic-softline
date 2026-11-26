@@ -1,9 +1,12 @@
 """Bounded idle summaries in the protected Softline journal database."""
 
 import argparse
+import asyncio
 from collections import Counter
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
@@ -17,6 +20,7 @@ _MAX_TURNS = 40
 _LEASE_SECONDS = 30
 _RETRY_SECONDS = 30
 _SUMMARY_VERSION = 1
+_LOGGER = logging.getLogger(__name__)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS softline_session_memory (
     owner_hash TEXT NOT NULL,
@@ -224,6 +228,29 @@ class SessionMemory:
                 pass
             stats[self._finish(job, summary, first_at)] += 1
         return stats
+
+    @asynccontextmanager
+    async def background_worker(self, interval: int):
+        """Process bounded batches in a thread while the app is running."""
+        stop = asyncio.Event()
+
+        async def run():
+            while not stop.is_set():
+                try:
+                    await asyncio.to_thread(self.drain)
+                except sqlite3.Error as error:
+                    _LOGGER.warning("Softline summary worker database error (%s)", type(error).__name__)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
+                except TimeoutError:
+                    continue
+
+        task = asyncio.create_task(run())
+        try:
+            yield
+        finally:
+            stop.set()
+            await task
 
 
 def main():

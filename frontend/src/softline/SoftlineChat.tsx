@@ -205,6 +205,7 @@ export function SoftlineChat() {
   const [error, setError] = useState('');
   const [journalEnabled, setJournalEnabled] = useState(false);
   const [sessionMemoryEnabled, setSessionMemoryEnabled] = useState(false);
+  const [sessionMemoryWorker, setSessionMemoryWorker] = useState(false);
   const [quoteEnabled, setQuoteEnabled] = useState(false);
   const [quoteReceiptId, setQuoteReceiptId] = useState(readStoredQuoteRequestId);
   const [quoteLinkEpoch, setQuoteLinkEpoch] = useState(0);
@@ -221,10 +222,11 @@ export function SoftlineChat() {
   sessionMemoryEnabledRef.current = sessionMemoryEnabled;
 
   useEffect(() => {
-    void api<{ features?: { journal?: boolean; session_memory?: boolean; quote?: boolean } }>('/api/health')
+    void api<{ features?: { journal?: boolean; session_memory?: boolean; session_memory_worker?: boolean; quote?: boolean } }>('/api/health')
       .then(health => {
         setJournalEnabled(health.features?.journal === true);
         setSessionMemoryEnabled(health.features?.session_memory === true);
+        setSessionMemoryWorker(health.features?.session_memory_worker === true);
         setQuoteEnabled(health.features?.quote === true);
       })
       .catch(() => {});
@@ -500,6 +502,7 @@ export function SoftlineChat() {
         sessionId={memorySession.id}
         status={memory}
         disabled={busy || dialogueErased}
+        automatic={sessionMemoryWorker}
         onUpdate={next => {
           if (epoch.current === memorySession.epoch && sessionId.current === memorySession.id) setMemory(next);
         }}
