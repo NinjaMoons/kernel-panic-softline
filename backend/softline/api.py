@@ -64,16 +64,27 @@ def contest_profile(root: Path):
     hosts.extend(host.strip() for host in os.getenv("IK5_SOFTLINE_HOSTS", "").split(",") if host.strip())
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     planner = local_planner()
+    hint_lookup = None
+    if hint_path := os.getenv("IK5_SOFTLINE_QUESTION_HINTS_FILE"):
+        from .enrichment_lookup import QuestionLookup
+        try:
+            hint_lookup = QuestionLookup.from_path(hint_path)
+        except (OSError, ValueError):
+            pass
     quote_enabled = os.getenv("IK5_SOFTLINE_QUOTE", "0") == "1"
     journal_enabled = os.getenv("IK5_SOFTLINE_JOURNAL", "0") == "1"
     knowledge_enabled = os.getenv("IK5_SOFTLINE_KNOWLEDGE", "0") == "1"
+    memory_enabled = os.getenv("IK5_SOFTLINE_SESSION_MEMORY", "0") == "1"
+    if memory_enabled and not journal_enabled:
+        raise ValueError("Softline session memory requires the protected journal")
     if knowledge_enabled and not (quote_enabled and journal_enabled):
         raise ValueError("Softline knowledge feedback requires the protected manager screen and journal")
     access = Access("protected", os.getenv("IK5_MANAGER_PASSWORD", "")) if quote_enabled or journal_enabled else None
     journal = None
     if journal_enabled:
         journal_path = Path(os.getenv("IK5_SOFTLINE_JOURNAL_DB") or root / "data" / "softline" / "journal.sqlite3")
-        journal = ConsultationJournal(journal_path)
+        idle = int(os.getenv("IK5_SOFTLINE_SESSION_IDLE_SECONDS", "120")) if memory_enabled else None
+        journal = ConsultationJournal(journal_path, memory_idle_seconds=idle)
     knowledge = None
     if knowledge_enabled:
         from .feedback import FeedbackKnowledge, feedback_router
@@ -125,6 +136,12 @@ def contest_profile(root: Path):
             response.headers["Cache-Control"] = "no-store"
             return {"deleted": journal.erase_session(journal_owner(request), session_id)}
 
+        if journal.memory is not None:
+            @app.get("/api/softline/journal/sessions/{session_id}/memory")
+            def session_memory_status(session_id: UUID, request: Request, response: Response):
+                response.headers["Cache-Control"] = "no-store"
+                return journal.memory.status(journal_owner(request), session_id)
+
         if quote_enabled:
             @app.get("/api/softline/journal/manager/recent", dependencies=[Depends(access.require_manager)])
             def recent_events(response: Response):
@@ -142,9 +159,13 @@ def contest_profile(root: Path):
         manifest = open_catalog(snapshot).manifest()
         if snapshot:
             manifest["published_at"] = snapshot.published_at
-        return {"status": "ok", "profile": "softline", "catalog": manifest,
-                "features": {"quote": quote_enabled, "model": planner is not None, "journal": journal_enabled,
-                             "knowledge": knowledge_enabled}}
+        features = {"quote": quote_enabled, "model": planner is not None, "journal": journal_enabled,
+                    "knowledge": knowledge_enabled}
+        if memory_enabled:
+            features["session_memory"] = True
+        if hint_path:
+            features["question_hints"] = hint_lookup is not None
+        return {"status": "ok", "profile": "softline", "catalog": manifest, "features": features}
 
     @app.get("/api/softline/search")
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
@@ -162,12 +183,15 @@ def contest_profile(root: Path):
             result = knowledge.answer(body.message) if knowledge and not body.selected_offer_id else None
             planning = {}
             knowledge_lookup = result is not None
+            used_hint = False
             if knowledge_lookup:
                 measured = None
                 result["state"] = _state(body.state)
             else:
                 measured = TimedCatalog(catalog())
                 result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
+                if hint_lookup and (enriched := hint_lookup.answer(measured, body.message, result)):
+                    result, used_hint = enriched, True
                 if planner is not None:
                     result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
         except (HTTPException, sqlite3.Error):
@@ -177,8 +201,11 @@ def contest_profile(root: Path):
                 except (JournalConflict, sqlite3.Error):
                     pass
             raise
+        mode = "reviewed_knowledge" if knowledge_lookup else "catalog_rules"
+        if used_hint:
+            mode = "question_hint"
         result["telemetry"] = {
-            "mode": "reviewed_knowledge" if knowledge_lookup else "catalog_rules",
+            "mode": mode,
             "retrieval_calls": measured.calls if measured else 0,
             "retrieval_ms": round(measured.ms, 3) if measured else 0,
             "elapsed_ms": elapsed_ms(started),
