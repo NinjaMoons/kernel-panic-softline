@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from .knowledge import store_policy
+from .license_facts import license_lifecycle
 
 
 Offer = dict[str, Any]
@@ -28,6 +29,23 @@ WORD = re.compile(r"[a-zа-яё0-9]+", re.I)
 COUNT = re.compile(r"\b(\d{1,6})\s*(?:сотрудник\w*|пользовател\w*|рабоч\w*\s+мест\w*)\b")
 NEGATED_COUNT = re.compile(r"\b(?:не|без)\s+(?:на\s+)?" + COUNT.pattern)
 COUNT_QUESTION = "Уточните, на сколько пользователей или рабочих мест нужна лицензия."
+LICENSE_QUESTION = "Уточните, нужна первичная лицензия или продление действующей."
+LICENSE_LABELS = {"new": "первичная лицензия", "renewal": "продление лицензии"}
+LICENSE_SEARCH_HINTS = {"new": "полная версия", "renewal": "продление"}
+EXISTING_LICENSE_CONTEXT = re.compile(
+    r"\bу (?:меня|нас)\s+(?:уже\s+)?есть\s+"
+    r"(?:(?:действующ\w*|существующ\w*)\s+)?лицензи\w*(?:\s+на этот продукт)?\b"
+)
+LICENSE_REQUESTS = {
+    "new": re.compile(
+        r"\b(?:(?:нов\w*|первичн\w*|перв(?:ая|ую|ой))\s+(?:базов\w*\s+)?лицензи\w*"
+        r"|первичн\w*\s+(?:покупк\w*|приобретен\w*)|впервые|в первый раз)\b"
+    ),
+    "renewal": re.compile(
+        r"\b(?:продлени\w*|продлит(?:ь|е)|продлева\w*)"
+        r"(?:\s+(?:(?:действующ\w*|текущ\w*|существующ\w*)\s+)?(?:лицензи\w*|подписк\w*))?\b"
+    ),
+}
 _OS_VERSION = r"\d{1,2}(?:\.\d{1,2}){0,2}"
 PLATFORM = re.compile(
     r"\b(?:windows(?:\s+(?:server(?:\s+20\d{2})?|\d{1,2}))?|"
@@ -50,7 +68,7 @@ NOISE = re.compile(
     r"\b(?:а|и|у|есть|ли|для|на|по|из|в|к|он|она|его|него|это|этого|этот|мне|мы|нам|"
     r"что[- ]нибудь|кое[- ]что|что|теперь|про|об|о|когда|подробнее|пожалуйста|подскаж\w*|"
     r"покаж\w*|расскаж\w*|найд\w*|ищ\w*|посовет\w*|подбер\w*|подобр\w*|"
-    r"интересу\w*|хоч\w*|нуж\w*|сколько|стоит|куп\w*|какие|какая|какой|"
+    r"интересу\w*|хоч\w*|нуж\w*|сколько|стоит|куп\w*|покуп\w*|какие|какая|какой|"
     r"цен[аыуе]|стоимост\w*|налич\w*|продукт\w*|решени\w*|программ\w*|"
     r"лицензи\w*|верси\w*|редакци\w*|артикул\w*|тип|вариант\w*|"
     r"позиц(?:ия|ии|ию|ий)|именно|"
@@ -182,6 +200,7 @@ def _attrs(offer: Mapping[str, Any]) -> dict[str, str]:
 def _view(offer: Mapping[str, Any]) -> Offer:
     price = offer.get("price")
     available = offer.get("available")
+    license_type = license_lifecycle(offer)
     if isinstance(available, str) and available in {"true", "false"}:
         available = available == "true"
     return {
@@ -197,6 +216,10 @@ def _view(offer: Mapping[str, Any]) -> Offer:
         "price": _short(str(price), 40) if price is not None else None,
         "currency": _short(offer.get("currency"), 12) or None,
         "available": available if isinstance(available, bool) else None,
+        "license_evidence": (
+            {"kind": license_type.kind, "locator": license_type.locator, "value": _fact(license_type.value, 250)}
+            if license_type.kind in LICENSE_LABELS else None
+        ),
     }
 
 
@@ -209,6 +232,7 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "query": _short(raw.get("query"), 320),
         "requirements": _short(raw.get("requirements"), 700),
         "clarification": _short(raw.get("clarification"), 24),
+        "license_kind": raw.get("license_kind") if raw.get("license_kind") in ("new", "renewal") else None,
         "candidate_ids": [value for i in ids[:MAX_CANDIDATES] if (value := _short(i, 128))],
         "selected_offer_id": None,
     }
@@ -292,7 +316,11 @@ def _named_platform_product(row: Offer, query: str) -> bool:
     name = _clean(row["name"])
     if PLATFORM_REQUIREMENT.search(name):
         return False
-    titles = _words(name + " " + str(row.get("vendor") or "")).split()
+    return _matches_title(row, query)
+
+
+def _matches_title(row: Offer, query: str) -> bool:
+    titles = _words(" ".join(_short(row.get(field)) for field in ("name", "vendor"))).split()
     return all(
         any(word == term or (len(term) >= 3 and word.startswith(term)) for word in titles)
         for term in query.split()
@@ -371,9 +399,9 @@ def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[
 
 def _discovery_update(text: str, previous: str) -> str | None:
     """Replace superseded fields only when the whole turn is a constraint update."""
-    remaining = text
-    updated = previous
-    changed = False
+    remaining, license_kind = _license_request(text)
+    changed = license_kind in LICENSE_LABELS
+    updated = _license_request(previous)[0] if changed else previous
     for pattern, old_clause in DISCOVERY_CONSTRAINTS:
         if pattern.search(text):
             remaining = pattern.sub(" ", remaining)
@@ -388,6 +416,26 @@ def _unclear_count(text: str) -> bool:
     return len(set(COUNT.findall(text))) > 1 or NEGATED_COUNT.search(text) is not None
 
 
+def _license_request(text: str) -> tuple[str, str | None]:
+    requested = set()
+    excluded = set()
+    for kind, pattern in LICENSE_REQUESTS.items():
+        negated = re.compile(
+            r"\b(?:не|без)\s+(?:(?:нужн\w*|хоч\w*|надо|рассматрива\w*)\s+)?" + pattern.pattern
+            + "|" + pattern.pattern + r"\s+не\s+(?:нужн\w*|подход\w*)\b"
+        )
+        if negated.search(text):
+            excluded.add(kind)
+            text = negated.sub(" ", text)
+        if pattern.search(text):
+            requested.add(kind)
+            text = re.sub(r"\b(?:(?:только|именно)\s+)?" + pattern.pattern, " ", text)
+    if requested & excluded or len(requested) > 1 or (excluded and not requested):
+        return text, "ambiguous"
+    kind = next(iter(requested), None)
+    return EXISTING_LICENSE_CONTEXT.sub(" ", text) if kind else text, kind
+
+
 def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
     previous = state["requirements"]
     requirements = (previous + " " + message).strip()[-700:]
@@ -396,10 +444,15 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     if _unclear_count(normalized):
         state["clarification"] = "scope"
         return _result(COUNT_QUESTION, state, "B", "clarify")
+    search_text, requested_license = _license_request(normalized)
+    if requested_license == "ambiguous":
+        state["clarification"] = "scope"
+        return _result(LICENSE_QUESTION, state, "B", "clarify")
+    state["license_kind"] = requested_license
     topics = [(pattern, aliases) for pattern, aliases in TOPICS if pattern.search(normalized)]
     if ANTIVIRUS.search(normalized):
         topics = [(pattern, aliases) for pattern, aliases in topics if pattern is not PROTECTION]
-    query = _query(requirements)
+    query = _query(search_text)
     if not topics and len(query.split()) < 2:
         state["clarification"] = "goal"
         return _result("Какую задачу должно решить ПО? Например, защитить почту или организовать резервное копирование.", state, "B", "clarify")
@@ -422,6 +475,8 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     direct_purposes = [pattern for pattern in (ANTIVIRUS, DOCUMENTS, BACKUP) if pattern.search(normalized)]
 
     def eligible(row: Offer) -> bool:
+        if requested_license and license_lifecycle(row).kind != requested_license:
+            return False
         if software_only:
             kind = _clean(str(_attrs(row).get("Тип продукта", "")))
             category = _clean(str(row.get("category_path") or row.get("category") or ""))
@@ -470,6 +525,8 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     answer = f"Нашёл варианты для проверки ({len(selected)}). Откройте карточки и выберите вариант для уточнения."
     if count:
         answer += " Число лицензий и применимость к вашему масштабу нужно сверить по условиям выбранной позиции."
+    if requested_license:
+        answer += f" Тип по каталогу — {LICENSE_LABELS[requested_license]}."
     return _result(answer, state, "B", "results", selected)
 
 
@@ -563,6 +620,7 @@ def consult(
         explicit_scope = (
             re.match(r"^(?:для|под|на|только|не|без)\b", follow_up)
             or COUNT.search(follow_up) or BUDGET.search(follow_up)
+            or _license_request(follow_up)[1] in LICENSE_LABELS
         )
         if (change and explicit_scope) or (not change and not current["selected_offer_id"] and (
             explicit_scope or current["clarification"]
@@ -580,14 +638,16 @@ def consult(
     exact_selection = _short(selected_offer_id, 128)
     if exact_selection and exact_selection not in current["candidate_ids"]:
         return _result("Выберите один из вариантов текущей подборки.", current, "C", "clarify")
-    query = _query(text, named_product=True)
+    search_text, requested_license = _license_request(text)
+    query = _query(search_text, named_product=True)
     if product_hint and _clean(product_hint) in text:
         query = _clean(product_hint)
     count = COUNT.search(text)
     budget = BUDGET.search(text)
     required_platforms = PLATFORM_REQUIREMENT.findall(text)
-    if (count or budget) and not query and current["path"] == "A":
+    if (count or budget or requested_license) and not query and current["path"] == "A":
         query = current["query"]
+        requested_license = requested_license or current["license_kind"]
     exclude_cal = bool(NO_CAL.search(text) or NO_CAL.search(query))
     if exclude_cal:
         query = _words(NO_CAL.sub(" ", query))
@@ -595,7 +655,7 @@ def consult(
     facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
     previous_id = exact_selection or current["selected_offer_id"]
-    context_question = (facts or "подробнее" in text) and not query
+    context_question = (facts or "подробнее" in text) and not query and not requested_license
     change_subject = re.search(r"\b(?:теперь|другой продукт)\b", text) and query
     if previous_id and (exact_selection or context_question) and not domestic_analogue and not change_subject:
         selected = catalog.get(previous_id)
@@ -608,10 +668,11 @@ def consult(
     topics = any(pattern.search(text) for pattern, _ in TOPICS)
     strict_item = requires_exact_item(text)
     if not strict_item:
-        if current["path"] == "B" and (current["clarification"] or domestic_analogue):
-            return _discover(catalog, text, current)
-        if (topics and DISCOVERY.search(text)) or (DISCOVERY.search(text) and not query):
-            return _discover(catalog, text, _state(None))
+        if not requested_license or not query:
+            if current["path"] == "B" and (current["clarification"] or domestic_analogue):
+                return _discover(catalog, text, current)
+            if DISCOVERY.search(text) and (topics or not query):
+                return _discover(catalog, text, _state(None))
         generic_query = GENERIC_NEED.sub(" ", query)
         for pattern, _ in TOPICS:
             generic_query = pattern.sub(" ", generic_query)
@@ -619,15 +680,26 @@ def consult(
             return _discover(catalog, text, _state(None))
     if _unclear_count(text):
         return _result(COUNT_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
-    rows, relaxed = _known(catalog, message, query, limit=32 if exclude_cal else MAX_CANDIDATES)
+    if requested_license == "ambiguous":
+        return _result(LICENSE_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
+    lookup_limit = 32 if exclude_cal or requested_license else MAX_CANDIDATES
+    rows, relaxed = _known(catalog, message, query, limit=lookup_limit)
     if relaxed and strict_item:
         rows = []
+    if requested_license and query and not strict_item and not relaxed and not any(
+        license_lifecycle(row).kind == requested_license for row in rows
+    ):
+        # Exact-name FTS can stop at a base SKU and omit named sibling variants.
+        # The one targeted query still requires the same product identity.
+        focused = catalog.search(f"{query} {LICENSE_SEARCH_HINTS[requested_license]}", limit=lookup_limit)
+        rows = [row for row in focused if _matches_title(row, query)
+                and license_lifecycle(row).kind == requested_license] or rows
     if not rows:
-        if not strict_item and (DISCOVERY.search(text) or topics):
+        if not strict_item and not requested_license and (DISCOVERY.search(text) or topics):
             return _discover(catalog, text, _state(None))
         return _result(
             "Точного варианта в каталоге не найдено. Уточните название, артикул или задачу.",
-            _state({"path": "A", "query": remembered_query}), "A", "clarify",
+            _state({"path": "A", "query": remembered_query, "license_kind": requested_license}), "A", "clarify",
         )
     count_confirmed = False
     if required_platforms and re.search(r"\b(?:не|без)\s+(?:для|под|на)\s+" + PLATFORM.pattern, text):
@@ -636,12 +708,12 @@ def consult(
             _state({"path": "A", "query": query}), "A", "clarify",
         )
     if count and query and not relaxed:
-        focused = catalog.search(f"{query} {count[1]}", limit=MAX_CANDIDATES)
+        focused = catalog.search(f"{query} {count[1]}", limit=lookup_limit)
         combined = {row["offer_id"]: row for row in (*focused, *rows)}
         fitted = [row for row in combined.values() if _fits_user_count(row, int(count[1]))]
         if fitted:
             count_confirmed = True
-            rows = fitted[:MAX_CANDIDATES]
+            rows = fitted[:lookup_limit]
     if required_platforms:
         compatible = any if "или" in text else all
         rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
@@ -649,6 +721,14 @@ def consult(
         rows = [row for row in rows if _within_budget(row, budget, count[1] if count else None)]
     if exclude_cal:
         rows = [row for row in rows if not CLIENT_LICENSE.search(_clean(row["name"]))]
+    if requested_license and rows:
+        rows = [row for row in rows if license_lifecycle(row).kind == requested_license]
+        if not rows:
+            return _result(
+                f"Для запроса не нашёл подтверждённый тип «{LICENSE_LABELS[requested_license]}». "
+                "Уточните артикул или редакцию.",
+                _state({"path": "A", "query": remembered_query, "license_kind": requested_license}), "A", "unknown",
+            )
     if not ADD_ON.search(query):
         primary = [row for row in rows if not ADD_ON.search(_clean(row["name"]))]
         if primary:
@@ -660,7 +740,8 @@ def consult(
             "Уточните версию ОС, валюту или порядок расчёта лицензии.",
             _state({"path": "A", "query": remembered_query}), "A", "unknown",
         )
-    current = _state({"path": "A", "query": remembered_query, "candidate_ids": [row["offer_id"] for row in rows]})
+    current = _state({"path": "A", "query": remembered_query, "license_kind": requested_license,
+                      "candidate_ids": [row["offer_id"] for row in rows]})
     if relaxed:
         return _result(
             "Запрошенную редакцию подтвердить не удалось. Показываю позиции из найденного семейства. "
@@ -679,5 +760,7 @@ def consult(
     answer = f"Найдено позиций в каталоге — {len(rows)}."
     if count:
         answer += f" Эти варианты подтверждают лицензию на {count[1]} пользователей либо больший лимит."
+    if requested_license:
+        answer += f" Тип по каталогу — {LICENSE_LABELS[requested_license]}."
     answer += " Выберите позицию, если нужно уточнить редакцию и условия лицензии."
     return _result(answer, current, "A", "results", rows)
