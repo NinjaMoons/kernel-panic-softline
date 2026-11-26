@@ -75,6 +75,9 @@ def main():
     with TemporaryDirectory(prefix="ik5-softline-staging-") as directory:
         index = Path(directory) / "synthetic.sqlite3"
         build_index(index, OFFERS, revision=REVISION)
+        for key in tuple(os.environ):
+            if key.startswith("IK5_") and key != "IK5_SMOKE_CHANNEL":
+                del os.environ[key]
         os.environ.update(
             IK5_APP_PROFILE="softline", IK5_ENABLE_LLM="0", IK5_ACCESS_MODE="local",
             IK5_SOFTLINE_INDEX=str(index),
