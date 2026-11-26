@@ -16,6 +16,23 @@ _DESIGN = re.compile(r"\b(?:проектир\w*|моделир\w*|черт\w*|с
 _CAD_MARKER = re.compile(r"\b(?:3[дd]|трехмерн\w*|cad|сапр)\b")
 _BACKUP = re.compile(r"\b(?:резервн\w*\s+копир\w*|(?:кибер)?б[эе]кап\w*|back[ -]?up)\b")
 _VM = re.compile(r"\b(?:вм|vm|виртуальн\w*\s+машин\w*|virtual\s+machines?)\b")
+_REMOTE = re.compile(r"\b(?:удален\w*|remote)\b")
+_REMOTE_ACTION = re.compile(r"\b(?:доступ\w*|подключ\w*|управлен\w*|контрол\w*|поддержк\w*|access|control|desktop|support)\b")
+_WORKSTATION = re.compile(r"\b(?:рабоч\w+\s+(?:стол\w*|станци\w*)|компьютер\w*|пк|desktops?|workstations?)\b")
+_REMOTE_TITLE = re.compile(r"\b(?:anydesk|удален\w+\s+(?:доступ\w*|управлен\w*)|remote\s+(?:desktop|access|control|support))\b")
+_REMOTE_ADDON = re.compile(
+    r"\b(?:custom\s+namespace|additional|remote\s+workers\s*\(bundle"
+    r"|дополнительн\w+\s+(?:подключен\w*|сеанс\w*)|управляющ\w+\s+сервер\w*)\b"
+)
+_REMOTE_CONDITION = re.compile(
+    r"\b(?:vpn|rdp|vnc|ssh|без\s+установки|без\s+(?:доступа\s+в\s+)?интернета|через\s+браузер\w*)\b"
+)
+_REMOTE_SCALE = re.compile(
+    r"\b(?P<count>[1-9][0-9]{0,5}(?:[.,][0-9]+)?)\s+"
+    r"(?:(?P<device>рабоч\w+\s+мест\w*|пк|компьютер\w*|workstations?)"
+    r"|(?P<person>пользовател\w*|сотрудник\w*|users?)"
+    r"|(?P<session>подключен\w*|сеанс\w*|connections?|sessions?))\b"
+)
 _NEGATED = re.compile(r"\b(?:без|не(?:\s+(?:нуж\w*|требу\w*|надо))?)\s+$")
 _SECONDARY = re.compile(
     r"\b(?:дополнени\w*|плагин\w*|библиотек\w*|учебн\w*|обучени\w*|plm[ -]компонент\w*|add[ -]?on)\b"
@@ -53,6 +70,10 @@ _PLATFORM_NO_BEFORE = re.compile(
     r"|no\s+support\s+for|does\s+not\s+support)\s+$"
 )
 _PLATFORM_NO_AFTER = re.compile(r"^\s+(?:не\s+поддержива\w*|not\s+supported)\b")
+_REMOTE_CATEGORIES = {
+    "другие решения удаленного доступа",
+    "российские решения удаленного доступа (импортозамещение)",
+}
 
 
 def _plain(value: object) -> str:
@@ -89,9 +110,24 @@ def _platform_signs(pattern: re.Pattern, texts: list[str]) -> set[bool]:
     }
 
 
+def _remote_capacity(title: str, text: str) -> bool:
+    text = _plain(text)
+    requested = list(_REMOTE_SCALE.finditer(text))
+    if not requested:
+        return True
+    supplied = list(_REMOTE_SCALE.finditer(title)) if _LICENSE_TITLE.search(title) else []
+    if len(requested) != 1 or len(supplied) != 1 or _RANGE.search(text) or _RANGE.search(title):
+        return False
+    need, offer = requested[0], supplied[0]
+    return (
+        need.lastgroup == offer.lastgroup and need["count"].isdigit() and need["count"] == offer["count"]
+        and not _INEXACT.search(text, 0, need.start()) and not _NEGATED.search(text, 0, need.start())
+    )
+
+
 @dataclass(frozen=True)
 class Purpose:
-    key: Literal["archive", "mechanical_cad", "vm_backup"]
+    key: Literal["archive", "mechanical_cad", "vm_backup", "remote_access"]
     category: str
     query_terms: tuple[str, ...]
 
@@ -100,12 +136,15 @@ class Purpose:
         leaf = _plain(row.get("category_path")).rsplit("/", 1)[-1].strip()
         categories = {part for part in (category, leaf) if part}
         title = _plain(row.get("name"))
-        if row.get("available") is False or categories != {_plain(self.category)} or _SECONDARY.search(title):
+        allowed = _REMOTE_CATEGORIES if self.key == "remote_access" else {_plain(self.category)}
+        if row.get("available") is False or len(categories) != 1 or not categories <= allowed or _SECONDARY.search(title):
             return False
         if self.key == "archive":
             return bool(_ARCHIVE_TITLE.search(title))
         if self.key == "mechanical_cad":
             return bool(_MECHANICAL.search(title) or _CAD_MARKER.search(title))
+        if self.key == "remote_access":
+            return bool(_REMOTE_TITLE.search(title) and not _REMOTE_ADDON.search(title))
         return bool(_BACKUP.search(title) and _VM.search(title))
 
     def requested_unit(self, text: str) -> str | None:
@@ -119,6 +158,8 @@ class Purpose:
         )
 
     def confirms_capacity(self, row: Mapping, text: str) -> bool:
+        if self.key == "remote_access":
+            return _remote_capacity(_plain(row.get("name")), text)
         if self.key != "vm_backup" or not _NUMERIC_WORKLOAD.search(_plain(text)):
             return True
         requested = _scope(text)
@@ -130,6 +171,8 @@ class Purpose:
 
     def confirms_platform_scope(self, row: Mapping, text: str) -> bool:
         requested = [_plain(text)]
+        if self.key == "remote_access" and _REMOTE_CONDITION.search(requested[0]):
+            return False
         evidence = [_plain(row.get("name"))]
         attrs = row.get("attrs")
         if isinstance(attrs, Mapping):
@@ -149,6 +192,11 @@ _PURPOSES = (
         "Программное обеспечение для резервного копирования",
         ("vm backup", "резервное копирование", "программное обеспечение для резервного копирования"),
     ),
+    Purpose(
+        "remote_access",
+        "Другие решения удаленного доступа",
+        ("удаленный доступ", "другие решения удаленного доступа", "решения удаленного доступа"),
+    ),
 )
 
 
@@ -157,7 +205,8 @@ def _purposes(text: str) -> tuple[Purpose, ...]:
     archive = _stated(_ARCHIVE, text) or (_stated(_ARCHIVE_ACTION, text) and _stated(_ARCHIVE_FORMAT, text))
     cad = _stated(_MECHANICAL, text) and _stated(_DESIGN, text) and _stated(_CAD_MARKER, text)
     vm_backup = _stated(_BACKUP, text) and _stated(_VM, text)
-    return tuple(purpose for purpose, stated in zip(_PURPOSES, (archive, cad, vm_backup), strict=True) if stated)
+    remote = all(_stated(pattern, text) for pattern in (_REMOTE, _REMOTE_ACTION, _WORKSTATION))
+    return tuple(purpose for purpose, stated in zip(_PURPOSES, (archive, cad, vm_backup, remote), strict=True) if stated)
 
 
 def discover_purpose(text: str) -> Purpose | None:
