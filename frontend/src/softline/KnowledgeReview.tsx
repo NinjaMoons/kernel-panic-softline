@@ -3,7 +3,13 @@ import type { FormEvent } from 'react';
 import { api, errorText } from '../api';
 
 const prefix = '/api/softline/knowledge/manager';
-const officialHelp = 'https://docs.softline.com/ru-ru/lk/fulfillment';
+
+type ReviewContext = {
+  title: string;
+  source_url: string;
+  suggested_answer: string;
+  editable: boolean;
+};
 
 type Entry = {
   revision: string;
@@ -15,9 +21,11 @@ type Entry = {
 
 export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const [answer, setAnswer] = useState('');
+  const [review, setReview] = useState<{ eventId: string; context: ReviewContext }>();
   const [records, setRecords] = useState<Entry[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const context = review?.eventId === eventId ? review?.context : undefined;
 
   async function refresh() {
     const result = await api<{ records: Entry[] }>(prefix + '/entries');
@@ -30,17 +38,27 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
 
   useEffect(() => {
     setAnswer('');
+    setReview(undefined);
     setError('');
+    if (!eventId) return;
+    let current = true;
+    void api<ReviewContext>(prefix + '/context/' + eventId).then(result => {
+      if (!current) return;
+      setReview({ eventId, context: result });
+      setAnswer(result.suggested_answer);
+    }).catch(problem => {
+      if (current) setError(errorText(problem));
+    });
+    return () => { current = false; };
   }, [eventId]);
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!eventId || busy) return;
+    if (!eventId || !context || busy) return;
     setBusy(true);
     setError('');
     try {
       await api(prefix + '/drafts', { event_id: eventId, answer });
-      setAnswer('');
       await refresh();
     } catch (problem) {
       setError(errorText(problem));
@@ -67,12 +85,13 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
   return <section aria-label="Проверенные ответы" className="panel pad">
     <h2>Проверенные ответы</h2>
     {error && <p role="alert">{error}</p>}
-    {eventId && <form onSubmit={save}>
+    {eventId && context && <form onSubmit={save}>
+      <h3>{context.title}</h3>
       <label>Общий ответ без данных клиента
         <textarea required minLength={20} maxLength={900} rows={3}
-          value={answer} onChange={event => setAnswer(event.target.value)} />
+          readOnly={!context.editable} value={answer} onChange={event => setAnswer(event.target.value)} />
       </label>
-      <p><a href={officialHelp} target="_blank" rel="noreferrer">Ключи и дистрибутивы в справке Softline</a></p>
+      <p><a href={context.source_url} target="_blank" rel="noreferrer">Официальная справка Softline</a></p>
       <button type="submit" disabled={busy}>Сохранить черновик ответа</button>
     </form>}
     {records.map(entry => <article key={entry.revision} className="sl-selection">
