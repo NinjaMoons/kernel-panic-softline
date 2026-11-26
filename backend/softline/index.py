@@ -6,9 +6,10 @@ import re
 import sqlite3
 import tempfile
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from html import unescape
+from itertools import islice
 from pathlib import Path
 
 
@@ -162,7 +163,7 @@ def _records(rows: Iterable[sqlite3.Row], revision: str) -> list[dict]:
     return [dict(json.loads(row[0]), source_revision=revision) for row in rows]
 
 
-def _group_candidates(rows: list[dict], limit: int) -> list[dict]:
+def _group_candidates(rows: Iterable[dict], limit: int) -> list[dict]:
     result = []
     seen = set()
     for row in rows:
@@ -176,6 +177,12 @@ def _group_candidates(rows: list[dict], limit: int) -> list[dict]:
             if len(result) >= limit:
                 break
     return result
+
+
+def _eligible(rows: list[dict], limit: int, diversify: bool,
+              accepts: Callable[[dict], bool] | None) -> list[dict]:
+    candidates = filter(accepts, rows) if accepts is not None else rows
+    return _group_candidates(candidates, limit) if diversify else list(islice(candidates, limit))
 
 
 class Catalog:
@@ -214,13 +221,15 @@ class Catalog:
             return _records(rows, source["revision"])
 
     def search(self, text: str, *, limit: int = 8, category_id: str | None = None,
-               diversify: bool = False) -> list[dict]:
+               diversify: bool = False, accepts: Callable[[dict], bool] | None = None) -> list[dict]:
+        """Apply an optional eligibility check within a bounded rank window, before grouping."""
         terms = list(dict.fromkeys(_words(text[:400])))[:12]
         if not terms:
             return []
         key = _key(text.strip()[:400])
         limit = max(1, min(limit, 50))
-        candidate_limit = min(200, max(40, limit * 16)) if diversify else limit
+        candidate_limit = min(200, max(40, limit * 16)) if diversify or accepts is not None else limit
+        direct_limit = candidate_limit if accepts is not None else limit
         filter_sql = " AND o.category_id = ?" if category_id is not None else ""
         category_args = (category_id,) if category_id is not None else ()
         with self._connect() as db:
@@ -228,11 +237,11 @@ class Catalog:
             rows = db.execute(
                 "SELECT o.payload FROM offers o WHERE (o.offer_key = ? OR o.vendor_key = ?)"
                 + filter_sql + " ORDER BY o.offer_id != ?, o.offer_key != ?, o.offer_id LIMIT ?",
-                (key, key, *category_args, text.strip(), key, limit),
+                (key, key, *category_args, text.strip(), key, direct_limit),
             )
             direct = _records(rows, source["revision"])
             if direct:
-                return direct
+                return _eligible(direct, limit, False, accepts)
             if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
                 names = _records(db.execute(
                     "SELECT o.payload FROM offers o WHERE o.name_key = ?" + filter_sql
@@ -240,7 +249,7 @@ class Catalog:
                     (_name_key(text[:400]), *category_args, candidate_limit),
                 ), source["revision"])
                 if names:
-                    return _group_candidates(names, limit) if diversify else names
+                    return _eligible(names, limit, diversify, accepts)
             if source["search_mode"] == "sqlite-like":
                 groups = [tuple(f"%{token}%" for token in _term_options(term)) for term in terms]
                 where = " AND ".join(
@@ -253,7 +262,7 @@ class Catalog:
                     (*(option for group in groups for option in group), *category_args, candidate_limit),
                 )
                 result = _records(rows, source["revision"])
-                return _group_candidates(result, limit) if diversify else result
+                return _eligible(result, limit, diversify, accepts)
             sql = (
                 "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
                 "WHERE offer_search MATCH ?" + filter_sql
@@ -264,4 +273,4 @@ class Catalog:
             if not result and any(len(term) >= 4 for term in terms):
                 result = _records(db.execute(sql, (_match(terms, prefix=True), *category_args, candidate_limit)),
                                   source["revision"])
-            return _group_candidates(result, limit) if diversify else result
+            return _eligible(result, limit, diversify, accepts)
