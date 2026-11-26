@@ -3,7 +3,6 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import gzip
 from hashlib import sha256
 import json
 import os
@@ -17,7 +16,7 @@ from zlib import error as CompressionError
 
 import httpx
 
-from .feed import FeedStats, read_offers
+from .feed import FeedStats, open_feed_xml, parse_offers
 from .index import Catalog, build_index
 
 
@@ -155,34 +154,37 @@ def _download(path: Path, ceiling: int) -> int:
             return size
 
 
-def _xml(source: Path, output: Path, ceiling: int) -> tuple[str, int]:
-    digest = sha256()
+def _xml_chunks(source: Path, ceiling: int):
     size = 0
-    with source.open("rb") as raw, output.open("xb") as target:
-        compressed = raw.read(2) == b"\x1f\x8b"
-        raw.seek(0)
-        with gzip.GzipFile(fileobj=raw) if compressed else raw as stream:
-            while chunk := stream.read(min(BLOCK, ceiling - size + 1)):
-                size += len(chunk)
-                if size > ceiling:
-                    raise SnapshotError("Expanded catalog XML exceeds its byte limit")
-                digest.update(chunk)
-                target.write(chunk)
+    with open_feed_xml(source) as stream:
+        while chunk := stream.read(min(BLOCK, ceiling - size + 1)):
+            if not size and chunk.startswith(b"\x1f\x8b"):
+                raise SnapshotError("Nested gzip is not a catalog XML document")
+            size += len(chunk)
+            if size > ceiling:
+                raise SnapshotError("Expanded catalog XML exceeds its byte limit")
+            yield chunk
     if not size:
         raise SnapshotError("Expanded catalog XML is empty")
-    with output.open("rb") as stream:
-        if stream.read(2) == b"\x1f\x8b":
-            raise SnapshotError("Nested gzip is not a catalog XML document")
+
+
+def _xml_revision(source: Path, ceiling: int) -> tuple[str, int]:
+    digest = sha256()
+    size = 0
+    for chunk in _xml_chunks(source, ceiling):
+        digest.update(chunk)
+        size += len(chunk)
     return digest.hexdigest(), size
 
 
 def _validated_offers(source: Path, limits: RefreshLimits, previous_count: int | None):
     stats = FeedStats()
     max_count = min(limits.max_offers, previous_count * 2) if previous_count else limits.max_offers
-    for offer in read_offers(source, stats):
-        if stats.offers > max_count:
-            raise SnapshotError("Catalog offer count increased outside the allowed range")
-        yield offer
+    with closing(_xml_chunks(source, limits.max_xml_bytes)) as chunks:
+        for offer in parse_offers(chunks, stats):
+            if stats.offers > max_count:
+                raise SnapshotError("Catalog offer count increased outside the allowed range")
+            yield offer
     if stats.indexed != stats.offers or stats.duplicate_ids:
         raise SnapshotError("Catalog contains invalid or duplicate offer records")
     _validate_count(stats.indexed, limits, previous_count)
@@ -243,8 +245,8 @@ def refresh_catalog(
             else:
                 with source.open("rb") as stream:
                     source_bytes = _copy(iter(lambda: stream.read(BLOCK), b""), artifact, limits.max_download_bytes)
-            xml = staging / "catalog.xml"
-            revision, xml_bytes = _xml(artifact, xml, limits.max_xml_bytes)
+            # Hash and parse the same private staged transport. Unchanged feeds stop after hashing.
+            revision, xml_bytes = _xml_revision(artifact, limits.max_xml_bytes)
             if previous and previous.revision == revision:
                 return RefreshResult(previous, False, source_bytes, xml_bytes)
 
@@ -254,7 +256,8 @@ def refresh_catalog(
                 _validate_count(count, limits, previous_count)
             else:
                 candidate = staging / "candidate.sqlite3"
-                built = build_index(candidate, _validated_offers(xml, limits, previous_count), revision=revision)
+                with closing(_validated_offers(artifact, limits, previous_count)) as offers:
+                    built = build_index(candidate, offers, revision=revision)
                 count = built["count"]
                 # Never replace an existing snapshot, including snapshots held by readers.
                 os.link(candidate, index)

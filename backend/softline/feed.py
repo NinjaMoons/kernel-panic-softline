@@ -1,6 +1,7 @@
 """Stream the Softline YML catalog without loading the shop or offer list in memory."""
 
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -26,7 +27,8 @@ class FeedStats:
 
 
 @contextmanager
-def _input(path: Path):
+def open_feed_xml(path: Path):
+    """Open the XML stream of a plain or gzip-encoded catalog."""
     with path.open("rb") as raw:
         signature = raw.read(2)
         raw.seek(0)
@@ -37,7 +39,7 @@ def _input(path: Path):
             yield raw
 
 
-def _records(path: Path, stats: FeedStats):
+def _records(chunks: Iterable[bytes], stats: FeedStats):
     parser = expat.ParserCreate(namespace_separator="}")
     stack = []
     pending = []
@@ -87,12 +89,11 @@ def _records(path: Path, stats: FeedStats):
     parser.StartElementHandler = start
     parser.EndElementHandler = end
     parser.CharacterDataHandler = text
-    with _input(path) as stream:
-        while chunk := stream.read(256 * 1024):
-            parser.Parse(chunk, False)
-            yield from pending
-            pending.clear()
-        parser.Parse(b"", True)
+    for chunk in chunks:
+        parser.Parse(chunk, False)
+        yield from pending
+        pending.clear()
+    parser.Parse(b"", True)
 
 
 def _value(element, name):
@@ -135,11 +136,17 @@ def _category_path(key, categories):
 
 def read_offers(path: Path, stats: FeedStats):
     """Yield index rows and accumulate schema/presence counts for the full stream."""
+    with open_feed_xml(path) as stream:
+        yield from parse_offers(iter(lambda: stream.read(256 * 1024), b""), stats)
+
+
+def parse_offers(chunks: Iterable[bytes], stats: FeedStats):
+    """Yield index rows from a stream of decoded XML bytes."""
     categories = {}
     paths = {}
     offer_ids = set()
     groups = set()
-    for element in _records(path, stats):
+    for element in _records(chunks, stats):
         if element.tag == "category":
             key = element.get("id")
             if key:
