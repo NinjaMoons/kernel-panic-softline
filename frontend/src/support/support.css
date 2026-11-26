@@ -1,0 +1,29 @@
+.support-panel .panel-heading,
+.support-detail-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+}
+
+.support-panel .case-list {
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+
+.support-detail {
+  display: grid;
+  gap: .7rem;
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.support-detail .support-messages {
+  max-height: 20rem;
+  padding: .7rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}

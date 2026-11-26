@@ -1,0 +1,14 @@
+[
+  {
+    "sku": "P01",
+    "status": "limited",
+    "qty_available": 12,
+    "fulfillment": "electronic_license",
+    "source_id": "synthetic-key-issuer",
+    "source_kind": "synthetic",
+    "source_revision": "demo-2026-11-19-a",
+    "timestamp": "2026-11-19T00:00:00Z",
+    "fresh_for_hours": 48,
+    "raw_basis": "Синтетический снимок. Для демонстрации доступна выдача 12 электронных лицензий."
+  }
+]

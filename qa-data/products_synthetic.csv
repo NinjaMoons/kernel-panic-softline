@@ -1,0 +1,13 @@
+﻿sku,name_ru,name_en,unit_price_rub_final_demo,currency,type,pricing_unit,os_compatibility_demo,description_demo
+P01,Базовая защита рабочих мест,Endpoint Basic,4800,RUB,license,per_user,"Windows 10+, Linux",Антивирус для рабочих станций
+P02,Корпоративная защита рабочих мест,Endpoint Pro,7500,RUB,license,per_user,"Windows 10+, Linux",Расширенная защита и централизованное управление
+P03,Серверная защита,Server Shield,18000,RUB,license,per_server,"Windows Server 2019+, Linux",Защита серверов
+P04,Офисный пакет,Office Suite,5600,RUB,license,per_user,"Windows 10+, Linux",Редактирование документов
+P05,Совместная работа,Collab Team,9200,RUB,license,per_user,Web,Корпоративные документы и совместная работа
+P06,Архивирование данных,Backup Office,12000,RUB,license,per_device,"Windows Server 2019+, Linux",Резервное копирование
+P07,Управление устройствами,Device Control,3600,RUB,license,per_device,"Windows 10+, Linux",Учёт устройств
+P08,VPN для сотрудников,Remote Access,3300,RUB,license,per_user,"Windows 10+, Linux",Удалённое подключение
+P09,Защита почты,Mail Guard,6200,RUB,license,per_mailbox,Cloud,Фильтрация почты
+P10,Менеджер паролей,PassKeeper,2200,RUB,license,per_user,"Windows, macOS, Linux",Хранение паролей
+P11,Мониторинг инфраструктуры,Monitor Lite,49000,RUB,license,per_instance,Linux,Мониторинг доступности
+P12,Сетевая фильтрация,NetSecure Gateway,85000,RUB,license,per_instance,Linux,Защита сетевого трафика

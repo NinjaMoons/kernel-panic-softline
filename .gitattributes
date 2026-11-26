@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+# Keep the three synthetic fixture files byte-identical to the DevKit.
+qa-data/products_synthetic.csv -text !eol whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+qa-data/knowledge_synthetic.json -text !eol
+qa-data/cases.jsonl -text !eol

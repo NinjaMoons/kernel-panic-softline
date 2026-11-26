@@ -1,0 +1,27 @@
+{
+  "name": "ik5-support",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "smoke": "node smoke.mjs",
+    "smoke:client": "node client-resilience.mjs",
+    "smoke:quote-check": "node quote-check-smoke.mjs",
+    "smoke:architect": "node architect-smoke.mjs",
+    "smoke:journey": "node journey-smoke.mjs",
+    "smoke:support": "node support-smoke.mjs"
+  },
+  "dependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "playwright-core": "1.64.1",
+    "typescript": "5.6.3",
+    "vite": "5.4.21"
+  }
+}

@@ -1,0 +1,117 @@
+{
+  "synthetic": true,
+  "products": [
+    {"value": "SUP-DEMO-DESKTOP", "phrases": ["DeskPilot Demo", "ДескПилот Демо"]},
+    {"value": "SUP-DEMO-NOTE", "phrases": ["DeskPilot Note", "ДескПилот Заметка"]}
+  ],
+  "symptoms": [
+    {"value": "launch_after_update", "issue_type": "startup", "phrases": [
+      "после обновления перестало работать приложение",
+      "после обновления перестала работать программа",
+      "после обновления перестала работать",
+      "после обновления всё тормозит",
+      "после обновления все тормозит",
+      "после обновления не запускается",
+      "не запускается после обновления",
+      "перестало запускаться после обновления",
+      "won't open after the update"
+    ]},
+    {"value": "offline_banner", "issue_type": "connectivity", "phrases": ["баннер «нет связи»", "баннер нет связи", "offline banner"]},
+    {"value": "empty_workspace", "issue_type": "workspace", "phrases": ["пустое рабочее пространство", "empty workspace"]},
+    {"value": "slow_start", "issue_type": "performance", "phrases": ["долго запускается", "slow startup", "тормозит при запуске"]}
+  ],
+  "platforms": [
+    {"value": "windows-11", "phrases": ["Windows 11", "Win 11"]},
+    {"value": "windows-10", "phrases": ["Windows 10", "Win 10"]},
+    {"value": "macos-14", "phrases": ["macOS 14", "Sonoma"]},
+    {"value": "ubuntu-24-04", "phrases": ["Ubuntu 24.04"]}
+  ],
+  "playbooks": [
+    {
+      "source": {"source_id": "SUP-KB-01", "source_revision": "1"},
+      "status": "published",
+      "title": "DeskPilot Demo после обновления открывает устаревшее окно",
+      "product": "SUP-DEMO-DESKTOP",
+      "symptom": "launch_after_update",
+      "platforms": ["windows-11"],
+      "versions": ["2.4.1"],
+      "steps": [
+        {
+          "step_id": "observe-update",
+          "kind": "report_observation",
+          "approved": true,
+          "can_resolve": false,
+          "instruction": "В синтетическом стенде проверьте экран, появившийся при обычном запуске DeskPilot Demo. Если видно окно «Предпросмотр 2.3», выберите «не решено». Если такого окна нет, выберите «не применимо».",
+          "on_not_resolved": "open-current-preview"
+        },
+        {
+          "step_id": "open-current-preview",
+          "kind": "report_observation",
+          "approved": true,
+          "can_resolve": true,
+          "instruction": "В окне «Предпросмотр 2.3» синтетического стенда нажмите «Открыть текущий предпросмотр». В DeskPilot Demo 2.4.1 эта кнопка открывает актуальное демо-окно. Подтвердите решение, только если окно DeskPilot Demo 2.4.1 открылось и работает."
+        }
+      ]
+    },
+    {
+      "source": {"source_id": "SUP-KB-02", "source_revision": "1"},
+      "status": "published",
+      "title": "DeskPilot Demo показывает баннер «Нет связи»",
+      "product": "SUP-DEMO-DESKTOP",
+      "symptom": "offline_banner",
+      "platforms": ["macos-14"],
+      "versions": ["2.4.1"],
+      "steps": [
+        {
+          "step_id": "inspect-demo-status",
+          "kind": "report_observation",
+          "approved": true,
+          "can_resolve": false,
+          "instruction": "В синтетическом стенде откройте вкладку «Статус демо» внутри DeskPilot Demo. Если там статус «Доступно», выберите «не решено». Для состояния «Техническое окно» выберите «не применимо».",
+          "on_not_resolved": "reopen-demo-view"
+        },
+        {
+          "step_id": "reopen-demo-view",
+          "kind": "report_observation",
+          "approved": true,
+          "can_resolve": true,
+          "instruction": "В синтетическом DeskPilot Demo 2.4.1 заново откройте вкладку «Обзор». После статуса «Доступно» это обновляет вид демо. Подтвердите решение, если баннер исчез и данные отображаются."
+        }
+      ]
+    },
+    {
+      "source": {"source_id": "SUP-KB-03", "source_revision": "2"},
+      "status": "published",
+      "title": "DeskPilot Demo открывает пустое рабочее пространство",
+      "product": "SUP-DEMO-DESKTOP",
+      "symptom": "empty_workspace",
+      "platforms": ["windows-11", "macos-14"],
+      "versions": ["2.4.1"],
+      "steps": [
+        {
+          "step_id": "inspect-demo-workspace",
+          "kind": "report_observation",
+          "approved": true,
+          "can_resolve": false,
+          "instruction": "В синтетическом стенде проверьте подпись открытой вкладки DeskPilot Demo. Если это «Пустой образец», выберите «не решено». Если открыта другая вкладка, выберите «не применимо».",
+          "on_not_resolved": "open-demo-sample",
+          "on_not_applicable": "inspect-demo-cards"
+        },
+        {
+          "step_id": "open-demo-sample",
+          "kind": "report_observation",
+          "approved": true,
+          "can_resolve": true,
+          "instruction": "В списке образцов синтетического стенда откройте «Демонстрационный проект». В DeskPilot Demo 2.4.1 он содержит три тестовые карточки. Подтвердите решение, если карточки появились."
+        },
+        {
+          "step_id": "inspect-demo-cards",
+          "kind": "report_observation",
+          "approved": true,
+          "can_resolve": true,
+          "instruction": "На открытой вкладке синтетического стенда проверьте число видимых тестовых карточек. Подтвердите решение, только если в «Демонстрационном проекте» видны все три карточки."
+        }
+      ]
+    }
+  ]
+}
