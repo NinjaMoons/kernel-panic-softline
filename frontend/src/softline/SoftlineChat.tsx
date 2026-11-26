@@ -170,6 +170,9 @@ export function SoftlineChat() {
   const [pendingSelection, setPendingSelection] = useState<string>();
   const [sending, setSending] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [erasing, setErasing] = useState(false);
+  const [erased, setErased] = useState(false);
+  const [eraseArmed, setEraseArmed] = useState(false);
   const [error, setError] = useState('');
   const [journalEnabled, setJournalEnabled] = useState(false);
   const [sessionMemoryEnabled, setSessionMemoryEnabled] = useState(false);
@@ -280,6 +283,8 @@ export function SoftlineChat() {
     setMemory(null);
     setSending(true);
     setError('');
+    setErased(false);
+    setEraseArmed(false);
     try {
       if (journalEnabled) {
         if (!isSessionUuid(sessionId.current)) {
@@ -356,7 +361,31 @@ export function SoftlineChat() {
     setError('');
     setSending(false);
     setRestoring(false);
+    setErased(false);
+    setEraseArmed(false);
     input.current?.focus();
+  }
+
+  async function eraseHistory() {
+    const id = sessionId.current;
+    if (!eraseArmed || !journalEnabled || !isSessionUuid(id) || inFlight.current || restoring || !turns.length) return;
+
+    inFlight.current = true;
+    setErasing(true);
+    setError('');
+    try {
+      const result = await api<{ deleted: number }>(`/api/softline/journal/sessions/${id}`, undefined, 10000, 'DELETE');
+      if (!result || !Number.isInteger(result.deleted) || result.deleted < 0) {
+        throw new ApiError(0, 'Сервер не подтвердил удаление.');
+      }
+      reset();
+      setErased(true);
+    } catch {
+      setError('Не удалось подтвердить удаление истории. Повторите попытку.');
+    } finally {
+      inFlight.current = false;
+      setErasing(false);
+    }
   }
 
   function choose(offer: Offer) {
@@ -368,6 +397,8 @@ export function SoftlineChat() {
   }
 
   const memoryLabel = sessionMemoryEnabled ? memoryStatusLabel(memory) : undefined;
+  const busy = sending || restoring || erasing;
+  const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
 
   return <main className="sl-page">
     <header className="sl-heading">
@@ -380,13 +411,26 @@ export function SoftlineChat() {
     <section className="sl-chat" aria-label="Подбор по каталогу">
       <header className="sl-chat-header">
         <h2>Чат с консультантом</h2>
-        {(turns.length > 0 || draft || restoring) && <button type="button" className="sl-reset secondary"
-          disabled={sending} onClick={reset}>Новый диалог</button>}
+        <div className="sl-chat-actions">
+          {canErase && (eraseArmed ? (
+            <div className="sl-chat-actions sl-erase-confirm" role="group" aria-label="Подтверждение удаления истории">
+              <span id="sl-erase-note">Удалить сохранённую историю и её сводку?</span>
+              <button type="button" className="sl-reset" disabled={busy} aria-describedby="sl-erase-note"
+                onClick={eraseHistory}>{erasing ? 'Удаляем…' : 'Удалить'}</button>
+              <button type="button" className="sl-reset secondary" disabled={busy}
+                onClick={() => setEraseArmed(false)}>Отмена</button>
+            </div>
+          ) : <button type="button" className="sl-reset secondary" disabled={busy}
+            onClick={() => setEraseArmed(true)}>Удалить историю</button>)}
+          {(turns.length > 0 || draft || restoring) && <button type="button" className="sl-reset secondary"
+            disabled={sending || erasing} onClick={() => { if (!inFlight.current) reset(); }}>Новый диалог</button>}
+        </div>
       </header>
       {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
+      {erased && <p className="muted" role="status">Сохранённая история удалена.</p>}
       {memoryLabel && <p className="sl-memory-status" role="status" data-memory-state={memory?.state}>{memoryLabel}</p>}
       <div className="sl-log" role="log" aria-label="История консультации"
-        aria-busy={sending || restoring} ref={transcript}>
+        aria-busy={busy} ref={transcript}>
         {turns.length === 0 && !restoring && <div className="sl-starters">
           {starterPrompts.map(starter => <button type="button" className="secondary sl-starter"
             key={starter.title} disabled={sending} onClick={() => {
@@ -407,7 +451,7 @@ export function SoftlineChat() {
             {response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
               {response.offers.map(offer => <OfferCard key={offer.offer_id} offer={offer}
                 selected={selection?.offer_id === offer.offer_id}
-                onSelect={index === turns.length - 1 && !sending && canSelect(response.state, offer.offer_id)
+                onSelect={index === turns.length - 1 && !busy && canSelect(response.state, offer.offer_id)
                   ? () => choose(offer) : undefined} />)}
             </div>}
             <AnswerSources sources={response.sources ?? []} offers={response.offers} />
@@ -430,7 +474,7 @@ export function SoftlineChat() {
         <div className="sl-composer-row">
           <textarea aria-label="Сообщение" ref={input}
             placeholder={selection ? 'Что уточнить о выбранном варианте?' : 'Название продукта или задача…'}
-            value={draft} onChange={event => setDraft(event.target.value)} readOnly={sending || restoring}
+            value={draft} onChange={event => setDraft(event.target.value)} readOnly={busy}
             onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -438,7 +482,7 @@ export function SoftlineChat() {
               }
             }}
             maxLength={1000} rows={2} />
-          <button type="submit" disabled={sending || restoring || !draft.trim()}>Отправить</button>
+          <button type="submit" disabled={busy || !draft.trim()}>Отправить</button>
         </div>
       </form>
       {selection && turns.at(-1)?.response.features?.quote && <Suspense fallback={null}>

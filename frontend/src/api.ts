@@ -100,14 +100,16 @@ function detailText(detail: unknown): string {
 export const messageTimeoutMs = 90000;
 const incompleteResponse = 'Сервер вернул неполный ответ. Повторите попытку.';
 
-export async function api<T>(path: string, body?: object, timeoutMs = 20000): Promise<T> {
+export async function api<T>(
+  path: string, body?: object, timeoutMs = 20000, method: 'GET' | 'POST' | 'DELETE' = body ? 'POST' : 'GET',
+): Promise<T> {
   let response: Response;
   try {
     response = await fetch(path, {
       cache: 'no-store',
+      method,
       signal: AbortSignal.timeout(timeoutMs),
       ...(body ? {
-        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       } : {}),

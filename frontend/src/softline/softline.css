@@ -36,6 +36,7 @@
 }
 
 .sl-chat-header,
+.sl-chat-actions,
 .sl-composer-row,
 .sl-offer-actions {
   display: flex;
@@ -51,6 +52,10 @@
 
 .sl-chat-header h2 {
   font-size: 1rem;
+}
+
+.sl-erase-confirm {
+  font-size: .85rem;
 }
 
 .sl-chat button:not(.secondary) {
