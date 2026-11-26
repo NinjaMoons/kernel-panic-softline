@@ -253,17 +253,57 @@ def _draft(current):
     def escaped(value):
         return escape(str(value)) if value is not None else "Требует уточнения"
 
+    def persisted_reasons(line):
+        if "unresolved" in line:
+            values = line["unresolved"]
+        else:
+            offer_id = line.get("offer_id")
+            values = []
+            for item in current.get("manager_question") or []:
+                if isinstance(item, dict) and item.get("offer_id") == offer_id:
+                    values = item.get("fields") or []
+                    break
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, (list, tuple)):
+            return ""
+        return ", ".join(
+            escape(str(item)) for item in values if item is not None and str(item) != ""
+        )
+
+    def money_cell(line, key):
+        if line.get("available") is False:
+            return ""
+        return escaped(line.get(key))
+
     table = "".join(
-        "<tr>" + "".join(
-            f"<td>{escaped(value)}</td>" for value in (
-                line["vendor_code"] or line["offer_id"], line["name"], line["quantity"],
-                line["unit"], line["period"], line["price"], line["currency"], line["amount"],
-            )
-        ) + "</tr>" for line in current["lines"]
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in (
+            escaped(line.get("vendor_code") or line.get("offer_id")),
+            escaped(line.get("name")),
+            escaped(line.get("quantity")),
+            escaped(line.get("unit")),
+            escaped(line.get("period")),
+            money_cell(line, "price"),
+            escaped(line.get("currency")),
+            money_cell(line, "amount"),
+            persisted_reasons(line),
+        )) + "</tr>"
+        for line in current.get("lines") or []
     )
-    priced = "; ".join(
-        f"{escaped(amount)} {escaped(currency)}" for currency, amount in current["known_subtotals"].items()
-    ) or "Нет подтверждённых сумм"
+    confirmed = []
+    subtotals = current.get("known_subtotals")
+    if isinstance(subtotals, dict):
+        confirmed = [
+            f"<li>{escape(str(amount))} {escape(str(currency))}</li>"
+            for currency, amount in subtotals.items()
+            if currency is not None and amount is not None
+        ]
+    breakdown = (
+        '<p>Подтверждённые суммы по валютам</p><ul>' + "".join(confirmed) + "</ul>"
+        if confirmed else "<p>Нет подтверждённых сумм.</p>"
+    )
+    created = current.get("created_at")
+    date = created[:10] if isinstance(created, str) else None
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Черновик коммерческого предложения</title>
@@ -271,11 +311,12 @@ def _draft(current):
 table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid #bcc3ce;padding:.5rem;text-align:left}}</style>
 <h1>Черновик коммерческого предложения</h1>
 <p>Расчёт по снимку каталога. Для проверки менеджером. К оплате не предъявляется.</p>
-<p>Заказчик — {escaped(current['customer'])}<br>
-Дата — {escaped(current['created_at'][:10])}<br>Ревизия каталога — {escaped(current['catalog_revision'])}</p>
+<p>Заказчик — {escaped(current.get('customer'))}<br>
+Дата — {escaped(date)}<br>Ревизия каталога — {escaped(current.get('catalog_revision'))}</p>
 <table><thead><tr><th>Артикул</th><th>Наименование</th><th>Количество</th><th>Единица</th>
-<th>Период</th><th>Цена</th><th>Валюта</th><th>Сумма</th></tr></thead><tbody>{table}</tbody></table>
-<p>Известная часть — {priced}.</p>
+<th>Период</th><th>Цена</th><th>Валюта</th><th>Сумма</th><th>Причина</th></tr></thead>
+<tbody>{table}</tbody></table>
+{breakdown}
 <p>НДС, окончательный итог, условия оплаты, срок поставки и срок действия требуют уточнения.</p>
 </html>"""
 
