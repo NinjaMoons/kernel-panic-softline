@@ -12,6 +12,7 @@ import {
   type JournalEvent,
   type MemoryStatus,
 } from './sessionJournal';
+import { SessionFinishControls } from './SessionFinishControls';
 import './softline.css';
 
 type Offer = {
@@ -451,6 +452,9 @@ export function SoftlineChat() {
 
   const memoryLabel = sessionMemoryEnabled ? memoryStatusLabel(memory) : undefined;
   const busy = sending || restoring || erasing;
+  const currentSession = sessionId.current;
+  const memorySession = sessionMemoryEnabled && isSessionUuid(currentSession)
+    ? { id: currentSession, epoch: epoch.current } : undefined;
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
 
   return <main className="sl-page">
@@ -482,6 +486,16 @@ export function SoftlineChat() {
       {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       {erased && <p className="muted" role="status">Сохранённая история удалена.</p>}
       {memoryLabel && <p className="sl-memory-status" role="status" data-memory-state={memory?.state}>{memoryLabel}</p>}
+      {memorySession && memory && isSessionUuid(memory.watermark_event_id) && <SessionFinishControls
+        key={`${memorySession.id}:${memory.watermark_event_id}`}
+        sessionId={memorySession.id}
+        status={memory}
+        disabled={busy || dialogueErased}
+        onUpdate={next => {
+          if (epoch.current === memorySession.epoch && sessionId.current === memorySession.id) setMemory(next);
+        }}
+        onRefresh={() => void refreshMemory(memorySession.id, memorySession.epoch)}
+      />}
       <div className="sl-log" role="log" aria-label="История консультации"
         aria-busy={busy} ref={transcript}>
         {turns.length === 0 && !restoring && <div className="sl-starters">
