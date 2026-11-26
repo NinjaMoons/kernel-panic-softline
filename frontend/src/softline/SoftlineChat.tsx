@@ -176,6 +176,13 @@ function selectedId(state: unknown) {
     && typeof state.selected_offer_id === 'string') return state.selected_offer_id;
 }
 
+function clearSelectedOffer(current: unknown) {
+  if (!current || typeof current !== 'object' || Array.isArray(current)) return current;
+  const record = current as Record<string, unknown>;
+  if (typeof record.selected_offer_id !== 'string') return current;
+  return { ...record, selected_offer_id: null };
+}
+
 function canSelect(state: unknown, offerId: string) {
   return !!(state && typeof state === 'object' && 'candidate_ids' in state
     && Array.isArray(state.candidate_ids) && state.candidate_ids.includes(offerId));
@@ -431,6 +438,17 @@ export function SoftlineChat() {
     input.current?.focus();
   }
 
+  function clearOfferSelection() {
+    if (inFlight.current) return;
+    setSelection(null);
+    setPendingSelection(undefined);
+    setState((current: unknown) => clearSelectedOffer(current));
+    // The failed journal id stays only for the same message and pending offer.
+    // Clearing the chosen offer changes that request, so the next send must not reuse it.
+    pendingRequest.current = undefined;
+    input.current?.focus();
+  }
+
   const memoryLabel = sessionMemoryEnabled ? memoryStatusLabel(memory) : undefined;
   const busy = sending || restoring || erasing;
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
@@ -504,7 +522,10 @@ export function SoftlineChat() {
         {sending && <p className="sl-wait" role="status">Ищем по каталогу…</p>}
       </div>
       <form className="sl-composer" onSubmit={send}>
-        {selection && <p className="sl-selection">Вопрос о варианте <strong>{selection.name}</strong></p>}
+        {selection && <div className="sl-selection sl-offer-actions">
+          <span>Вопрос о варианте <strong>{selection.name}</strong></span>
+          <button type="button" className="secondary" disabled={busy} onClick={clearOfferSelection}>Снять выбор</button>
+        </div>}
         {error && <p className="error" role="alert">{error}</p>}
         {dialogueErased && <button type="button" className="sl-reset" disabled={busy}
           onClick={recoverErasedDialogue}>Начать новый диалог</button>}

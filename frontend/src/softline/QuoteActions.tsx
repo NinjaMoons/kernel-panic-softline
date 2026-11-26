@@ -66,8 +66,19 @@ function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot }) {
   </>;
 }
 
+const QUANTITY_HINT = 'Укажите целое количество от 1 до 10 000.';
+
 function quoteContextKey(selected: string | undefined, history: string[]) {
   return JSON.stringify([selected ?? null, history.slice(-8)]);
+}
+
+function committedQuantity(text: string) {
+  if (!/^(?:[1-9]\d{0,3}|10000)$/.test(text)) return null;
+  return Number(text);
+}
+
+function quantityFieldId(offerId: string) {
+  return `quote-qty-${offerId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
 }
 
 export function QuoteActions({ offer, history = [], enabled = true }: {
@@ -87,8 +98,19 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
   const [previewing, setPreviewing] = useState(false);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState<{ payload: Confirmation; error?: string }>();
+  const [quantityDrafts, setQuantityDrafts] = useState<Record<string, string>>({});
   const busy = previewing || !!attempt;
   const pending = prepared?.contextKey === contextKey ? prepared : undefined;
+
+  function quantityText(item: CartLine) {
+    return Object.hasOwn(quantityDrafts, item.offer_id) ? quantityDrafts[item.offer_id] : String(item.quantity);
+  }
+
+  function quantityInvalid(item: CartLine) {
+    return committedQuantity(quantityText(item)) === null;
+  }
+
+  const quantityBlocked = cart.some(quantityInvalid);
 
   useLayoutEffect(() => {
     activePreview.current = 0;
@@ -114,17 +136,44 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
     setError('');
   }
 
+  function editQuantity(offerId: string, text: string) {
+    const quantity = committedQuantity(text);
+    setQuantityDrafts(current => ({ ...current, [offerId]: text }));
+    if (quantity === null) {
+      setPending(undefined);
+      return;
+    }
+    if (cart.some(entry => entry.offer_id === offerId && entry.quantity !== quantity)) {
+      updateCart(cart.map(entry => entry.offer_id === offerId ? { ...entry, quantity } : entry));
+    }
+  }
+
+  function forgetQuantity(offerId: string) {
+    setQuantityDrafts(current => {
+      if (!Object.hasOwn(current, offerId)) return current;
+      const next = { ...current };
+      delete next[offerId];
+      return next;
+    });
+  }
+
   async function prepare() {
-    if (activePreview.current || confirming.current || attempt) return;
+    if (activePreview.current || confirming.current || attempt || quantityBlocked) return;
     const visibleItems = offer && !cart.some(item => item.offer_id === offer.offer_id)
       ? [...cart, { ...offer, quantity: 1 }]
       : cart;
     if (!visibleItems.length) return;
+    const ready = visibleItems.map(item => {
+      const quantity = committedQuantity(quantityText(item));
+      return quantity === null ? null : { ...item, quantity };
+    });
+    if (ready.some(item => item === null)) return;
+    const items = ready.filter((item): item is CartLine => item !== null);
     const serial = ++requestSerial.current;
     activePreview.current = serial;
-    updateCart(visibleItems);
+    updateCart(items);
     const selection = {
-      items: visibleItems.map(({ offer_id, quantity }) => ({ offer_id, quantity })),
+      items: items.map(({ offer_id, quantity }) => ({ offer_id, quantity })),
       requirements: history.at(-1)?.slice(0, 1000),
       history: history.slice(-8).map(line => line.slice(0, 500)),
     };
@@ -148,7 +197,7 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
   }
 
   async function confirm(payload: Confirmation) {
-    if (confirming.current || activePreview.current) return;
+    if (confirming.current || activePreview.current || quantityBlocked) return;
     confirming.current = true;
     setPending(undefined);
     setAttempt({ payload });
@@ -175,28 +224,31 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
   return <section aria-label="Черновик и уточнение цены" className="sl-selection">
     {cart.length > 0 && <details>
       <summary>Позиции черновика ({cart.length})</summary>
-      <ul>{cart.map(item => <li key={item.offer_id}>
-        <label>{item.name} · Количество <input type="number" min={1} max={10000}
-          value={item.quantity} disabled={busy} onChange={event => {
-            const quantity = Number(event.currentTarget.value);
-            if (Number.isInteger(quantity) && quantity >= 1 && quantity <= 10000) {
-              updateCart(cart.map(entry => entry.offer_id === item.offer_id ? { ...entry, quantity } : entry));
-            }
-          }} /></label>
-        <button type="button" className="secondary" disabled={busy}
-          onClick={() => updateCart(cart.filter(entry => entry.offer_id !== item.offer_id))}>Убрать</button>
-      </li>)}</ul>
+      <ul>{cart.map(item => {
+        const text = quantityText(item);
+        const invalid = quantityInvalid(item);
+        const hintId = quantityFieldId(item.offer_id);
+        return <li key={item.offer_id}>
+          <label>{item.name} · Количество <input type="number" min={1} max={10000} step={1}
+            inputMode="numeric" value={text} disabled={busy} aria-invalid={invalid || undefined}
+            aria-describedby={invalid ? hintId : undefined}
+            onChange={event => editQuantity(item.offer_id, event.currentTarget.value)} /></label>
+          {invalid && <p id={hintId} className="muted" role="alert">{QUANTITY_HINT}</p>}
+          <button type="button" className="secondary" disabled={busy}
+            onClick={() => { forgetQuantity(item.offer_id); updateCart(cart.filter(entry => entry.offer_id !== item.offer_id)); }}>Убрать</button>
+        </li>;
+      })}</ul>
     </details>}
     <div className="sl-offer-actions">
       {offer && cart.length < 12 && !selectedInCart && <button type="button" className="secondary"
         disabled={busy} onClick={() => updateCart([...cart, { ...offer, quantity: 1 }])}>Добавить к подбору</button>}
-      {!pending && !attempt && !record && <button type="button" disabled={busy || (cart.length >= 12 && !!offer && !selectedInCart)}
+      {!pending && !attempt && !record && <button type="button" disabled={busy || quantityBlocked || (cart.length >= 12 && !!offer && !selectedInCart)}
         onClick={() => void prepare()}>{simpleMissingPrice ? 'Уточнить цену' : 'Предпросмотр КП'}</button>}
     </div>
     {pending && <>
       <h3>Проверьте выбранные позиции</h3>
       <QuoteDetails snapshot={pending.preview} />
-      <button type="button" disabled={busy} onClick={() => void confirm(pending.payload)}>
+      <button type="button" disabled={busy || quantityBlocked} onClick={() => void confirm(pending.payload)}>
         {pending.preview.status === 'needs_manager' ? 'Подтвердить заявку менеджеру' : 'Подтвердить черновик'}
       </button>
     </>}
