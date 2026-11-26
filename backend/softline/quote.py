@@ -74,6 +74,13 @@ def _known(value):
     return isinstance(value, str) and value.strip().casefold() not in UNKNOWN
 
 
+def _availability(offer: dict) -> bool | None:
+    value = offer.get("available")
+    if isinstance(value, str):
+        value = {"true": True, "false": False}.get(value.strip().casefold())
+    return value if isinstance(value, bool) else None
+
+
 def _attr(offer, *keys):
     values = offer.get("attrs") or {}
     return next((values[key].strip() for key in keys if _known(values.get(key))), None)
@@ -116,6 +123,7 @@ def _line(offer: dict, quantity: int) -> dict:
     currency = CURRENCY.get(str(offer.get("currency") or "").strip().upper())
     period = _attr(offer, "Срок действия", "Период лицензии")
     unit = _attr(offer, "Единица измерения", "Единица лицензирования")
+    available = _availability(offer)
     limits = _purchase_limits(offer)
     unresolved = list(dict.fromkeys(
         f"количество по условию каталога «{bound['value']}»"
@@ -123,6 +131,8 @@ def _line(offer: dict, quantity: int) -> dict:
         if bound["minimum"] is None or quantity < bound["minimum"]
         or (bound["maximum"] is not None and quantity > bound["maximum"])
     ))
+    if available is False:
+        unresolved.append("availability")
     if unresolved:
         price = None
     else:
@@ -139,7 +149,7 @@ def _line(offer: dict, quantity: int) -> dict:
         "family": offer.get("family") or offer.get("group_id"),
         "version": offer.get("version") if _known(offer.get("version")) else None,
         "license_type": _attr(offer, "Тип лицензии", "Модель лицензирования"),
-        "quantity": quantity, "unit": unit, "period": period,
+        "quantity": quantity, "unit": unit, "period": period, "available": available,
         "price": money(price) if price is not None else None, "currency": currency,
         "amount": money(line_total) if line_total is not None else None,
         "unresolved": unresolved,
