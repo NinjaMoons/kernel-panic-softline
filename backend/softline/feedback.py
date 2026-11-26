@@ -1,5 +1,6 @@
 """Publish manager-reviewed Softline help through the existing knowledge registry."""
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -22,26 +23,62 @@ from backend.store import Store, rows
 from .journal import _redact
 
 
-TOPIC = "softline-portal-keys"
-TITLE = "Где найти ключи и дистрибутивы в личном кабинете Softline?"
-SOURCE = "https://docs.softline.com/ru-ru/lk/fulfillment"
 REVIEW_TTL = timedelta(days=90)
-_LOCATION = re.compile(r"\b(?:где|в каком разделе|в какой вкладке|как найти|как посмотреть)\b")
+_LOCATION = re.compile(r"\b(?:где|в каком разделе|в какой вкладке|как найти|как посмотреть|как узнать|как проверить)\b")
 _PORTAL = re.compile(r"\b(?:лк|личн\w+\s+кабинет\w*|дистрибутив\w*)\b")
 _KEYS = re.compile(r"\b(?:ключ\w*|дистрибутив\w*)\b")
 _OUT_OF_SCOPE = re.compile(
-    r"\b(?:цен[ауыей]|стоимост\w*|скидк\w*|оплат\w*|ндс|руб\w*|наличи\w*|остат\w*|"
+    r"\b(?:цен(?:а|у|ы|е|ой|ам|ами|ах)?|стоимост\w*|скидк\w*|оплат\w*|ндс|руб\w*|наличи\w*|остат\w*|"
     r"совместим\w*|подойдет|возврат\w*|поставк\w*|срок\w*|гаранти\w*|"
+    r"доставлен\w*|отменен\w*|оформлен\w*|выставлен\w*|отгружен\w*|"
     r"не\s+(?:могу|вижу|открыва|нашел)|ошибк\w*)\b|[₽€$]|\d"
 )
 
 
-def is_help_question(message: str) -> bool:
+@dataclass(frozen=True)
+class HelpTopic:
+    source_id: str
+    title: str
+    source_url: str
+    suggested_answer: str
+    subject: re.Pattern[str]
+    editable: bool = False
+
+
+_KEYS_TOPIC = HelpTopic(
+    "softline-portal-keys",
+    "Где найти ключи и дистрибутивы в личном кабинете Softline?",
+    "https://docs.softline.com/ru-ru/lk/fulfillment",
+    "После входа в личный кабинет откройте раздел «Дистрибутивы и ключи».",
+    _KEYS,
+    editable=True,
+)
+_PRODUCTS_TOPIC = HelpTopic(
+    "softline-portal-products",
+    "Где посмотреть список приобретённых продуктов Softline?",
+    "https://docs.softline.com/ru-ru/lk/products-overview",
+    "Войдите в личный кабинет Softline и откройте раздел «Продукты». Там можно найти приобретённое ПО.",
+    re.compile(r"\b(?:приобретенн\w*|купленн\w*)\s+(?:мною\s+|нами\s+)?(?:продукт\w*|лицензи\w*|по)\b"),
+)
+_ORDER_TOPIC = HelpTopic(
+    "softline-portal-order-status",
+    "Где посмотреть статус заказа в личном кабинете Softline?",
+    "https://docs.softline.com/ru-ru/lk/view-statuses",
+    "Войдите в личный кабинет Softline и откройте раздел «Счета и платежи». Проверьте статус в списке заказов.",
+    re.compile(r"\bстатус\w*\s+(?:моего\s+|нашего\s+|своего\s+)?заказ\w*\b"),
+)
+_TOPICS = {topic.source_id: topic for topic in (_KEYS_TOPIC, _PRODUCTS_TOPIC, _ORDER_TOPIC)}
+
+
+def _help_topic(message: str) -> HelpTopic | None:
     text = fold(message)
-    return (
-        len(text) <= 360 and not _OUT_OF_SCOPE.search(text) and not UNTRUSTED.search(text)
-        and all(pattern.search(text) for pattern in (_LOCATION, _PORTAL, _KEYS))
-    )
+    if (len(text) > 360 or _OUT_OF_SCOPE.search(text) or UNTRUSTED.search(text)
+            or not _LOCATION.search(text) or _redact(text, 360) != text):
+        return None
+    matches = [topic for topic in _TOPICS.values() if topic.subject.search(text)]
+    if len(matches) != 1 or (matches[0] is _KEYS_TOPIC and not _PORTAL.search(text)):
+        return None
+    return matches[0]
 
 
 class DraftRequest(BaseModel):
@@ -68,24 +105,32 @@ class FeedbackKnowledge:
                 )
             """)
 
-    def draft(self, event_id: UUID, answer: str):
+    def draft(self, event_id: UUID, answer: str, topic: HelpTopic):
         plain = " ".join(answer.split())
         normalized = fold(plain)
         if (
             _redact(plain, 900) != plain or "<" in plain or ">" in plain
             or any(pattern.search(normalized) for pattern in (_OUT_OF_SCOPE, UNTRUSTED, COMMERCIAL_CLAIM))
-            or not _KEYS.search(normalized)
         ):
             raise ValueError("Оставьте общую инструкцию без цен, сроков, контактов и данных клиента.")
-        record = KnowledgeRecord(source_id=TOPIC, title=TITLE, body=plain, effective_from=datetime.now(timezone.utc).date())
+        if topic.editable:
+            if not topic.subject.search(normalized):
+                raise ValueError("Ответ должен относиться к выбранной теме справки.")
+        elif normalized != fold(topic.suggested_answer):
+            raise ValueError("Для этой темы используйте предложенную инструкцию из официальной справки.")
+        else:
+            plain = topic.suggested_answer
+        record = KnowledgeRecord(
+            source_id=topic.source_id, title=topic.title, body=plain, effective_from=datetime.now(timezone.utc).date(),
+        )
         source = SourceRevision.from_record(record)
-        revision = sha256(f"{source.revision}\n{SOURCE}".encode()).hexdigest()
+        revision = sha256(f"{source.revision}\n{topic.source_url}".encode()).hexdigest()
         source = source.model_copy(update={"revision": revision})
         with self.store.transaction(write=True) as db:
             entries = store_import(db, [source])
             db.execute("""
                 INSERT INTO softline_feedback_origins VALUES (?,?,?) ON CONFLICT(revision) DO NOTHING
-            """, (revision, str(event_id), SOURCE))
+            """, (revision, str(event_id), topic.source_url))
         return entries[0]
 
     def entries(self):
@@ -93,8 +138,8 @@ class FeedbackKnowledge:
             candidates = rows(db, """
                 SELECT s.*, o.source_url FROM intel_sources s
                 JOIN softline_feedback_origins o USING(revision)
-                WHERE s.kind='kb' AND s.source_id=? ORDER BY s.last_seen DESC, s.revision LIMIT 40
-            """, (TOPIC,))
+                WHERE s.kind='kb' ORDER BY s.last_seen DESC, s.revision LIMIT 40
+            """)
             return [
                 {**stage_view(db, item, self.store.dataset), "source_url": item["source_url"]}
                 for item in candidates
@@ -102,17 +147,25 @@ class FeedbackKnowledge:
 
     def decide(self, revision: str, decision: Decision):
         with self.store.transaction(write=True) as db:
+            entry = db.execute("""
+                SELECT s.source_id FROM intel_sources s JOIN softline_feedback_origins o USING(revision)
+                WHERE s.kind='kb' AND s.revision=?
+            """, (revision,)).fetchone()
+            if entry is None or entry["source_id"] not in _TOPICS:
+                return None
+            source_id = entry["source_id"]
             if decision.action == "revoke":
-                revoke_knowledge(db, TOPIC, revision)
+                revoke_knowledge(db, source_id, revision)
                 return {"status": "revoked", "revision": revision}
-            return review(db, kind="kb", source_id=TOPIC, revision=revision, decision=decision.action,
+            return review(db, kind="kb", source_id=source_id, revision=revision, decision=decision.action,
                           expected_active_revision=decision.expected_active_revision, dataset=self.store.dataset)
 
     def answer(self, message: str):
-        if not is_help_question(message):
+        topic = _help_topic(message)
+        if topic is None:
             return None
         with self.store.transaction() as db:
-            article = active_knowledge(db).get(TOPIC)
+            article = active_knowledge(db).get(topic.source_id)
             approved = None
             if article:
                 since = (datetime.now(timezone.utc) - REVIEW_TTL).isoformat()
@@ -120,12 +173,13 @@ class FeedbackKnowledge:
                     SELECT o.source_url FROM softline_feedback_origins o
                     JOIN intel_reviews r USING(revision)
                     WHERE o.revision=? AND r.kind='kb' AND r.source_id=? AND r.decision='publish' AND r.at>=?
-                """, (article["revision"], TOPIC, since)).fetchone()
+                    AND o.source_url=?
+                """, (article["revision"], topic.source_id, since, topic.source_url)).fetchone()
         if approved:
             return {
                 "path": "C", "status": "answered", "offers": [],
                 "answer": article["body"],
-                "sources": [{"offer_id": TOPIC, "url": approved["source_url"], "revision": article["revision"],
+                "sources": [{"offer_id": topic.source_id, "url": topic.source_url, "revision": article["revision"],
                              "kind": "knowledge"}],
             }
         return {
@@ -142,17 +196,30 @@ def feedback_router(knowledge, journal, access):
 
     router = APIRouter(prefix="/api/softline/knowledge/manager", dependencies=[Depends(authorize)])
 
+    def event_topic(event_id: UUID) -> HelpTopic:
+        event = journal.manager_event(event_id)
+        topic = _help_topic(event["question"]) if event and event["outcome"] == "manager_request" else None
+        if topic is None:
+            raise HTTPException(404, "В журнале не найден подходящий вопрос к менеджеру.")
+        return topic
+
     @router.get("/entries")
     def entries():
         return {"records": knowledge.entries()}
 
+    @router.get("/context/{event_id}")
+    def context(event_id: UUID):
+        topic = event_topic(event_id)
+        return {
+            "title": topic.title, "source_url": topic.source_url,
+            "suggested_answer": topic.suggested_answer, "editable": topic.editable,
+        }
+
     @router.post("/drafts")
     def draft(body: DraftRequest):
-        event = journal.manager_event(body.event_id)
-        if not event or event["outcome"] != "manager_request" or not is_help_question(event["question"]):
-            raise HTTPException(404, "В журнале не найден подходящий вопрос к менеджеру.")
+        topic = event_topic(body.event_id)
         try:
-            return knowledge.draft(body.event_id, body.answer)
+            return knowledge.draft(body.event_id, body.answer, topic)
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
 
