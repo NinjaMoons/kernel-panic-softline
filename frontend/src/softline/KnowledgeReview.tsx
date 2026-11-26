@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api, errorText } from '../api';
+import { api, ApiError, errorText } from '../api';
 
 const prefix = '/api/softline/knowledge/manager';
 
@@ -25,15 +25,33 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const [records, setRecords] = useState<Entry[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [conflictDetail, setConflictDetail] = useState('');
+  const [entriesStale, setEntriesStale] = useState(false);
+  const [refreshError, setRefreshError] = useState('');
+  const deciding = useRef(false);
+  const refreshSequence = useRef(0);
   const context = review?.eventId === eventId ? review?.context : undefined;
+  const decisionsLocked = busy || entriesStale;
 
   async function refresh() {
-    const result = await api<{ records: Entry[] }>(prefix + '/entries');
-    setRecords(result.records);
+    const sequence = ++refreshSequence.current;
+    try {
+      const result = await api<{ records: Entry[] }>(prefix + '/entries');
+      if (sequence !== refreshSequence.current) return;
+      if (!Array.isArray(result?.records)) throw new ApiError(0, 'Сервер не вернул очередь проверки.');
+      setRecords(result.records);
+      setEntriesStale(false);
+      setRefreshError('');
+    } catch (problem) {
+      if (sequence !== refreshSequence.current) return;
+      setEntriesStale(true);
+      setRefreshError(errorText(problem));
+    }
   }
 
   useEffect(() => {
-    void refresh().catch(problem => setError(errorText(problem)));
+    void refresh();
+    return () => { refreshSequence.current += 1; };
   }, []);
 
   useEffect(() => {
@@ -67,23 +85,43 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
     }
   }
 
+  async function retryEntries() {
+    if (!entriesStale || busy) return;
+    setBusy(true);
+    setRefreshError('');
+    await refresh();
+    setBusy(false);
+  }
+
   async function decide(entry: Entry, action: 'publish' | 'reject' | 'revoke') {
+    if (deciding.current || decisionsLocked) return;
+    deciding.current = true;
     setBusy(true);
     setError('');
     try {
       await api(prefix + '/entries/' + entry.revision, {
         action, expected_active_revision: entry.expected_active_revision,
       });
+      setConflictDetail('');
       await refresh();
     } catch (problem) {
-      setError(errorText(problem));
+      if (problem instanceof ApiError && problem.status === 409) {
+        setConflictDetail(errorText(problem));
+        await refresh();
+      } else {
+        setError(errorText(problem));
+      }
     } finally {
+      deciding.current = false;
       setBusy(false);
     }
   }
 
   return <section aria-label="Проверенные ответы" className="panel pad">
     <h2>Проверенные ответы</h2>
+    {conflictDetail && <p role="alert">{conflictDetail}</p>}
+    {refreshError && <p role="alert">{refreshError}</p>}
+    {entriesStale && <button type="button" disabled={busy} onClick={() => void retryEntries()}>Повторить обновление</button>}
     {error && <p role="alert">{error}</p>}
     {eventId && context && <form onSubmit={save}>
       <h3>{context.title}</h3>
@@ -102,12 +140,12 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
           draft: 'Черновик', published: 'Опубликован', rejected: 'Отклонён', superseded: 'Снят',
         }[entry.status]}</p>
       {entry.status === 'draft' && <div className="sl-offer-actions">
-        <button type="button" disabled={busy}
+        <button type="button" disabled={decisionsLocked}
           onClick={() => void decide(entry, 'publish')}>Опубликовать проверенный ответ</button>
-        <button type="button" className="secondary" disabled={busy}
+        <button type="button" className="secondary" disabled={decisionsLocked}
           onClick={() => void decide(entry, 'reject')}>Отклонить</button>
       </div>}
-      {entry.status === 'published' && <button type="button" className="secondary" disabled={busy}
+      {entry.status === 'published' && <button type="button" className="secondary" disabled={decisionsLocked}
         onClick={() => void decide(entry, 'revoke')}>Отозвать ответ</button>}
     </article>)}
   </section>;
