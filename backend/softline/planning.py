@@ -91,7 +91,7 @@ class LocalPlanner:
         ):
             return baseline, {}
         text = _normalized(message)
-        if baseline["path"] == "A" and requires_exact_item(text) and SKU_REFERENCE.search(text):
+        if requires_exact_item(text) and SKU_REFERENCE.search(text):
             return baseline, {}
         if not self.capacity.acquire(blocking=False):
             return baseline, {"model_status": "busy"}
