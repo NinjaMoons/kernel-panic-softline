@@ -12,7 +12,7 @@ from backend.agent_core import OllamaStructured
 from backend.model_gateway import GuardedGateway
 
 from .consultation import (
-    BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, consult, requires_exact_item,
+    BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration, consult, requires_exact_item,
 )
 from .references import SKU_REFERENCE
 
@@ -92,6 +92,8 @@ class LocalPlanner:
         ):
             return baseline, {}
         text = _normalized(message)
+        if baseline["path"] == "C" and _outside_catalog_duration(text):
+            return baseline, {}
         if requires_exact_item(text) and SKU_REFERENCE.search(text):
             return baseline, {}
         if not self.capacity.acquire(blocking=False):
