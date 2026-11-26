@@ -11,7 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.agent_core import OllamaStructured
 from backend.model_gateway import GuardedGateway
 
-from .consultation import BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, consult, requires_exact_item
+from .consultation import (
+    BUDGET, COUNT, PLATFORM_REQUIREMENT, SKU_REFERENCE, TURN_CHANGE, consult, requires_exact_item,
+)
 
 
 TOPICS = {
@@ -85,6 +87,9 @@ class LocalPlanner:
             or baseline["offers"] or baseline["sources"]
             or (baseline["path"], baseline["status"]) == ("A", "unknown")
         ):
+            return baseline, {}
+        text = _normalized(message)
+        if baseline["path"] == "A" and requires_exact_item(text) and SKU_REFERENCE.search(text):
             return baseline, {}
         if not self.capacity.acquire(blocking=False):
             return baseline, {"model_status": "busy"}
