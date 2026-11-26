@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from .knowledge import store_policy
 from .license_facts import license_lifecycle
+from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
 
 
@@ -134,6 +135,9 @@ NAMED_SPAN = re.compile(
     r"(?<![\w@./-])[a-z][a-z0-9]*(?:[ \t]+(?:[a-z][a-z0-9]*|\d{1,4}(?:\.\d{1,2}){0,2})){1,8}\b"
 )
 PLATFORM_CONTEXT = re.compile(r"\b(?:для|под|на|совместим\w*\s+с)\s+(?:ос\s+)?$")
+VM_HOST_CONTEXT = re.compile(r"\b(?:хост\w*|гостев\w+)\b")
+GUEST_PLATFORM = re.compile(r"\bгостев\w*\s+(?:систем\w*|ос)\s+" + PLATFORM.pattern)
+HOSTED_BACKUP = re.compile(r"\b(?:облачн\w*|cloud)\b")
 ALTERNATIVE = r"(?:аналог\w*|альтернатив\w*|замен\w*)"
 ASK_ALTERNATIVE = re.compile(
     r"\b(?:подойдет|подойдут|рассмотрю|рассмотрим|предложите|подберите|есть ли|можно)\s+"
@@ -483,6 +487,10 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     requirements = (previous + " " + message).strip()[-700:]
     state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[])
     normalized = _clean(requirements)
+    if purpose_conflict(normalized):
+        state["clarification"] = "goal"
+        return _result("Уточните, какую из задач нужно решить первой.", state, "B", "clarify")
+    purpose = discover_purpose(normalized)
     if _unclear_count(normalized):
         state["clarification"] = "scope"
         return _result(COUNT_QUESTION, state, "B", "clarify")
@@ -491,15 +499,16 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         state["clarification"] = "scope"
         return _result(LICENSE_QUESTION, state, "B", "clarify")
     state["license_kind"] = requested_license
-    topics = [(pattern, aliases) for pattern, aliases in TOPICS if pattern.search(normalized)]
+    topics = [] if purpose else [(pattern, aliases) for pattern, aliases in TOPICS if pattern.search(normalized)]
     if ANTIVIRUS.search(normalized):
         topics = [(pattern, aliases) for pattern, aliases in topics if pattern is not PROTECTION]
     query = _query(search_text)
-    if not topics and len(query.split()) < 2:
+    if not purpose and not topics and len(query.split()) < 2:
         state["clarification"] = "goal"
         return _result("Какую задачу должно решить ПО? Например, защитить почту или организовать резервное копирование.", state, "B", "clarify")
     count = COUNT.search(normalized)
-    platforms = PLATFORM.findall(normalized)
+    platform_scope = GUEST_PLATFORM.sub(" ", normalized) if purpose and purpose.key == "vm_backup" else normalized
+    platforms = PLATFORM.findall(platform_scope)
     if re.search(r"\b(?:не|без)\s+(?:только\s+)?(?:для\s+)?" + PLATFORM.pattern, normalized):
         state["clarification"] = "scope"
         state["requirements"] = _words(PLATFORM.sub("", normalized))
@@ -507,16 +516,33 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     if state["clarification"] != "scope" and count is None and not platforms:
         state["clarification"] = "scope"
         return _result("Для какой среды или числа пользователей нужен продукт?", state, "B", "clarify")
+    if purpose and purpose.needs_unit_question(normalized):
+        state["clarification"] = "scope"
+        return _result(
+            "Уточните единицу лицензирования резервного копирования: физические хосты, виртуальные машины или процессоры.",
+            state, "B", "clarify",
+        )
     state.update(query=query, clarification="")
     server = MAIL_SERVER.search(normalized)
-    canonical = ["почтовый сервер"] if server else []
-    broad = tuple(dict.fromkeys([*canonical, query, *(alias for _, entries in topics for alias in entries)]))[:7]
+    canonical = purpose.query_terms if purpose else (["почтовый сервер"] if server else [])
+    broad = tuple(dict.fromkeys([*canonical, query, *(alias for _, entries in topics for alias in entries)]))
+    broad = broad[:3 if purpose else 7]
     domestic = DOMESTIC.search(normalized) is not None
     budget = BUDGET.search(normalized)
     software_only = SOFTWARE_ONLY.search(normalized)
     direct_purposes = [pattern for pattern in (ANTIVIRUS, DOCUMENTS, BACKUP) if pattern.search(normalized)]
 
     def eligible(row: Offer) -> bool:
+        if purpose and (
+            not purpose.matches(row) or not purpose.confirms_capacity(row, normalized)
+            or not purpose.confirms_platform_scope(row, normalized)
+        ):
+            return False
+        if (
+            purpose and purpose.key == "vm_backup" and VM_HOST_CONTEXT.search(normalized)
+            and HOSTED_BACKUP.search(_clean(row["name"])) and not HOSTED_BACKUP.search(normalized)
+        ):
+            return False
         if requested_license and license_lifecycle(row).kind != requested_license:
             return False
         if software_only:
@@ -546,7 +572,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
 
     rows = {
         row["offer_id"]: row for term in broad if term
-        for row in catalog.search(term, limit=MAX_CANDIDATES, diversify=True, accepts=eligible)
+        for row in catalog.search(term, limit=8 if purpose else MAX_CANDIDATES, diversify=True, accepts=eligible)
     }
     selected = []
     seen_families = set()
@@ -686,6 +712,10 @@ def consult(
         if change:
             current = _state(None)
             text = message = follow_up
+        elif current["clarification"] == "scope" and VM_HOST_CONTEXT.search(text) and not requires_exact_item(text):
+            previous_purpose = discover_purpose(current["requirements"])
+            if previous_purpose and previous_purpose.key == "vm_backup":
+                return _discover(catalog, text, current)
     if discovery_hint:
         discovery_state = current if current["path"] == "B" else _state(None)
         return _discover(catalog, discovery_hint + ". " + text, discovery_state)
@@ -748,6 +778,8 @@ def consult(
                 query = name
                 remembered_query = query + " без cal" if exclude_cal else query
     if not strict_item and not anchored_rows and not rejected_name:
+        if discover_purpose(text) or purpose_conflict(text):
+            return _discover(catalog, text, _state(None))
         if not requested_license or not query:
             if current["path"] == "B" and (current["clarification"] or domestic_analogue):
                 return _discover(catalog, text, current)
