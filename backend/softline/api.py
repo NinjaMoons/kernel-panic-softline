@@ -45,12 +45,26 @@ def _continuation_state(raw):
     if not any(text_fields) or any(_redact(text, len(text)) != text for text in text_fields):
         return None
     if state["clarification"] not in {
-        "backup_local", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
+        "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
         "mail_license", "mail_tier", "photo_scope", "science_duration", "scope",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
     return state
+
+
+def _clarification_actions(state):
+    if pending := state.get("deferred_goals"):
+        return goal_actions(pending, first=state["clarification"] == "goal_priority")
+    if state.get("device_count") and state.get("clarification") == "device_budget":
+        labels = "На весь пакет", "На одно устройство"
+    elif state.get("mail_seats") and state.get("clarification") == "mail_license":
+        labels = ("Подписка ещё действует", "Подписка просрочена") if state["license_kind"] == "renewal" else (
+            "Первичная лицензия", "Продление подписки",
+        )
+    else:
+        return []
+    return [{"label": label, "message": label} for label in labels]
 
 
 class TimedCatalog:
@@ -176,8 +190,8 @@ def contest_profile(root: Path):
                 if state is None:
                     return None
                 result = {"event_id": continuation["event_id"], "state": state}
-                if pending := state.get("deferred_goals"):
-                    result["actions"] = goal_actions(pending, first=state["clarification"] == "goal_priority")
+                if actions := _clarification_actions(state):
+                    result["actions"] = actions
                 return result
 
         @app.delete("/api/softline/journal/sessions/{session_id}")
@@ -288,6 +302,9 @@ def contest_profile(root: Path):
             **planning,
         }
         result["features"] = {"quote": quote_enabled}
+        if result["status"] == "clarify" and not result.get("actions"):
+            if actions := _clarification_actions(result["state"]):
+                result["actions"] = actions
         if event_scope is not None:
             try:
                 outcome = "manager_request" if knowledge_lookup and result["status"] == "unknown" else None

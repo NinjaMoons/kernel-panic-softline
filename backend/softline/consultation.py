@@ -73,6 +73,10 @@ BUDGET = re.compile(
     r"(₽|рубл(?:ь|я|ей)\b|руб\b\.?|р\b\.?|rub\b|rur\b|usd\b|eur\b|доллар\w*\b|евро\b|[$€])"
 )
 EXPLICIT_PRICE_CAP = re.compile(r"\b(?:не дороже|бюджет(?:ом)?(?: до)?)\s+\d")
+_PACKAGE_BUDGET = re.compile(
+    r"\b(?:на|за|для)\s+(?:(?:весь|целый)\s+(?:пакет|комплект)|всю\s+лицензию)\b"
+)
+_PER_DEVICE_BUDGET = re.compile(r"\b(?:на|за)\s+(?:один\s+пк|одно\s+устройство)\b")
 DISCOVERY = re.compile(
     r"\b(?:подбер\w*|подобр\w*|ищ\w*|посовет\w*|порекоменду\w*|аналог\w*|не знаю)\b"
 )
@@ -214,6 +218,21 @@ _SELECTED_SCOPE_AMBIGUITY = re.compile(r"\b(?:не|без|только|лишь|
 _SELECTED_PLATFORM_QUESTION = re.compile(r"\b(?:совместим\w*|работа\w*|поддерж\w*|подойд\w*|подход\w*|запуска\w*)\b")
 _SELECTED_PLATFORM_SHORTHAND = re.compile(PLATFORM.pattern + r"\s+(?:и|или|либо)\s+\d{1,2}(?:\.\d{1,2}){0,2}\b")
 _SELECTED_DURATION = re.compile(r"\b" + DURATION_NOUN + r"\b")
+_PRICE_PLATFORM_ALTERNATIVES = re.compile(
+    PLATFORM.pattern + r"\s*(?:(?:или|либо|до|(?:и\s+)?(?:новее|выше))\b|[-–—]\s*\d)"
+    r"|\b(?:от|начиная\s+с)\s+" + PLATFORM.pattern
+)
+_PRICE_PLATFORM_NEGATION = re.compile(
+    r"\b(?:не|без)\s+(?:(?:работа\w*|поддерж\w*|совместим\w*|только|ниже|выше|раньше)\s+)?"
+    r"(?:(?:на|для|под|в|с)\s+)?" + PLATFORM.pattern
+)
+_TRANSFER_LICENSE = re.compile(r"\b(?:перенос\w*|перенес\w*|перенест\w*|перепривяз\w*|перепривяж\w*)\b")
+_LICENSE_ENTITLEMENT = re.compile(r"\b(?:лицензи\w*|подписк\w*|активаци\w*|ключ\w*)\b")
+_INCLUDED_ENTITLEMENT = re.compile(
+    r"\b(?:включ\w*|вход\w*|предусмотр\w*|предоставл\w*|бесплат\w*)\b"
+)
+_TECH_SUPPORT = re.compile(r"\b(?:техподдерж\w*|техническ\w+\s+поддерж\w*)\b")
+_UPDATES = re.compile(r"\bобновл\w*\b")
 _SELECTED_EDITION_FIELDS = (
     ("Версия", re.compile(r"\bверси\w*\b")),
     ("Редакция", re.compile(r"\bредакци\w*\b")),
@@ -550,11 +569,7 @@ def _answer_selected_catalog_fact(
         return _result(f"Уточните артикул версии для {target}. Цена выбранной позиции к ней не привязана.",
                        state, "C", "clarify")
     if kind in {"platform", "price_platform"}:
-        label = "Операционная система"
-        value = view["attrs"].get(label)
-        evidence = (re.sub(r"\bwindows\s+server(?:\s+20\d{2})?\b", " ", _clean(value))
-                    if value and target == "windows" else value)
-        if evidence and has_source and _supports_platform({"attrs": {label: evidence}}, target):
+        if _documented_catalog_platform(offer, target):
             answer = f'{view["name"]}. По записи каталога. Поддерживаемая ОС — {target}.'
             if kind == "price_platform":
                 prices = _proven_fields(offer, "price", FACTS[2][2])
@@ -706,10 +721,74 @@ def _proven_fields(offer: Mapping[str, Any], field: str, keys: re.Pattern) -> li
     return list(dict.fromkeys(values))[:4]
 
 
+def _documented_catalog_platform(offer: Offer, platform: str) -> bool:
+    attrs = _attrs(offer)
+    label = "Операционная система"
+    evidence = attrs.get(label)
+    if not evidence or not _source_url(offer.get("url")) or not (offer.get("source_revision") or offer.get("revision")):
+        return False
+    if platform == "windows":
+        evidence = re.sub(r"\bwindows\s+server(?:\s+20\d{2})?\b", " ", _clean(evidence))
+    return _supports_platform({"attrs": {label: evidence}}, platform) and _supports_platform(offer, platform)
+
+
+def _catalog_price_scope(offer: Offer, text: str, query: str) -> tuple[str, ...]:
+    """Return the OS constraints for which this price cannot be shown."""
+    if not FACTS[2][1].search(text):
+        return ()
+    wording = SKU_REFERENCE.sub(" ", text)
+    # A platform name inside the verified product title identifies the product.
+    if query and PLATFORM.search(query) and _exact_catalog_title(offer, query):
+        wording = wording.replace(query, " ", 1)
+    platforms = tuple(dict.fromkeys(PLATFORM.findall(wording)))
+    if _PRICE_PLATFORM_ALTERNATIVES.search(wording) or _PRICE_PLATFORM_NEGATION.search(wording):
+        return platforms
+    if _SELECTED_PLATFORM_SHORTHAND.search(wording):
+        return platforms
+    return tuple(platform for platform in platforms if not _documented_catalog_platform(offer, platform))
+
+
+def _blocked_catalog_price(
+    state: dict[str, Any], text: str, platforms: tuple[str, ...],
+) -> dict[str, Any]:
+    state["clarification"] = "selected_catalog_fact"
+    fields = ["совместимость с " + ", ".join(platforms), "цена"]
+    if FACTS[-1][1].search(text):
+        fields.append("версия")
+    return _result(
+        "Для указанных условий в записи каталога не подтверждены: "
+        + ", ".join(fields) + ". Уточните нужную ОС или артикул.",
+        state, "C", "unknown",
+    )
+
+
+def _catalog_entitlement_questions(text: str) -> tuple[str, ...]:
+    names = []
+    if _TRANSFER_LICENSE.search(text) and _LICENSE_ENTITLEMENT.search(text):
+        names.append("перенос лицензии или активации")
+    if _INCLUDED_ENTITLEMENT.search(text):
+        if _UPDATES.search(text):
+            names.append("обновления в составе лицензии")
+        if _TECH_SUPPORT.search(text):
+            names.append("техническая поддержка в составе лицензии")
+    return tuple(names)
+
+
+def _unconfirmed_catalog_entitlements(state: dict[str, Any], entitlements: tuple[str, ...]) -> dict[str, Any]:
+    state["clarification"] = "selected_catalog_fact"
+    return _result(
+        "В записи каталога по этой позиции не подтверждены: "
+        + "; ".join(entitlements) + ". Условия уточните в Softline Store.",
+        state, "C", "unknown",
+    )
+
+
 def _answer_question(
     message: str, state: dict[str, Any], offer: Offer, *, exact_field: str | None = None,
 ) -> dict[str, Any]:
     text = _clean(message)
+    if entitlements := _catalog_entitlement_questions(text):
+        return _unconfirmed_catalog_entitlements(state, entitlements)
     if exact_field:
         view = _view(offer)
         if (value := view["attrs"].get(exact_field)) and view["url"] and (
@@ -722,6 +801,8 @@ def _answer_question(
             f'{view["name"]}. В записи каталога не подтверждено поле «{exact_field}».',
             {**state, "selected_offer_id": None, "candidate_ids": []}, "C", "unknown",
         )
+    if blocked := _catalog_price_scope(offer, text, state["query"]):
+        return _blocked_catalog_price(state, text, blocked)
     facts = [(key, labels) for key, match, labels in FACTS if match.search(text)]
     if not facts and PLATFORM.search(text):
         facts = [("platform", FACTS[4][2])]
@@ -1085,11 +1166,16 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     broad = tuple(dict.fromkeys([*canonical, query, *(alias for _, entries in topics for alias in entries)]))
     broad = broad[:3 if purpose else 7]
     domestic = DOMESTIC.search(normalized) is not None
-    budget = BUDGET.search(normalized)
+    budget_text = _clean(_PER_DEVICE_BUDGET.sub(" ", _PACKAGE_BUDGET.sub(" ", normalized))) if devices else normalized
+    budget = BUDGET.search(budget_text)
+    package_budget = bool(devices and _PACKAGE_BUDGET.search(normalized))
+    per_device_budget = bool(devices and _PER_DEVICE_BUDGET.search(normalized))
+    needs_budget_evidence = False
     software_only = SOFTWARE_ONLY.search(normalized)
     direct_purposes = [pattern for pattern in (ANTIVIRUS, DOCUMENTS, BACKUP) if pattern.search(normalized)]
 
     def eligible(row: Offer) -> bool:
+        nonlocal needs_budget_evidence
         if devices and (
             not ANTIVIRUS.search(_clean(row["name"]))
             or not license_devices.supports_devices(row, devices, private_buyer=state["device_personal"])
@@ -1140,7 +1226,12 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
                 return False
         if count and _too_many_users(row, int(count[1]), include_mail_package=server):
             return False
-        return not budget or _within_budget(row, budget, count[1] if count else str(devices) if devices else None)
+        if devices and budget:
+            fits = _package_within_budget(row, budget, devices) if package_budget and not per_device_budget else None
+            if fits is None:
+                needs_budget_evidence = True
+            return fits is True
+        return not budget or _within_budget(row, budget, count[1] if count else None)
 
     rows = {
         row["offer_id"]: row for term in broad if term
@@ -1173,6 +1264,20 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
                 state, "B", "clarify",
             )
         if devices:
+            if budget and needs_budget_evidence:
+                if not package_budget and not per_device_budget:
+                    state["clarification"] = "device_budget"
+                    return _result("Этот бюджет на весь пакет лицензий или на одно устройство?",
+                                   state, "B", "clarify")
+                unit = "одного устройства" if per_device_budget else "всего пакета"
+                return _result(
+                    f"В каталоге не подтверждена стоимость {unit} для подходящих лицензий. "
+                    "Чтобы проверить бюджет, уточните единицу цены по артикулу у менеджера.",
+                    state, "B", "unknown",
+                )
+            if budget:
+                return _result("Подтверждённого пакета для заданной ОС, числа устройств и бюджета не нашёл.",
+                               state, "B", "unknown")
             return _result(
                 f"В каталоге не нашёл антивируса с подтверждённой лицензией на {devices} устройств "
                 "для указанной ОС и остальных условий. Можно уточнить требования или проверить конкретный артикул.",
@@ -1284,6 +1389,15 @@ def _within_budget(row: Offer, budget: re.Match, count: str | None) -> bool:
         return offer_price.is_finite() and 0 < offer_price <= ceiling
     except InvalidOperation:
         return False
+
+
+def _package_within_budget(row: Offer, budget: re.Match, devices: int) -> bool | None:
+    if not license_devices.confirms_fixed_purchase_unit(row, devices):
+        return None
+    from .quote import _line
+    if _line(row, 1)["amount"] is None:
+        return None
+    return _within_budget(row, budget, None)
 
 
 def _mail_seat_tier(row: Offer) -> int | None:
@@ -1460,6 +1574,10 @@ def _consult_single(
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
+        if not change and current["clarification"] == "device_budget" and (
+            _PACKAGE_BUDGET.fullmatch(follow_up.rstrip(" .!?")) or _PER_DEVICE_BUDGET.fullmatch(follow_up.rstrip(" .!?"))
+        ):
+            return _discover(catalog, follow_up, current)
         if science := discover_scientific_purpose(current["requirements"]):
             if revised := science.replace_duration(current["requirements"], follow_up):
                 return _discover(catalog, revised, _state(None))
@@ -1588,7 +1706,8 @@ def _consult_single(
     if exclude_cal:
         query = _words(NO_CAL.sub(" ", query))
     remembered_query = query + " без cal" if exclude_cal else query
-    facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text) or _outside_catalog_duration(text)
+    entitlements = _catalog_entitlement_questions(text)
+    facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text) or _outside_catalog_duration(text) or entitlements
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
     exact_field = _exact_catalog_field(text)
     other_fact_question = bool(facts and FACT_QUESTION.search(text) and not domestic_analogue)
@@ -1763,6 +1882,15 @@ def _consult_single(
         primary = [row for row in rows if not ADD_ON.search(_clean(row["name"]))]
         if primary:
             rows = primary
+    returns_candidates = len(rows) > 1 or relaxed or corrected or (count and not count_confirmed)
+    if fact_question and rows and entitlements and returns_candidates:
+        return _unconfirmed_catalog_entitlements(_state({"query": remembered_query}), entitlements)
+    if fact_question and rows and FACTS[2][1].search(text) and returns_candidates:
+        scopes = [_catalog_price_scope(row, text, remembered_query) for row in rows]
+        rows = [row for row, scope in zip(rows, scopes, strict=True) if not scope]
+        if not rows:
+            blocked = tuple(dict.fromkeys(platform for scope in scopes for platform in scope))
+            return _blocked_catalog_price(_state({"query": remembered_query}), text, blocked)
     rows = rows[:MAX_CANDIDATES]
     if not rows:
         if devices:

@@ -57,6 +57,11 @@ type SessionContinuation = {
 };
 const QuoteActions = lazy(() => import('./QuoteActions').then(module => ({ default: module.QuoteActions })));
 const erasedDialogueDetail = 'История диалога удалена. Начните новый диалог.';
+const offerQuestions = [
+  { label: 'ОС', message: 'Какие ОС поддерживает выбранная позиция?' },
+  { label: 'Срок лицензии', message: 'Какой срок действия выбранной лицензии?' },
+  { label: 'Цена в каталоге', message: 'Сколько стоит выбранная позиция в каталоге?' },
+];
 
 function isErasedDialogue(reason: unknown): reason is ApiError {
   return reason instanceof ApiError && reason.status === 409 && reason.message === erasedDialogueDetail;
@@ -110,9 +115,10 @@ function FactList({ facts }: { facts: [string, string][] }) {
   </dl>;
 }
 
-function OfferCard({ offer, selected, onSelect }: {
+function OfferCard({ offer, selected, position, onSelect }: {
   offer: Offer;
   selected: boolean;
+  position?: number;
   onSelect?: () => void;
 }) {
   const href = sourceUrl(offer.url);
@@ -132,7 +138,10 @@ function OfferCard({ offer, selected, onSelect }: {
     <div className="sl-offer-info">
       <span>{[offer.vendor, offer.category].filter(Boolean).join(' · ')}</span>
       <strong>{offer.name}</strong>
-      <span className="sl-sku">ID в каталоге {offer.offer_id}</span>
+      <span className="sl-sku">
+        {position !== undefined && <><span>Вариант {position}</span> · </>}
+        <span>ID в каталоге {offer.offer_id}</span>
+      </span>
     </div>
     {facts.length > 0 && <FactList facts={facts.slice(0, 4)} />}
     {facts.length > 4 && <details>
@@ -191,9 +200,11 @@ function clearSelectedOffer(current: unknown) {
   return { ...record, selected_offer_id: null };
 }
 
-function canSelect(state: unknown, offerId: string) {
-  return !!(state && typeof state === 'object' && 'candidate_ids' in state
-    && Array.isArray(state.candidate_ids) && state.candidate_ids.includes(offerId));
+function candidatePosition(state: unknown, offerId: string): number | undefined {
+  if (state && typeof state === 'object' && 'candidate_ids' in state && Array.isArray(state.candidate_ids)) {
+    const index = state.candidate_ids.indexOf(offerId);
+    if (index >= 0) return index + 1;
+  }
 }
 
 export function SoftlineChat() {
@@ -201,6 +212,7 @@ export function SoftlineChat() {
   const [draft, setDraft] = useState('');
   const [state, setState] = useState<unknown>(undefined);
   const [selection, setSelection] = useState<Offer | null>(null);
+  const [explicitSelection, setExplicitSelection] = useState<string>();
   const [pendingSelection, setPendingSelection] = useState<string>();
   const [sending, setSending] = useState(false);
   const [restoring, setRestoring] = useState(false);
@@ -267,6 +279,7 @@ export function SoftlineChat() {
         setTurns(history);
         setState(undefined);
         setSelection(null);
+        setExplicitSelection(undefined);
         setPendingSelection(undefined);
         void refreshMemory(saved, token);
         const newest = events[0];
@@ -338,18 +351,23 @@ export function SoftlineChat() {
     void send(draft);
   }
 
-  async function send(text: string, origin: 'composer' | 'goal' = 'composer') {
+  async function send(text: string, origin: 'composer' | 'goal' | 'offer-question' = 'composer') {
     const message = text.trim();
     if (!message || inFlight.current || restoring || erasing || dialogueErased) return;
     const goalAction = origin === 'goal';
-    const offerId = goalAction ? undefined : pendingSelection;
+    const offerQuestion = origin === 'offer-question';
+    const offerId = goalAction ? undefined : offerQuestion ? questionOfferId : pendingSelection;
+    if (offerQuestion && !offerId) return;
     const requestState = goalAction ? clearSelectedOffer(state) : state;
     const token = ++epoch.current;
     inFlight.current = true;
     if (goalAction) {
       setState(requestState);
       setSelection(null);
+      setExplicitSelection(undefined);
       setPendingSelection(undefined);
+    } else if (offerQuestion) {
+      setPendingSelection(offerId);
     }
     setMemory(null);
     setSending(true);
@@ -394,6 +412,7 @@ export function SoftlineChat() {
       const id = selectedId(result.state);
       setSelection(result.offers.find(offer => offer.offer_id === id)
         ?? (!goalAction && selection?.offer_id === id ? selection : null));
+      if (id !== explicitSelection) setExplicitSelection(undefined);
       setPendingSelection(undefined);
       pendingRequest.current = undefined;
       setDraft('');
@@ -438,6 +457,7 @@ export function SoftlineChat() {
     setDraft(keptDraft);
     setState(undefined);
     setSelection(null);
+    setExplicitSelection(undefined);
     setPendingSelection(undefined);
     setError('');
     setSending(false);
@@ -480,6 +500,7 @@ export function SoftlineChat() {
   function choose(offer: Offer) {
     if (inFlight.current) return;
     setSelection(offer);
+    setExplicitSelection(offer.offer_id);
     setPendingSelection(offer.offer_id);
     setError('');
     input.current?.focus();
@@ -488,6 +509,7 @@ export function SoftlineChat() {
   function clearOfferSelection() {
     if (inFlight.current) return;
     setSelection(null);
+    setExplicitSelection(undefined);
     setPendingSelection(undefined);
     setState((current: unknown) => clearSelectedOffer(current));
     // The failed journal id stays only for the same message and pending offer.
@@ -503,6 +525,8 @@ export function SoftlineChat() {
     ? { id: currentSession, epoch: epoch.current } : undefined;
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
   const latestTurn = turns.at(-1);
+  const questionOfferId = selection && selection.offer_id === explicitSelection
+    && candidatePosition(state, selection.offer_id) !== undefined ? selection.offer_id : undefined;
   const showQuote = Boolean(latestTurn?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
   const actions = Array.isArray(latestTurn?.response.actions)
     ? latestTurn.response.actions.slice(0, 2).filter(action =>
@@ -563,14 +587,14 @@ export function SoftlineChat() {
           </button>)}
         </div>}
         {restoring && <p className="sl-wait" role="status">Загружаем сохранённую историю…</p>}
-        {turns.map(({ message, response }, index) => <div className="sl-turn" key={index}>
+        {turns.map(({ message, response, restored }, index) => <div className="sl-turn" key={index}>
           <p className="sl-user-message">{message}</p>
           <div className="sl-answer">
             {response.answer
               ? <p>{response.answer}</p>
               : <p className="muted">Ответ в журнале не сохранён.</p>}
             {index === turns.length - 1 && !busy && !dialogueErased && !draft.trim() && actions.length > 0
-              && <div className="sl-chat-actions" role="group" aria-label="Порядок подбора">
+              && <div className="sl-chat-actions" role="group" aria-label="Уточнения для подбора">
                 {actions.map(({ label, message: reply }) => <button type="button" className="secondary"
                   key={reply} onClick={() => {
                     if (inFlight.current) return;
@@ -579,10 +603,13 @@ export function SoftlineChat() {
                   }}>{label}</button>)}
               </div>}
             {response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
-              {response.offers.map(offer => <OfferCard key={offer.offer_id} offer={offer}
-                selected={selection?.offer_id === offer.offer_id}
-                onSelect={index === turns.length - 1 && !busy && canSelect(response.state, offer.offer_id)
-                  ? () => choose(offer) : undefined} />)}
+              {response.offers.map(offer => {
+                const position = index === turns.length - 1 && !restored && !busy && !dialogueErased
+                  ? candidatePosition(response.state, offer.offer_id) : undefined;
+                return <OfferCard key={offer.offer_id} offer={offer} position={position}
+                  selected={selection?.offer_id === offer.offer_id}
+                  onSelect={position === undefined ? undefined : () => choose(offer)} />;
+              })}
             </div>}
             <AnswerSources sources={response.sources ?? []} offers={response.offers} />
             {Boolean(response.documentation?.length) && <ul className="sl-sources">
@@ -603,6 +630,15 @@ export function SoftlineChat() {
           <span>Вопрос о варианте <strong>{selection.name}</strong></span>
           <button type="button" className="secondary" disabled={busy} onClick={clearOfferSelection}>Снять выбор</button>
         </div>}
+        {questionOfferId && !busy && !dialogueErased && !draft.trim()
+          && <div className="sl-selection sl-offer-actions" role="group" aria-label="Вопросы по выбранному варианту">
+            {offerQuestions.map(({ label, message }) => <button type="button" className="secondary"
+              key={label} onClick={() => {
+                if (inFlight.current) return;
+                setDraft(message);
+                void send(message, 'offer-question');
+              }}>{label}</button>)}
+          </div>}
         {error && <p className="error" role="alert">{error}</p>}
         {dialogueErased && <button type="button" className="sl-reset" disabled={busy}
           onClick={recoverErasedDialogue}>Начать новый диалог</button>}
