@@ -136,14 +136,24 @@ CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
 ADD_ON = re.compile(r"\bactivesync\b|модул\w*\s+расширени")
 EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
 PROPERTY_ASK = re.compile(
-    r"\b(?:как(?:ая|ой|ое|ую|ие|ов\w*)|сколько|как долго|на какой срок|"
+    r"\b(?:как(?:ая|ой|ое|ую|ие|их|им|ими|ов\w*)|сколько|как долго|на какой срок|"
     r"подскаж\w*|уточните|назовите|скажите)\b"
+)
+PROPERTY_DIRECTIVE = re.compile(
+    r"\b(?:отправьте|пришлите|сообщите|напишите|покажите|укажите)"
+    r"(?:,?\s+пожалуйста,?)?\s+$"
+)
+REFERENCED_EDITION = re.compile(
+    r"\b(?:эт(?:а|ой|у)|(?:данн|указанн|выбранн)(?:ая|ой|ую))\s+"
+    r"(?:верси(?:я|и|ю|ей)|редакци(?:я|и|ю|ей))\b"
+    r"(?=\s*(?:(?:по|с)\s*)?[.!?]?$|\s+(?:работа(?:ет|ют)|поддержива\w*|совместим\w*|подход\w*)\b)"
 )
 OTHER_PROPERTY_SCOPE = re.compile(
     r"\b(?:и|или|либо|но|не|без|ключ\w*|активаци\w*|активир\w*|перенос\w*|перенест\w*|"
     r"возврат\w*|вернуть|цен\w*|стоимост\w*|стоит|бюджет\w*|достав\w*|оплат\w*|скача\w*|"
     r"куп\w*|покуп\w*|пользовател\w*|устройств\w*|сервер\w*|редакци\w*|верси\w*|"
     r"гостев\w*|хост\w*|системн\w*\s+требован\w*)\b"
+    r"|\b(?:на (?:электронную )?почту|по (?:электронной )?почте|(?:на|по) e-?mail|в (?:telegram|телеграм\w*))\b"
     r"|[!?]\s+\S|;"
 )
 EXACT_CATALOG_FIELDS = (
@@ -361,13 +371,20 @@ def _exact_catalog_field(text: str) -> str | None:
         return None
     reference = references[0]
     wording = text[:reference.start()] + " " + text[reference.end():]
+    # A deictic edition points at the explicitly identified card, even if the
+    # message does not name its version. Keep a separately specified edition.
+    wording = REFERENCED_EDITION.sub(" ", wording)
     if (
-        not PROPERTY_ASK.search(wording) or OTHER_PROPERTY_SCOPE.search(wording)
-        or PLATFORM.search(wording) or _outside_catalog_duration(wording)
+        OTHER_PROPERTY_SCOPE.search(wording) or PLATFORM.search(wording) or _outside_catalog_duration(wording)
     ):
         return None
-    fields = [label for label, pattern in EXACT_CATALOG_FIELDS if pattern.search(wording)]
-    return fields[0] if len(fields) == 1 else None
+    fields = [(label, match) for label, pattern in EXACT_CATALOG_FIELDS if (match := pattern.search(wording))]
+    if len(fields) != 1:
+        return None
+    label, match = fields[0]
+    if PROPERTY_ASK.search(wording) or PROPERTY_DIRECTIVE.search(wording[:match.start()]):
+        return label
+    return None
 
 
 def _unclear_item(text: str) -> bool:
