@@ -23,6 +23,7 @@ type Offer = {
   attrs?: Record<string, unknown> | null;
   price?: string | number | null;
   currency?: string | null;
+  available?: boolean | null;
   family?: string | null;
   version?: string | null;
 };
@@ -105,6 +106,14 @@ function OfferCard({ offer, selected, onSelect }: {
   const facts = factsFrom(offer);
   const numericPrice = Number(offer.price);
   const hasPrice = numericPrice > 0 && Number.isFinite(numericPrice) && Boolean(offer.currency);
+  const feed = offer.available === true || offer.available === false || offer.available === null
+    ? offer.available
+    : undefined;
+  const feedStatus = feed === false ? 'Недоступна в выгрузке'
+    : feed === true ? 'Доступна в выгрузке'
+    : feed === null ? 'Наличие в выгрузке не указано'
+    : undefined;
+  const priceText = `${String(offer.price)} ${offer.currency}`;
   return <article className={selected ? 'sl-offer sl-offer-selected' : 'sl-offer'} data-offer-id={offer.offer_id}
     aria-label={offer.name}>
     <div className="sl-offer-info">
@@ -117,9 +126,14 @@ function OfferCard({ offer, selected, onSelect }: {
       <summary>Все характеристики</summary>
       <FactList facts={facts.slice(4)} />
     </details>}
-    {hasPrice && <p className="sl-price">
-      <strong>{String(offer.price)} {offer.currency}</strong>
+    {feedStatus && <p className="muted">{feedStatus}</p>}
+    {hasPrice && feed !== false && <p className="sl-price">
+      <strong>{priceText}</strong>
       <span>Цена в выгрузке</span>
+    </p>}
+    {hasPrice && feed === false && <p className="sl-price">
+      <span>{priceText}</span>
+      <span>Справочно, не для заказа</span>
     </p>}
     {!hasPrice && <p className="muted">Цена требует уточнения</p>}
     {(href || onSelect) && <div className="sl-offer-actions">
