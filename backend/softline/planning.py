@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.agent_core import OllamaStructured
 from backend.model_gateway import GuardedGateway
 
-from .consultation import BUDGET, COUNT, PLATFORM_REQUIREMENT, consult
+from .consultation import BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, consult, requires_exact_item
 
 
 TOPICS = {
@@ -28,15 +28,6 @@ FIELDS = {
     "version": "Какая версия?",
     "license": "Какие условия лицензии?",
 }
-EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
-ALTERNATIVE = r"(?:аналог\w*|альтернатив\w*|замен\w*)"
-ASK_ALTERNATIVE = re.compile(
-    r"\b(?:подойдет|подойдут|рассмотрю|рассмотрим|предложите|подберите|есть ли|можно)\s+"
-    r"(?:также\s+)?" + ALTERNATIVE + r"\b"
-)
-DECLINE_ALTERNATIVE = re.compile(
-    r"\b(?:без|никаких|не(?:\s+\w+)?)\s+" + ALTERNATIVE + r"\b|\b" + ALTERNATIVE + r"\b[^.!?]{0,30}\bне\b"
-)
 PROMPT = (
     "Распознай цель русскоязычного покупателя ПО. Не придумывай товары, характеристики, цены или ID. "
     "Доступные действия: discover (подбор, target — backup, mail_server, antivirus, documents, graphics, virtualization), "
@@ -66,7 +57,7 @@ def _adapt(plan: Plan, message: str, state, selected_offer_id):
     if len(evidence) < 3 or evidence not in text:
         return None
     if plan.action == "discover" and plan.target in TOPICS and not selected_offer_id:
-        if EXACT_ITEM.search(text) and (not ASK_ALTERNATIVE.search(text) or DECLINE_ALTERNATIVE.search(text)):
+        if requires_exact_item(text):
             return None
         return ("discover", message, {"discovery_hint": TOPICS[plan.target]})
     if plan.action == "find_product" and not selected_offer_id:
@@ -78,7 +69,7 @@ def _adapt(plan: Plan, message: str, state, selected_offer_id):
         and not any(pattern.search(text) for pattern in (BUDGET, COUNT, PLATFORM_REQUIREMENT))
     ):
         selected = selected_offer_id or (state or {}).get("selected_offer_id")
-        if isinstance(selected, str) and not re.search(r"\b(?:теперь|другой продукт|другую программу)\b", text):
+        if isinstance(selected, str) and not (TURN_CHANGE.match(text) or re.search(r"\b(?:другой продукт|другую программу)\b", text)):
             return ("inspect_offer", message + ". " + FIELDS[plan.target], {"selected_offer_id": selected})
     return None
 

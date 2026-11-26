@@ -48,6 +48,7 @@ NOISE = re.compile(
     r"интересу\w*|хоч\w*|нуж\w*|сколько|стоит|куп\w*|какие|какая|какой|"
     r"цен[аыуе]|стоимост\w*|налич\w*|продукт\w*|решени\w*|программ\w*|"
     r"лицензи\w*|верси\w*|редакци\w*|артикул\w*|тип|вариант\w*|"
+    r"позиц(?:ия|ии|ию|ий)|именно|"
     r"поддержива\w*|поддержк\w*|совместим\w*|такая|такой|характеристик\w*|"
     r"достав\w*|постав\w*|получу|срок\w*|действу\w*|пользовател\w*|доступ[енна]+)\b"
 )
@@ -89,12 +90,33 @@ MISSING_VALUES = {
 }
 EDITION = re.compile(r"\b(?:standard|std|professional|pro|enterprise|business|edition|редакция)\b")
 NO_CAL = re.compile(r"\bбез\s+cal\b")
+BASE_LICENSE = re.compile(r"\bбазов\w*\s+лицензи\w*(?:\s+сервер[ау])?\b")
 CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
 ADD_ON = re.compile(r"\bactivesync\b|модул\w*\s+расширени")
+EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
+SKU_REFERENCE = re.compile(
+    r"\b(?:артикул(?:ом|у)?|sku|код(?:ом)?\s+(?:товара|позиции))"
+    r"(?:\s*[:№#]\s*|\s+)([\w./+-]{1,128})"
+)
+ALTERNATIVE = r"(?:аналог\w*|альтернатив\w*|замен\w*)"
+ASK_ALTERNATIVE = re.compile(
+    r"\b(?:подойдет|подойдут|рассмотрю|рассмотрим|предложите|подберите|есть ли|можно)\s+"
+    r"(?:также\s+)?" + ALTERNATIVE + r"\b"
+)
+DECLINE_ALTERNATIVE = re.compile(
+    r"\b(?:без|никаких|не(?:\s+\w+)?)\s+" + ALTERNATIVE + r"\b|\b" + ALTERNATIVE + r"\b[^.!?]{0,30}\bне\b"
+)
 SOFTWARE_ONLY = re.compile(r"\b(?:программ[ауы]|программное обеспечение|софт)\b")
 MAIL_SERVER = re.compile(r"\b(?:почтов\w*\s+сервер\w*|сервер\w*\s+(?:электронн\w*\s+)?почт\w*|mail\s+server)\b")
 GENERIC_NEED = re.compile(r"\b(?:сервер\w*|клиент\w*|электронн\w*|систем\w*|"
                           r"редактор\w*|обработк\w*|по|служб\w*|копировани\w*)\b")
+TURN_CHANGE = re.compile(r"^(?:а\s+)?(?:теперь|вместо этого|другая задача)\b[\s,:.]+")
+DISCOVERY_CONSTRAINTS = (
+    (COUNT, re.compile(r"(?:\b(?:для|на)\s+)?" + COUNT.pattern)),
+    (BUDGET, BUDGET),
+    (PLATFORM, re.compile(r"(?:\b(?:для|под|на|только|и|или|ос)\s+)*" + PLATFORM.pattern)),
+)
+CONSTRAINT_CONNECTORS = re.compile(r"\b(?:а|на|для|под|только|ос|и|или|не|без)\b")
 
 
 def _clean(value: str) -> str:
@@ -212,6 +234,8 @@ def _query(text: str, *, named_product: bool = False) -> str:
     platform_words = PLATFORM_REQUIREMENT if named_product else PLATFORM
     for pattern in (COUNT, BUDGET, DOMESTIC, platform_words):
         text = pattern.sub(" ", text)
+    if named_product and NO_CAL.search(text):
+        text = BASE_LICENSE.sub(" ", text)
     text = re.sub(r"\bне знаю\b", " ", text)
     return _words(NOISE.sub(" ", text))[:250]
 
@@ -223,12 +247,24 @@ def _catalog_text(row: Mapping[str, Any], *, with_description: bool = False) -> 
     return _clean(" ".join(_plain(row.get(key)) for key in keys) + " " + " ".join(_attrs(row).values()))
 
 
+def requires_exact_item(text: str) -> bool:
+    return bool(EXACT_ITEM.search(text) and (not ASK_ALTERNATIVE.search(text) or DECLINE_ALTERNATIVE.search(text)))
+
+
 def _known(catalog: SearchCatalog, message: str, query: str, *, limit: int = MAX_CANDIDATES) -> tuple[list[Offer], bool]:
     direct = _short(message, 128)
     code = re.fullmatch(r"(?:артикул\s+)?([\w./+-]{1,128})", direct, re.I)
     exact = catalog.get(code[1]) if code else None
     if exact:
         return [exact], False
+    normalized = _clean(message)
+    if requires_exact_item(normalized) and (reference := SKU_REFERENCE.search(normalized)):
+        sku = reference[1].rstrip(".")
+        rows = catalog.search(sku, limit=limit)
+        return [
+            row for row in rows
+            if sku in {_clean(_short(row.get(key), 128)) for key in ("offer_id", "vendor_code")}
+        ], False
     if not query:
         return [], False
     found = catalog.search(query, limit=limit)
@@ -322,6 +358,21 @@ def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[
     if not pieces and not missing:
         answer += " В записи каталога нет дополнительных характеристик."
     return _result(answer, state, "C", "answered" if pieces else "unknown", [offer])
+
+
+def _discovery_update(text: str, previous: str) -> str | None:
+    """Replace superseded fields only when the whole turn is a constraint update."""
+    remaining = text
+    updated = previous
+    changed = False
+    for pattern, old_clause in DISCOVERY_CONSTRAINTS:
+        if pattern.search(text):
+            remaining = pattern.sub(" ", remaining)
+            updated = old_clause.sub(" ", updated)
+            changed = True
+    if changed and not _words(CONSTRAINT_CONNECTORS.sub(" ", remaining)):
+        return " ".join(updated.split()).rstrip(" ,;")
+    return None
 
 
 def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
@@ -490,6 +541,23 @@ def consult(
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
     if not selected_offer_id and (policy := store_policy(text)):
         return {**policy, "state": current}
+    if current["path"] == "B" and not selected_offer_id:
+        change = TURN_CHANGE.match(text)
+        follow_up = text[change.end():] if change else text
+        explicit_scope = (
+            re.match(r"^(?:для|под|на|только|не|без)\b", follow_up)
+            or COUNT.search(follow_up) or BUDGET.search(follow_up)
+        )
+        if (change and explicit_scope) or (not change and not current["selected_offer_id"] and (
+            explicit_scope or current["clarification"]
+        )):
+            updated = _discovery_update(follow_up, current["requirements"])
+            if updated is not None and current["requirements"]:
+                current["requirements"] = updated
+                return _discover(catalog, follow_up, current)
+        if change:
+            current = _state(None)
+            text = message = follow_up
     if discovery_hint:
         discovery_state = current if current["path"] == "B" else _state(None)
         return _discover(catalog, discovery_hint + ". " + text, discovery_state)
@@ -522,18 +590,20 @@ def consult(
         rows = [row for offer_id in current["candidate_ids"] if (row := catalog.get(offer_id))]
         return _result("Выберите позицию, чтобы уточнить её характеристики.", current, "C", "clarify", rows)
     topics = any(pattern.search(text) for pattern, _ in TOPICS)
-    if current["path"] == "B" and (current["clarification"] or domestic_analogue):
-        return _discover(catalog, text, current)
-    if (topics and DISCOVERY.search(text)) or (DISCOVERY.search(text) and not query):
-        return _discover(catalog, text, _state(None))
-    generic_query = GENERIC_NEED.sub(" ", query)
-    for pattern, _ in TOPICS:
-        generic_query = pattern.sub(" ", generic_query)
-    if topics and not _words(generic_query):
-        return _discover(catalog, text, _state(None))
+    strict_item = requires_exact_item(text)
+    if not strict_item:
+        if current["path"] == "B" and (current["clarification"] or domestic_analogue):
+            return _discover(catalog, text, current)
+        if (topics and DISCOVERY.search(text)) or (DISCOVERY.search(text) and not query):
+            return _discover(catalog, text, _state(None))
+        generic_query = GENERIC_NEED.sub(" ", query)
+        for pattern, _ in TOPICS:
+            generic_query = pattern.sub(" ", generic_query)
+        if topics and not _words(generic_query):
+            return _discover(catalog, text, _state(None))
     rows, relaxed = _known(catalog, message, query, limit=32 if exclude_cal else MAX_CANDIDATES)
     if not rows:
-        if DISCOVERY.search(text) or topics:
+        if not strict_item and (DISCOVERY.search(text) or topics):
             return _discover(catalog, text, _state(None))
         return _result(
             "Точного варианта в каталоге не найдено. Уточните название, артикул или задачу.",
