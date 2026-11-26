@@ -90,7 +90,7 @@ class LocalPlanner:
             or baseline.get("actions")
             or baseline["state"]["clarification"] in {
                 "file_history", "photo_scope", "device_scope", "device_unit", "backup_local", "goal_priority",
-                "selected_catalog_fact",
+                "selected_catalog_fact", "cal_scope",
             }
             or (baseline["path"] == "B" and baseline["state"].get("device_count") is not None)
             or (baseline["path"] == "A" and baseline["state"].get("mail_seats") is not None)

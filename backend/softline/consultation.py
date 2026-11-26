@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from . import backup_scope, discovery_goals, file_history, license_devices, photo_editing
+from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
 from .knowledge import store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, renewal_expiry
@@ -143,6 +144,9 @@ MISSING_VALUES = {
 }
 EDITION = re.compile(r"\b(?:standard|std|professional|pro|enterprise|business|edition|редакция)\b")
 NO_CAL = re.compile(r"\bбез\s+cal\b")
+_WINDOWS_CAL_YEAR = re.compile(r"\bwindows\s+server\s+(20[0-9]{2})\b")
+_WINDOWS_CAL_MARKER = re.compile(r"\bcal\b")
+_REMOTE_DESKTOP_CAL = re.compile(r"\b(?:rds|remote\s+desktop|удаленн\w*\s+рабоч\w*\s+стол\w*)\b")
 BASE_LICENSE = re.compile(r"\bбазов\w*\s+лицензи\w*(?:\s+сервер[ау])?\b")
 SEPARATE_CAL = re.compile(r"\bотдельн\w*\s+лицензи\w*\s+(?=cal\b)")
 CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
@@ -416,6 +420,8 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         result["deferred_goals"] = pending
     if raw.get("mail_expiry") in ("active", "expired"):
         result["mail_expiry"] = raw["mail_expiry"]
+    if type(raw.get("cal_year")) is int and 2000 <= raw["cal_year"] <= 2099:
+        result["cal_year"] = raw["cal_year"]
     return result
 
 
@@ -1537,6 +1543,42 @@ def _goal_priority(state: dict[str, Any], pending: Mapping[str, str]) -> dict[st
     }
 
 
+def _windows_cal_year(text: str) -> int | None:
+    match = _WINDOWS_CAL_YEAR.search(text)
+    if match and _WINDOWS_CAL_MARKER.search(text) and not (NO_CAL.search(text) or _REMOTE_DESKTOP_CAL.search(text)):
+        return int(match[1])
+    return None
+
+
+def _select_windows_cal(catalog: SearchCatalog, text: str, year: int, scope: str):
+    query = f"windows server {year} cal"
+    state = _state({"path": "A", "query": query, "requirements": text,
+                    "clarification": "cal_scope", "cal_year": year})
+    if scope == "ambiguous":
+        return _result("Уточните один тип Windows Server CAL: на пользователя или на устройство.",
+                       state, "A", "clarify")
+    label = "Device CAL на устройство" if scope == "device" else "User CAL на пользователя"
+    budget = BUDGET.search(text)
+    if COUNT.search(text) or license_devices.DEVICE_COUNT.search(text):
+        return _result(f"Для {label} нужно отдельно подтвердить количество лицензий и цену за весь заказ.",
+                       state, "A", "clarify")
+    platforms = PLATFORM_REQUIREMENT.findall(text)
+    rows = catalog.search(query, limit=MAX_CANDIDATES, accepts=lambda row: (
+        _windows_cal_year(_clean(row["name"])) == year and catalog_cal_scope(row) == scope
+        and all(_supports_platform(row, platform) for platform in platforms)
+        and (not DOMESTIC.search(text) or _domestic(row))
+        and (not budget or _within_budget(row, budget, None))
+    ))
+    available = [row for row in rows if row.get("available") is True]
+    if available:
+        state.update(candidate_ids=[row["offer_id"] for row in available], clarification="")
+        return _result(f"В каталоге подтверждён тип {label} для Windows Server {year}.",
+                       state, "A", "results", available)
+    answer = (f"В каталоге подтверждён тип {label} для Windows Server {year}, наличие не подтверждено."
+              if rows else f"Подтверждённой позиции {label} для Windows Server {year} не нашёл.")
+    return _result(answer, state, "A", "unknown", rows)
+
+
 def consult(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
@@ -1573,6 +1615,12 @@ def consult(
                 return _goal_priority(current, pending)
     result = _consult_single(catalog, message, current, selected_offer_id=selected_offer_id,
                              product_hint=product_hint, discovery_hint=discovery_hint)
+    if result["path"] == "A" and result["status"] == "results" and (year := _windows_cal_year(text)):
+        rows = result["offers"]
+        if rows and all(_windows_cal_year(_clean(row["name"])) == year for row in rows) and any(
+            catalog_cal_scope(row) for row in rows
+        ):
+            result["state"]["cal_year"] = year
     if len(pending) == 1:
         result["state"]["deferred_goals"] = pending
         result["actions"] = discovery_goals.actions(pending, first=False)
@@ -1687,6 +1735,12 @@ def _consult_single(
     if not product_hint and (selected := exact_selection or current["selected_offer_id"]):
         if question := _selected_catalog_fact(text):
             return _answer_selected_catalog_fact(catalog, current, selected, question)
+    if not (selected_offer_id or product_hint or requires_exact_item(text) or FACT_QUESTION.search(text)):
+        year = _windows_cal_year(text)
+        if year and (scope := requested_cal_scope(text)):
+            return _select_windows_cal(catalog, text, year, scope)
+        if current.get("cal_year") and (scope := requested_cal_scope(text, follow_up=True)):
+            return _select_windows_cal(catalog, text, current["cal_year"], scope)
     search_text, requested_license = _license_request(text)
     query = _query(search_text, named_product=True)
     if product_hint and _clean(product_hint) in text:
@@ -1901,6 +1955,8 @@ def _consult_single(
         rows = [row for row in rows if _within_budget(row, budget, quantity_for_budget)]
     if exclude_cal:
         rows = [row for row in rows if not CLIENT_LICENSE.search(_clean(row["name"]))]
+    if not strict_item and (cal_year := _windows_cal_year(text)):
+        rows = [row for row in rows if _windows_cal_year(_clean(row["name"])) == cal_year]
     if requested_license and rows:
         rows = [row for row in rows if license_lifecycle(row).kind == requested_license]
         if not rows:

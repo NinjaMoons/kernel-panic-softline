@@ -46,7 +46,7 @@ def _continuation_state(raw):
         return None
     if state["clarification"] not in {
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
-        "mail_license", "mail_tier", "photo_scope", "science_duration", "scope",
+        "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "cal_scope",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
@@ -58,6 +58,8 @@ def _clarification_actions(state):
         return goal_actions(pending, first=state["clarification"] == "goal_priority")
     if state.get("device_count") and state.get("clarification") == "device_budget":
         labels = "На весь пакет", "На одно устройство"
+    elif state.get("cal_year") and state.get("clarification") == "cal_scope":
+        labels = "На устройство", "На пользователя"
     elif state.get("mail_seats") and state.get("clarification") == "mail_license":
         labels = ("Подписка ещё действует", "Подписка просрочена") if state["license_kind"] == "renewal" else (
             "Первичная лицензия", "Продление подписки",
