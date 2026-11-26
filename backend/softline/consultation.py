@@ -10,8 +10,9 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from . import backup_scope, discovery_goals, file_history, license_devices, photo_editing
+from .candidate_reference import ordinal_reference
 from .knowledge import store_policy
-from .license_facts import license_lifecycle
+from .license_facts import license_lifecycle, lifecycle_intent, renewal_expiry
 from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
 from .references import PLATFORM, SKU_REFERENCE
@@ -43,6 +44,9 @@ _MDAEMON_OTHER = re.compile(r"\b(?:activesync|outlook|connector|securitygateway|
 _MAIL_ALLOW_LARGER = re.compile(r"\b(?:подойдет|готов\w*\s+рассмотреть|можно)\s+(?:ближайш\w*\s+)?больш\w+\s+пакет\w*\b")
 _MAIL_DENY_LARGER = re.compile(r"\b(?:не\s+подойдет|не\s+нуж\w*|без)\s+(?:ближайш\w*\s+)?больш\w+\s+пакет\w*\b")
 _MAIL_TERM = re.compile(r"\b(?:срок\w*|на\s+(?:год|полгода|\d+\s+(?:год\w*|мес\w*|лет)))\b")
+_MAIL_BUY = re.compile(r"\b(?:купит\w*|приобрест\w*|покупк\w*)\b")
+_OWNED_SUPPORT = re.compile(r"\b(?:техподдержк\w*|техническ\w*\s+поддержк\w*)\b")
+_ALREADY_OWNED = re.compile(r"\b(?:у\s+(?:нас|меня)\s+(?:уже\s+)?есть|уже\s+(?:куплен\w*|купил\w*|приобретен\w*|установлен\w*))\b")
 LICENSE_LABELS = {"new": "первичная лицензия", "renewal": "продление лицензии"}
 LICENSE_SEARCH_HINTS = {"new": "полная версия", "renewal": "продление"}
 EXISTING_LICENSE_CONTEXT = re.compile(
@@ -390,6 +394,8 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         result["selected_offer_id"] = selected
     if pending := discovery_goals.retained(raw.get("deferred_goals")):
         result["deferred_goals"] = pending
+    if raw.get("mail_expiry") in ("active", "expired"):
+        result["mail_expiry"] = raw["mail_expiry"]
     return result
 
 
@@ -485,7 +491,7 @@ def _exact_catalog_field(text: str) -> str | None:
     return None
 
 
-def _selected_catalog_fact(text: str) -> tuple[str, str] | None:
+def _selected_catalog_fact(text: str) -> tuple[str, str | tuple[str, ...]] | None:
     if requires_exact_item(text):
         return None
     text = PROPERTY_GREETING.sub("", text, count=1)
@@ -501,8 +507,11 @@ def _selected_catalog_fact(text: str) -> tuple[str, str] | None:
         return "outside", outside
     platforms = tuple(dict.fromkeys(PLATFORM.findall(wording)))
     price_question = FACTS[2][1].search(wording)
-    if platforms and price_question:
+    if scope != wording or len(platforms) > 1 or _SELECTED_SCOPE_AMBIGUITY.search(wording):
         return "clarify", ""
+    if platforms and price_question:
+        kind = "price_platform" if _SELECTED_PLATFORM_QUESTION.search(wording) else "different_platform"
+        return kind, platforms[0]
     if platforms and not _SELECTED_PLATFORM_QUESTION.search(wording):
         return None
     fields = [label for label, pattern in (*EXACT_CATALOG_FIELDS, *_SELECTED_EDITION_FIELDS) if pattern.search(wording)]
@@ -513,14 +522,16 @@ def _selected_catalog_fact(text: str) -> tuple[str, str] | None:
         fields.remove("Операционная система")
     if not fields and not platforms:
         return None
-    if (len(fields) + len(platforms) != 1 or scope != wording
-            or _SELECTED_SCOPE_AMBIGUITY.search(wording) or price_question):
+    if platforms and fields:
         return "clarify", ""
+    if len(fields) > 1 or (fields and price_question):
+        return "fields", (("Цена",) if price_question else ()) + tuple(fields)
     return ("platform", platforms[0]) if platforms else ("field", fields[0])
 
 
 def _answer_selected_catalog_fact(
-    catalog: SearchCatalog, state: dict[str, Any], offer_id: str, question: tuple[str, str],
+    catalog: SearchCatalog, state: dict[str, Any], offer_id: str,
+    question: tuple[str, str | tuple[str, ...]],
 ) -> dict[str, Any]:
     offer = catalog.get(offer_id)
     state["clarification"] = "selected_catalog_fact"
@@ -534,26 +545,41 @@ def _answer_selected_catalog_fact(
     view = _view(offer)
     if kind == "outside":
         return _result(f'В записи каталога нет подтверждения для этого вопроса: {target}.', state, "C", "unknown")
-    label = "Операционная система" if kind == "platform" else target
-    value = view["attrs"].get(label)
     has_source = view["url"] and (offer.get("source_revision") or offer.get("revision"))
-    if kind == "platform":
+    if kind == "different_platform":
+        return _result(f"Уточните артикул версии для {target}. Цена выбранной позиции к ней не привязана.",
+                       state, "C", "clarify")
+    if kind in {"platform", "price_platform"}:
+        label = "Операционная система"
+        value = view["attrs"].get(label)
         evidence = (re.sub(r"\bwindows\s+server(?:\s+20\d{2})?\b", " ", _clean(value))
                     if value and target == "windows" else value)
         if evidence and has_source and _supports_platform({"attrs": {label: evidence}}, target):
             answer = f'{view["name"]}. По записи каталога. Поддерживаемая ОС — {target}.'
+            if kind == "price_platform":
+                prices = _proven_fields(offer, "price", FACTS[2][2])
+                if not prices:
+                    return _result(answer + " Цена в фиде не подтверждена.", state, "C", "unknown", [offer])
+                answer += f" Цена по каталогу — {prices[0]}."
             return _result(answer, state, "C", "answered", [offer])
         return _result(f'В записи каталога не подтверждена совместимость выбранной позиции с {target}.', state, "C", "unknown")
-    if label == "Версия" and value and view["version"] and _clean(view["version"]) != _clean(value):
-        value = None
-    if value and has_source and (label not in {"Версия", "Редакция"} or _clean(value) not in VERSION_PLACEHOLDER):
-        answer = f'{view["name"]}. По записи каталога. {label} — {value.rstrip(".")}.'
-        return _result(answer, state, "C", "answered", [offer])
-    missing = "срок действия лицензии" if label == "Срок действия" else f'поле «{label}»'
-    return _result(
-        f"В записи каталога для выбранной позиции не подтверждено: {missing}.",
-        state, "C", "unknown", [offer] if has_source else (),
-    )
+    labels = target if isinstance(target, tuple) else (target,)
+    confirmed, missing = [], []
+    for label in labels:
+        value = view["attrs"].get(label)
+        if label == "Цена":
+            prices = _proven_fields(offer, "price", FACTS[2][2])
+            value = prices[0] if prices else None
+        if label == "Версия" and value and view["version"] and _clean(view["version"]) != _clean(value):
+            value = None
+        if value and has_source and (label not in {"Версия", "Редакция"} or _clean(value) not in VERSION_PLACEHOLDER):
+            confirmed.append(f"{label} — {value.rstrip('.')}.")
+        else:
+            missing.append("срок действия лицензии" if label == "Срок действия" else f'поле «{label}»')
+    answer = f'{view["name"]}. По записи каталога. ' + " ".join(confirmed) if confirmed else ""
+    if missing:
+        answer = (answer + " " if answer else "") + f"В записи каталога не подтверждено: {', '.join(missing)}."
+    return _result(answer, state, "C", "unknown" if missing else "answered", [offer] if has_source else ())
 
 
 def _unclear_item(text: str) -> bool:
@@ -1273,9 +1299,29 @@ def _select_mdaemon(
 ) -> dict[str, Any]:
     previous = state["requirements"] if continue_topic else ""
     requirements = (previous + " " + text).strip()[-700:]
+    intent = lifecycle_intent(text)
+    expiry = intent.expiry or (state.get("mail_expiry") if continue_topic else None)
     requested_license = requested_license or (state["license_kind"] if continue_topic else None)
+    if intent.denied_renewal:
+        requested_license = "new" if not intent.denied_new and (
+            requested_license == "new" or _MAIL_BUY.search(text)
+        ) else "ambiguous"
+    elif expiry in {"active", "expired"} and requested_license not in LICENSE_LABELS:
+        requested_license = "renewal"
     updated = _state({"query": "mdaemon messaging server", "mail_seats": seats,
-                      "requirements": requirements, "license_kind": requested_license})
+                      "requirements": requirements, "license_kind": requested_license,
+                      "mail_expiry": expiry})
+    if intent.comparison:
+        updated.update(license_kind=None, clarification="mail_license")
+        return _result(
+            "Первичная лицензия MDaemon предназначена для новой установки. Продление добавляет срок "
+            "обновлений к имеющейся лицензии, а подходящий вариант зависит от того, истекла ли подписка. "
+            "Вы покупаете MDaemon впервые или продлеваете подписку?",
+            updated, "A", "clarify",
+        )
+    if expiry == "conflict" and requested_license != "new":
+        updated["clarification"] = "mail_license"
+        return _result("Уточните, действует подписка MDaemon или уже истекла.", updated, "A", "clarify")
     if requested_license not in LICENSE_LABELS:
         updated["clarification"] = "mail_license"
         return _result(LICENSE_QUESTION, updated, "A", "clarify")
@@ -1302,6 +1348,7 @@ def _select_mdaemon(
             and not _MDAEMON_OTHER.search(_clean(row["name"]))
             and tier is not None and (tier == seats or (allow_larger and tier > seats))
             and license_lifecycle(row).kind == requested_license
+            and (requested_license != "renewal" or expiry is None or renewal_expiry(row).kind == expiry)
             and all(_supports_platform(row, platform) for platform in platforms)
             and (duration is None or confirms_license_duration(row, duration))
         )
@@ -1309,6 +1356,13 @@ def _select_mdaemon(
     candidates = catalog.search("mdaemon messaging server", limit=32, accepts=eligible)
     if not candidates:
         updated["clarification"] = "mail_tier"
+        if requested_license == "renewal" and expiry:
+            return _result(
+                f"Не нашёл подтверждённого продления MDaemon на {seats} пользователей для "
+                f"{'просроченной' if expiry == 'expired' else 'действующей'} подписки. "
+                "Уточните артикул или условия у менеджера.",
+                updated, "A", "unknown",
+            )
         text = (
             f"Пакет MDaemon на {seats} пользователей с выбранными условиями не подтверждён. "
             "Подойдёт ближайший больший пакет или нужен точный артикул?"
@@ -1396,6 +1450,13 @@ def _consult_single(
         return _result("Укажите предел цены с валютой.", _state(None), "A", "unknown")
     if not selected_offer_id and (policy := store_policy(text)):
         return {**policy, "state": current}
+    if not selected_offer_id and _OWNED_SUPPORT.search(text) and _ALREADY_OWNED.search(text):
+        state = _state({"requirements": text, "clarification": "entitlement"})
+        return _result(
+            "Для уже купленного продукта нужна отдельная проверка договора техподдержки. "
+            "В каталоге подходящая услуга пока не подтверждена. Уточните продукт и желаемый уровень поддержки.",
+            state, "A", "unknown",
+        )
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
@@ -1457,6 +1518,23 @@ def _consult_single(
     exact_selection = _short(selected_offer_id, 128)
     if exact_selection and exact_selection not in current["candidate_ids"]:
         return _result("Выберите один из вариантов текущей подборки.", current, "C", "clarify")
+    if not product_hint and not requires_exact_item(text) and FACT_QUESTION.search(text):
+        if ordinal := ordinal_reference(text):
+            current["clarification"] = "selected_catalog_fact"
+            if ordinal.ambiguous or ordinal.position is None or ordinal.position > len(current["candidate_ids"]):
+                return _result("Уточните номер одной позиции из текущей подборки.", current, "C", "clarify")
+            referenced = current["candidate_ids"][ordinal.position - 1]
+            if (exact_selection and exact_selection != referenced) or _named_spans(text)[0] or PLATFORM.search(text):
+                return _result(
+                    "Уточните, о какой позиции из текущей подборки вы спрашиваете.",
+                    current, "C", "clarify",
+                )
+            offer = catalog.get(referenced)
+            if offer is None or _short(offer.get("offer_id"), 128) != referenced:
+                return _result("Позиция больше не подтверждается в каталоге. Уточните артикул.",
+                               current, "C", "unknown")
+            current["selected_offer_id"] = referenced
+            return _answer_question(text, current, offer)
     if not product_hint and (selected := exact_selection or current["selected_offer_id"]):
         if question := _selected_catalog_fact(text):
             return _answer_selected_catalog_fact(catalog, current, selected, question)
@@ -1473,6 +1551,7 @@ def _consult_single(
     required_platforms = PLATFORM_REQUIREMENT.findall(text)
     mail_name = _MDAEMON.search(text)
     request_mail = bool(mail_name and not _MDAEMON_OTHER.search(text))
+    mail_expiry = lifecycle_intent(text).expiry if current["mail_seats"] else None
     if request_mail and (
         REJECT_ITEM_BEFORE.search(re.sub(r"\bлицензи\w*\s*$", "", text[:mail_name.start()]))
         or REJECT_ITEM_AFTER.search(text[mail_name.end():])
@@ -1480,7 +1559,8 @@ def _consult_single(
         return _result("Уточните, какой продукт нужен вместо MDaemon.", _state(None), "A", "unknown")
     follow_mail = bool(current["mail_seats"] and (
         request_mail or (not _named_spans(text)[0] and
-                         (requested_license or count or _MAIL_ALLOW_LARGER.search(text) or required_platforms))
+                         (requested_license or count or _MAIL_ALLOW_LARGER.search(text)
+                          or required_platforms or mail_expiry))
     ))
     if (
         not selected_offer_id and not requires_exact_item(text) and not devices and not ambiguous_devices
