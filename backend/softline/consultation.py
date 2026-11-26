@@ -23,27 +23,44 @@ class SearchCatalog(Protocol):
 
 WORD = re.compile(r"[a-zа-яё0-9]+", re.I)
 COUNT = re.compile(r"\b(\d{1,6})\s*(?:сотрудник\w*|пользовател\w*|рабоч\w*\s+мест\w*)\b")
-PLATFORM = re.compile(r"\b(?:windows(?:\s+(?:server(?:\s+20\d{2})?|\d{1,2}))?|linux|macos|ubuntu|astra linux|android|ios)\b")
-BUDGET = re.compile(r"(?:не дороже|не более|бюджет(?:ом)?(?: до)?|до)\s+(\d[\d ]{1,12})\s*(?:₽|руб)")
+_OS_VERSION = r"\d{1,2}(?:\.\d{1,2}){0,2}"
+PLATFORM = re.compile(
+    r"\b(?:windows(?:\s+(?:server(?:\s+20\d{2})?|\d{1,2}))?|"
+    rf"(?:astra linux|linux|macos|ubuntu|android|ios)(?:\s+{_OS_VERSION})?)\b"
+)
+PLATFORM_REQUIREMENT = re.compile(
+    r"\b(?:для|под|на|только|совместим\w*\s+с|поддержк\w*|поддержива\w*(?:\s+ли)?)"
+    r"\s+(?:ос\s+)?(" + PLATFORM.pattern + ")"
+)
+BUDGET = re.compile(
+    r"(?:не дороже|не более|бюджет(?:ом)?(?: до)?|до)\s+"
+    r"(\d(?:[\d ]{0,11}\d)?(?:[,.]\d{1,2})?)\s*"
+    r"(₽|рубл(?:ь|я|ей)\b|руб\b\.?|rub\b|rur\b|usd\b|eur\b|доллар\w*\b|евро\b|[$€])"
+)
 DISCOVERY = re.compile(
     r"\b(?:подбер\w*|подобр\w*|ищ\w*|посовет\w*|порекоменду\w*|аналог\w*|не знаю)\b"
 )
 DOMESTIC = re.compile(r"российск\w*|отечественн\w*|реестр\w*\s+(?:по|программ)")
 NOISE = re.compile(
     r"\b(?:а|и|у|есть|ли|для|на|по|из|в|к|он|она|его|него|это|этого|этот|мне|мы|нам|"
-    r"что|когда|подробнее|пожалуйста|подскаж\w*|"
+    r"что[- ]нибудь|кое[- ]что|что|теперь|про|об|о|когда|подробнее|пожалуйста|подскаж\w*|"
     r"покаж\w*|расскаж\w*|найд\w*|ищ\w*|посовет\w*|подбер\w*|подобр\w*|"
     r"интересу\w*|хоч\w*|нуж\w*|сколько|стоит|куп\w*|какие|какая|какой|"
     r"цен[аыуе]|стоимост\w*|налич\w*|продукт\w*|решени\w*|программ\w*|"
     r"лицензи\w*|верси\w*|редакци\w*|артикул\w*|тип|вариант\w*|"
-    r"поддержива\w*|совместим\w*|такая|такой|характеристик\w*|"
+    r"поддержива\w*|поддержк\w*|совместим\w*|такая|такой|характеристик\w*|"
     r"достав\w*|постав\w*|получу|срок\w*|действу\w*|пользовател\w*|доступ[енна]+)\b"
 )
 
+ANTIVIRUS = re.compile(r"\b(?:антивирус\w*|antivirus|anti-virus)\b")
+PROTECTION = re.compile(r"\b(?:защит\w*|безопасност\w*|security)\b")
+DOCUMENTS = re.compile(r"\b(?:документооборот\w*|сэд|эдо)\b")
 TOPICS = (
     (re.compile(r"\b(?:почт\w*|email|e-mail|mail)\b"), ("почтовый сервер", "почта", "mail")),
     (re.compile(r"\b(?:файл\w*|file\w*)\b"), ("файл", "file")),
-    (re.compile(r"\b(?:антивирус\w*|защит\w*|безопасност\w*|security|antivirus)\b"), ("защита", "security")),
+    (ANTIVIRUS, ("антивирус", "antivirus")),
+    (PROTECTION, ("защита", "security")),
+    (DOCUMENTS, ("документооборот", "ЭДО", "СЭД")),
     (re.compile(r"\b(?:резервн\w*|бэкап\w*|backup)\b"), ("резервное копирование", "backup")),
     (re.compile(r"\b(?:график\w*|дизайн\w*|изображен\w*|graphics)\b"), ("графика", "редактор изображений")),
     (re.compile(r"\b(?:виртуализаци\w*|virtualization)\b"), ("виртуализация", "virtualization")),
@@ -55,7 +72,7 @@ FACTS = (
     ("availability", re.compile(r"наличи|доступ[енна]|в продаже"), re.compile(r"$^")),
     (
         "platform",
-        re.compile(r"совместим|поддержива|системн\w* требовани|работает.*(?:windows|linux|macos)"),
+        re.compile(r"совместим|поддержива|поддержк|системн\w* требовани|работает.*(?:windows|linux|macos)"),
         re.compile(r"совместим|системн\w* требовани|платформ|(?:^|\s)ос(?:$|\s)|операционн"),
     ),
     (
@@ -186,10 +203,12 @@ def _result(
     }
 
 
-def _query(text: str) -> str:
+def _query(text: str, *, named_product: bool = False) -> str:
     text = _clean(text)
-    for pattern in (COUNT, BUDGET, DOMESTIC, PLATFORM):
+    platform_words = PLATFORM_REQUIREMENT if named_product else PLATFORM
+    for pattern in (COUNT, BUDGET, DOMESTIC, platform_words):
         text = pattern.sub(" ", text)
+    text = re.sub(r"\bне знаю\b", " ", text)
     return _words(NOISE.sub(" ", text))[:250]
 
 
@@ -209,12 +228,26 @@ def _known(catalog: SearchCatalog, message: str, query: str) -> tuple[list[Offer
     if not query:
         return [], False
     found = catalog.search(query, limit=MAX_CANDIDATES)
+    named_os = PLATFORM.search(query)
+    if named_os:
+        return [row for row in found if _named_platform_product(row, query)], False
     if found:
         return found, False
     family_query = _words(EDITION.sub(" ", query))
     if family_query and family_query != query:
         return catalog.search(family_query, limit=MAX_CANDIDATES), True
     return [], False
+
+
+def _named_platform_product(row: Offer, query: str) -> bool:
+    name = _clean(row["name"])
+    if PLATFORM_REQUIREMENT.search(name):
+        return False
+    titles = _words(name + " " + str(row.get("vendor") or "")).split()
+    return all(
+        any(word == term or (len(term) >= 3 and word.startswith(term)) for word in titles)
+        for term in query.split()
+    )
 
 
 def _proven_fields(offer: Mapping[str, Any], field: str, keys: re.Pattern) -> list[str]:
@@ -266,7 +299,7 @@ def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[
             missing_label = f"совместимость с {requested[0]}"
         if not confirmed or unconfirmed_platform:
             missing.append(missing_label)
-        if confirmed:
+        if confirmed and not unconfirmed_platform:
             pieces.extend(confirmed)
     if not facts:
         view = _view(offer)
@@ -293,6 +326,8 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[])
     normalized = _clean(requirements)
     topics = [(pattern, aliases) for pattern, aliases in TOPICS if pattern.search(normalized)]
+    if ANTIVIRUS.search(normalized):
+        topics = [(pattern, aliases) for pattern, aliases in topics if pattern is not PROTECTION]
     query = _query(requirements)
     if not topics and len(query.split()) < 2:
         state["clarification"] = "goal"
@@ -322,6 +357,12 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         evidence_text = _catalog_text(row, with_description=True)
         if topics and not all(regex.search(evidence_text) for regex, _ in topics):
             continue
+        title_or_leaf = _clean(" ".join((row["name"], row.get("category") or "")))
+        if any(
+            pattern.search(normalized) and not pattern.search(title_or_leaf)
+            for pattern in (ANTIVIRUS, DOCUMENTS)
+        ):
+            continue
         if server and not MAIL_SERVER.search(_catalog_text(row)):
             continue
         if domestic and not _domestic(row):
@@ -332,7 +373,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
                 continue
         if count and _too_many_users(row, int(count[1])):
             continue
-        if budget and not _within_budget(row, budget[1], count[1] if count else None):
+        if budget and not _within_budget(row, budget, count[1] if count else None):
             continue
         family = row.get("group_id") or _words(row["name"])
         if family in seen_families:
@@ -403,12 +444,24 @@ def _fits_user_count(row: Offer, requested: int) -> bool:
     return exact == {requested} if exact else bool(caps)
 
 
-def _within_budget(row: Offer, budget: str, count: str | None) -> bool:
-    if count or _clean(str(row.get("currency", ""))) not in {"rub", "rur", "₽"}:
+def _currency(code: str) -> str:
+    if code.startswith("руб") or code in {"₽", "rur", "rub"}:
+        return "rub"
+    if code.startswith("доллар") or code in {"usd", "$"}:
+        return "usd"
+    if code in {"eur", "€", "евро"}:
+        return "eur"
+    return ""
+
+
+def _within_budget(row: Offer, budget: re.Match, count: str | None) -> bool:
+    currency = _currency(budget[2])
+    if count or not currency or _currency(_clean(str(row.get("currency", "")))) != currency:
         return False
     try:
         offer_price = Decimal(str(row.get("price")))
-        return offer_price.is_finite() and 0 < offer_price <= Decimal(budget.replace(" ", ""))
+        ceiling = Decimal(budget[1].replace(" ", "").replace(",", "."))
+        return offer_price.is_finite() and 0 < offer_price <= ceiling
     except InvalidOperation:
         return False
 
@@ -427,15 +480,18 @@ def consult(
     exact_selection = _short(selected_offer_id, 128)
     if exact_selection and exact_selection not in current["candidate_ids"]:
         return _result("Выберите один из вариантов текущей подборки.", current, "C", "clarify")
-    query = _query(text)
+    query = _query(text, named_product=True)
     count = COUNT.search(text)
-    if count and not query and current["path"] == "A":
+    budget = BUDGET.search(text)
+    required_platforms = PLATFORM_REQUIREMENT.findall(text)
+    if (count or budget) and not query and current["path"] == "A":
         query = current["query"]
     facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
     previous_id = exact_selection or current["selected_offer_id"]
     context_question = (facts or "подробнее" in text) and not query
-    if previous_id and (exact_selection or context_question) and not domestic_analogue:
+    change_subject = re.search(r"\b(?:теперь|другой продукт)\b", text) and query
+    if previous_id and (exact_selection or context_question) and not domestic_analogue and not change_subject:
         selected = catalog.get(previous_id)
         if selected is not None:
             current["selected_offer_id"] = previous_id
@@ -459,9 +515,14 @@ def consult(
             return _discover(catalog, text, _state(None))
         return _result(
             "Точного варианта в каталоге не найдено. Уточните название, артикул или задачу.",
-            current, "A", "clarify",
+            _state({"path": "A", "query": query}), "A", "clarify",
         )
     count_confirmed = False
+    if required_platforms and re.search(r"\b(?:не|без)\s+(?:для|под|на)\s+" + PLATFORM.pattern, text):
+        return _result(
+            "Уточните операционную систему, которую должна поддерживать выбранная позиция.",
+            _state({"path": "A", "query": query}), "A", "clarify",
+        )
     if count and query and not relaxed:
         focused = catalog.search(f"{query} {count[1]}", limit=MAX_CANDIDATES)
         combined = {row["offer_id"]: row for row in (*focused, *rows)}
@@ -469,6 +530,17 @@ def consult(
         if fitted:
             count_confirmed = True
             rows = fitted[:MAX_CANDIDATES]
+    if required_platforms:
+        compatible = any if "или" in text else all
+        rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
+    if budget:
+        rows = [row for row in rows if _within_budget(row, budget, count[1] if count else None)]
+    if not rows:
+        return _result(
+            "В каталоге не удалось подтвердить ни одной позиции с указанными ограничениями. "
+            "Уточните версию ОС, валюту или порядок расчёта лицензии.",
+            _state({"path": "A", "query": query}), "A", "unknown",
+        )
     current = _state({"path": "A", "query": query, "candidate_ids": [row["offer_id"] for row in rows]})
     if relaxed:
         return _result(
