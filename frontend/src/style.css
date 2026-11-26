@@ -330,6 +330,8 @@ textarea { resize: vertical; }
   .composer, .messages, .panel-heading { padding-left: .8rem; padding-right: .8rem; }
   .manager-grid .panel-heading { flex-wrap: wrap; }
   .manager-grid .case-list { overflow-wrap: anywhere; }
+  .case-detail .form-stack, .case-detail .form-stack label { grid-template-columns: minmax(0, 1fr); }
+  .case-detail .callout { overflow-wrap: anywhere; }
   .composer-row { grid-template-columns: 1fr; }
   .composer-row button { justify-self: end; }
   .message { max-width: 93%; }
