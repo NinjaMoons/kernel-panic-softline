@@ -140,8 +140,26 @@ CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
 ADD_ON = re.compile(r"\bactivesync\b|модул\w*\s+расширени")
 EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
 SKU_REFERENCE = re.compile(
-    r"\b(?:артикул(?:ом|у|а)?|sku|код(?:ом|а)?\s+(?:товара|позиции))"
+    r"\b(?:артикул(?:ом|у|а)?|sku|код(?:ом|а|у)?\s+(?:товара|позиции))"
     r"(?:\s*[:№#]\s*|\s+)([\w./+-]{1,128})"
+)
+PROPERTY_ASK = re.compile(
+    r"\b(?:как(?:ая|ой|ое|ую|ие|ов\w*)|сколько|как долго|на какой срок|"
+    r"подскаж\w*|уточните|назовите|скажите)\b"
+)
+OTHER_PROPERTY_SCOPE = re.compile(
+    r"\b(?:и|или|либо|но|не|без|ключ\w*|активаци\w*|активир\w*|перенос\w*|перенест\w*|"
+    r"возврат\w*|вернуть|цен\w*|стоимост\w*|достав\w*|оплат\w*|скача\w*|"
+    r"куп\w*|покуп\w*|пользовател\w*|устройств\w*|сервер\w*|редакци\w*|верси\w*)\b"
+    r"|[!?]\s+\S|;"
+)
+EXACT_CATALOG_FIELDS = (
+    ("Операционная система", re.compile(r"\b(?:ос|операционн\w*\s+систем\w*)\b")),
+    ("Срок действия", re.compile(
+        r"\b(?:срок\w*\s+(?:действ\w*|лицензи\w*|подписк\w*)|"
+        r"(?:период\w*|длительност\w*)\s+(?:действ\w*|лицензи\w*|подписк\w*)|"
+        r"(?:как долго|сколько|на какой срок)\b[^.!?;]*\b(?:лицензи\w*|подписк\w*))\b"
+    )),
 )
 REJECT_ITEM_BEFORE = re.compile(
     r"\b(?:без|исключи\w*|не\s+(?:нуж\w*|хоч\w*|берите|предлага\w*))"
@@ -320,7 +338,22 @@ def _catalog_text(row: Mapping[str, Any], *, with_description: bool = False) -> 
 
 
 def requires_exact_item(text: str) -> bool:
-    return bool(EXACT_ITEM.search(text) and (not ASK_ALTERNATIVE.search(text) or DECLINE_ALTERNATIVE.search(text)))
+    return bool(
+        (EXACT_ITEM.search(text) or SKU_REFERENCE.search(text))
+        and (not ASK_ALTERNATIVE.search(text) or DECLINE_ALTERNATIVE.search(text))
+    )
+
+
+def _exact_catalog_field(text: str) -> str | None:
+    references = list(SKU_REFERENCE.finditer(text))
+    if len(references) != 1 or not requires_exact_item(text):
+        return None
+    reference = references[0]
+    wording = text[:reference.start()] + " " + text[reference.end():]
+    if not PROPERTY_ASK.search(wording) or OTHER_PROPERTY_SCOPE.search(wording) or PLATFORM.search(wording):
+        return None
+    fields = [label for label, pattern in EXACT_CATALOG_FIELDS if pattern.search(wording)]
+    return fields[0] if len(fields) == 1 else None
 
 
 def _unclear_item(text: str) -> bool:
@@ -447,8 +480,17 @@ def _proven_fields(offer: Mapping[str, Any], field: str, keys: re.Pattern) -> li
     return list(dict.fromkeys(values))[:4]
 
 
-def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[str, Any]:
+def _answer_question(
+    message: str, state: dict[str, Any], offer: Offer, *, exact_field: str | None = None,
+) -> dict[str, Any]:
     text = _clean(message)
+    if exact_field:
+        view = _view(offer)
+        if (value := view["attrs"].get(exact_field)) and view["url"] and (
+            offer.get("source_revision") or offer.get("revision")
+        ):
+            answer = f'{view["name"]}. По записи каталога. {exact_field} — {value.rstrip(".")}.'
+            return _result(answer, {**state, "selected_offer_id": None, "candidate_ids": []}, "C", "answered", [offer])
     facts = [(key, labels) for key, match, labels in FACTS if match.search(text)]
     if not facts and PLATFORM.search(text):
         facts = [("platform", FACTS[4][2])]
@@ -498,7 +540,7 @@ def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[
             pieces.extend(confirmed)
         else:
             missing.append(missing_label)
-    if not facts:
+    if not facts and not exact_field:
         view = _view(offer)
         if view["vendor"]:
             pieces.append(f'Производитель — {view["vendor"]}')
@@ -507,6 +549,11 @@ def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[
         if view["description"]:
             pieces.append(view["description"])
     name = _view(offer)["name"]
+    if exact_field and not pieces:
+        return _result(
+            f"{name}. В записи каталога не подтверждено поле «{exact_field}».",
+            {**state, "selected_offer_id": None, "candidate_ids": []}, "C", "unknown",
+        )
     answer = f"{name}."
     if pieces:
         answer += " По записи каталога. " + ". ".join(piece.rstrip(".") for piece in pieces) + "."
@@ -1088,7 +1135,8 @@ def consult(
     remembered_query = query + " без cal" if exclude_cal else query
     facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
-    fact_question = bool(facts and FACT_QUESTION.search(text) and not domestic_analogue)
+    exact_field = _exact_catalog_field(text)
+    fact_question = bool(exact_field or (facts and FACT_QUESTION.search(text) and not domestic_analogue))
     compatibility_question = fact_question and FACTS[4][1].search(text)
     previous_id = exact_selection or current["selected_offer_id"]
     context_question = (facts or "подробнее" in text) and not query and not requested_license
@@ -1117,7 +1165,7 @@ def consult(
                     _state({"query": current["query"]}), "C", "unknown",
                 )
             current["selected_offer_id"] = previous_id
-            return _answer_question(text, current, selected)
+            return _answer_question(text, current, selected, exact_field=exact_field)
     if context_question and current["candidate_ids"] and not domestic_analogue:
         rows = [row for offer_id in current["candidate_ids"] if (row := catalog.get(offer_id))]
         return _result("Выберите позицию, чтобы уточнить её характеристики.", current, "C", "clarify", rows)
@@ -1183,6 +1231,8 @@ def consult(
                 "Название и артикул указывают на разные позиции. Уточните нужную редакцию или артикул.",
                 _state(None), "C" if fact_question else "A", "unknown",
             )
+        if exact_field and len(rows) > 1:
+            return _result("Код относится к нескольким позициям. Уточните артикул.", _state(None), "C", "unknown")
     if requested_license and query and not strict_item and not relaxed and not any(
         license_lifecycle(row).kind == requested_license for row in rows
     ):
@@ -1290,7 +1340,7 @@ def consult(
         if not devices:
             current["selected_offer_id"] = rows[0]["offer_id"]
         if fact_question:
-            return _answer_question(text, current, rows[0])
+            return _answer_question(text, current, rows[0], exact_field=exact_field)
     elif fact_question:
         return _result("В каталоге есть несколько позиций. Выберите артикул для точного ответа.", current, "C", "clarify", rows)
     answer = f"Найдено позиций в каталоге — {len(rows)}."
