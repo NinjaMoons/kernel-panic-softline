@@ -14,6 +14,7 @@ from backend.model_gateway import GuardedGateway
 from .consultation import (
     BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration, consult, requires_exact_item,
 )
+from .license_devices import requested_devices
 from .references import SKU_REFERENCE
 
 
@@ -86,12 +87,18 @@ class LocalPlanner:
         if (
             baseline["status"] not in {"clarify", "unknown"}
             or baseline["offers"] or baseline["sources"] or baseline.get("documentation")
-            or baseline["state"]["clarification"] in {"file_history", "photo_scope"}
+            or baseline.get("actions")
+            or baseline["state"]["clarification"] in {
+                "file_history", "photo_scope", "device_scope", "device_unit", "backup_local", "goal_priority",
+            }
+            or (baseline["path"] == "B" and baseline["state"].get("device_count") is not None)
             or (baseline["path"] == "A" and baseline["state"].get("mail_seats") is not None)
             or (baseline["path"], baseline["status"]) == ("A", "unknown")
         ):
             return baseline, {}
         text = _normalized(message)
+        if requested_devices(text)[1]:
+            return baseline, {}
         if baseline["path"] == "C" and _outside_catalog_duration(text):
             return baseline, {}
         if requires_exact_item(text) and SKU_REFERENCE.search(text):

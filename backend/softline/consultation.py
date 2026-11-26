@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import file_history, license_devices, photo_editing
+from . import backup_scope, discovery_goals, file_history, license_devices, photo_editing
 from .knowledge import store_policy
 from .license_facts import license_lifecycle
 from .purpose import discover_purpose, purpose_conflict
@@ -234,10 +234,20 @@ MAIL_PACKAGE_COUNT = re.compile(
 GENERIC_NEED = re.compile(r"\b(?:сервер\w*|клиент\w*|электронн\w*|систем\w*|"
                           r"редактор\w*|обработк\w*|по|служб\w*|копировани\w*)\b")
 TURN_CHANGE = re.compile(r"^(?:а\s+)?(?:теперь|вместо этого|другая задача)\b[\s,:.]+")
+_DISCOVERY_USER_CLAUSE = re.compile(r"(?:\b(?:не|без)\s+)?(?:\b(?:для|на)\s+)?" + COUNT.pattern)
 DISCOVERY_CONSTRAINTS = (
-    (COUNT, re.compile(r"(?:\b(?:не|без)\s+)?(?:\b(?:для|на)\s+)?" + COUNT.pattern)),
+    (COUNT, _DISCOVERY_USER_CLAUSE),
     (BUDGET, BUDGET),
     (PLATFORM, re.compile(r"(?:\b(?:для|под|на|только|и|или|ос)\s+)*" + PLATFORM.pattern)),
+)
+_DISCOVERY_DEVICE_CLAUSE = re.compile(r"(?:\b(?:для|на)\s+)?" + license_devices.DEVICE_COUNT.pattern)
+_GENERIC_ANTIVIRUS_NEED = re.compile(
+    r"^(?:(?:мне|нам)\s+)?(?:нуж\w*|подбер\w*|подобр\w*|посовет\w*|ищ\w*)\s+"
+    r"антивирус\w*\s+(?:для|на|под)\b"
+)
+_DESKTOP_DEVICE_SCOPE = re.compile(r"\b(?:пк|компьютер\w*|pcs?|computers?)\b")
+_NON_DESKTOP_DEVICE_SCOPE = re.compile(
+    r"\b(?:сервер\w*|server\w*|android|ios|андроид\w*|мобильн\w*|смартфон\w*|планшет\w*)\b"
 )
 CONSTRAINT_CONNECTORS = re.compile(r"\b(?:а|на|для|под|только|ос|и|или|не|без)\b")
 
@@ -349,6 +359,8 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     selected = _short(raw.get("selected_offer_id"), 128)
     if selected and selected in result["candidate_ids"]:
         result["selected_offer_id"] = selected
+    if pending := discovery_goals.retained(raw.get("deferred_goals")):
+        result["deferred_goals"] = pending
     return result
 
 
@@ -660,11 +672,29 @@ def _answer_question(
     return _result(answer, state, "C", "answered" if pieces else "unknown", [offer])
 
 
-def _discovery_update(text: str, previous: str) -> str | None:
+def _desktop_antivirus(text: str) -> bool:
+    return bool(
+        ANTIVIRUS.search(text) and not _NON_DESKTOP_DEVICE_SCOPE.search(text)
+        and (PLATFORM.search(text) or _DESKTOP_DEVICE_SCOPE.search(text))
+        and not any(pattern.search(text) for pattern in (DOCUMENTS, BACKUP))
+    )
+
+
+def _discovery_update(text: str, previous: str, *, same_goal: bool = True) -> str | None:
     """Replace superseded fields only when the whole turn is a constraint update."""
     remaining, license_kind = _license_request(text)
     changed = license_kind in LICENSE_LABELS
     updated = _license_request(previous)[0] if changed else previous
+    devices, ambiguous_devices = license_devices.requested_devices(text)
+    if not same_goal and (devices or license_devices.DEVICE_COUNT.search(previous)):
+        return None
+    if (devices and not COUNT.search(text) and not COUNT.search(previous)
+            and not _NON_DESKTOP_DEVICE_SCOPE.search(text) and _desktop_antivirus(previous)):
+        remaining = license_devices.DEVICE_COUNT.sub(" ", remaining)
+        updated = _DISCOVERY_DEVICE_CLAUSE.sub(" ", updated)
+        changed = True
+    elif devices or ambiguous_devices:
+        return None
     for pattern, old_clause in DISCOVERY_CONSTRAINTS:
         if pattern.search(text):
             remaining = pattern.sub(" ", remaining)
@@ -782,10 +812,36 @@ def _discover_photo_editing(catalog: SearchCatalog, text: str, state: dict[str, 
     return _result(answer, state, "B", "results", selected.values(), documentation=references)
 
 
+def _discover_local_backup(catalog: SearchCatalog, text: str, state: dict[str, Any], platforms, license_kind):
+    state.update(query="резервное копирование", clarification="backup_local")
+    if set(platforms) == {"windows"} and backup_scope.single_file_workstation(text):
+        budget = BUDGET.search(text)
+        rows = catalog.search("HBS", limit=1, accepts=lambda row: (
+            file_history.matches_standard(row)
+            and _supports_platform(row, "windows")
+            and (not license_kind or license_lifecycle(row).kind == license_kind)
+            and (not DOMESTIC.search(text) or _domestic(row))
+            and (not budget or _within_budget(row, budget, None))
+        ))
+        if rows:
+            state["candidate_ids"] = [rows[0]["offer_id"]]
+            return _result(
+                "Для файлов на одном ПК с Windows можно использовать Handy Backup Standard. "
+                "По документации он сохраняет копии на локальный или подключённый внешний диск.",
+                state, "B", "results", rows, documentation=[backup_scope.LOCAL_STORAGE_SOURCE],
+            )
+    return _result(
+        "Ищу резервное копирование без облака. Для этих условий подходящая лицензия пока не подтверждена. "
+        "Что нужно копировать и сколько компьютеров или серверов участвует?",
+        state, "B", "clarify",
+    )
+
+
 def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
     previous = state["requirements"]
     requirements = (previous + " " + message).strip()[-700:]
-    state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[])
+    state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[],
+                 device_count=None, device_personal=False)
     normalized = _clean(requirements)
     if file_history.separate_goals(normalized):
         state["clarification"] = "goal"
@@ -802,10 +858,34 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     if photo:
         return _discover_photo_editing(catalog, normalized, state)
     purpose = scientific or existing_purpose
+    count = COUNT.search(normalized)
+    platforms = PLATFORM.findall(normalized)
+    devices, ambiguous_devices = (
+        license_devices.requested_devices(normalized) if ANTIVIRUS.search(normalized) else (None, False)
+    )
+    if ambiguous_devices or (devices and count):
+        state["clarification"] = "device_scope"
+        return _result("Уточните число устройств и единицу лицензирования.", state, "B", "clarify")
+    if devices:
+        state.update(device_count=devices, device_personal=bool(license_devices.DEVICE_PURPOSE.search(normalized)))
+        if purpose or not _desktop_antivirus(normalized) or len(set(platforms)) != 1:
+            state["clarification"] = "device_scope"
+            return _result(
+                "Уточните, для какой одной ОС на компьютерах нужен антивирус и сколько компьютеров нужно защитить.",
+                state, "B", "clarify",
+            )
+    elif count and _desktop_antivirus(normalized):
+        state["clarification"] = "device_unit"
+        return _result(
+            "Для антивируса важно число защищаемых устройств. Сколько компьютеров нужно защитить?",
+            state, "B", "clarify",
+        )
     if _unclear_count(normalized):
         state["clarification"] = "scope"
         return _result(COUNT_QUESTION, state, "B", "clarify")
     search_text, requested_license = _license_request(normalized)
+    if state["device_personal"]:
+        search_text = license_devices.DEVICE_PURPOSE.sub(" ", search_text)
     if requested_license == "ambiguous":
         state["clarification"] = "scope"
         return _result(LICENSE_QUESTION, state, "B", "clarify")
@@ -817,13 +897,14 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     if not purpose and not topics and len(query.split()) < 2:
         state["clarification"] = "goal"
         return _result("Какую задачу должно решить ПО? Например, защитить почту или организовать резервное копирование.", state, "B", "clarify")
-    count = COUNT.search(normalized)
-    platform_scope = GUEST_PLATFORM.sub(" ", normalized) if purpose and purpose.key == "vm_backup" else normalized
-    platforms = PLATFORM.findall(platform_scope)
+    if purpose and purpose.key == "vm_backup":
+        platforms = PLATFORM.findall(GUEST_PLATFORM.sub(" ", normalized))
     if re.search(r"\b(?:не|без)\s+(?:только\s+)?(?:для\s+)?" + PLATFORM.pattern, normalized):
         state["clarification"] = "scope"
         state["requirements"] = _words(PLATFORM.sub("", normalized))
         return _result("Уточните, какую операционную систему должна поддерживать программа.", state, "B", "clarify")
+    if not scientific and BACKUP.search(normalized) and backup_scope.excludes_cloud(normalized):
+        return _discover_local_backup(catalog, normalized, state, platforms, requested_license)
     if scientific:
         state["clarification"] = "scope"
         if not platforms:
@@ -878,6 +959,11 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     direct_purposes = [pattern for pattern in (ANTIVIRUS, DOCUMENTS, BACKUP) if pattern.search(normalized)]
 
     def eligible(row: Offer) -> bool:
+        if devices and (
+            not ANTIVIRUS.search(_clean(row["name"]))
+            or not license_devices.supports_devices(row, devices, private_buyer=state["device_personal"])
+        ):
+            return False
         if purpose and (
             not purpose.matches(row) or not purpose.confirms_capacity(row, normalized)
             or not purpose.confirms_platform_scope(row, normalized)
@@ -919,7 +1005,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
                 return False
         if count and _too_many_users(row, int(count[1]), include_mail_package=server):
             return False
-        return not budget or _within_budget(row, budget, count[1] if count else None)
+        return not budget or _within_budget(row, budget, count[1] if count else str(devices) if devices else None)
 
     rows = {
         row["offer_id"]: row for term in broad if term
@@ -939,6 +1025,12 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         if len(selected) == 3:
             break
     if not selected:
+        if devices:
+            return _result(
+                f"В каталоге не нашёл антивируса с подтверждённой лицензией на {devices} устройств "
+                "для указанной ОС и остальных условий. Можно уточнить требования или проверить конкретный артикул.",
+                state, "B", "unknown",
+            )
         if scientific:
             state["clarification"] = "scope"
             return _result(
@@ -953,6 +1045,8 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     answer = f"Нашёл варианты для проверки ({len(selected)}). Откройте карточки и выберите вариант для уточнения."
     if count:
         answer += " Число лицензий и применимость к вашему масштабу нужно сверить по условиям выбранной позиции."
+    if devices:
+        answer += f" Для этих позиций в каталоге подтверждена возможность защитить {devices} устройств."
     if requested_license:
         answer += f" Тип по каталогу — {LICENSE_LABELS[requested_license]}."
     if scientific:
@@ -1115,7 +1209,50 @@ def _select_mdaemon(
     )
 
 
+def _goal_priority(state: dict[str, Any], pending: Mapping[str, str]) -> dict[str, Any]:
+    state.update(path="B", clarification="goal_priority", deferred_goals=pending)
+    return {
+        **_result(discovery_goals.question(pending), state, "B", "clarify"),
+        "actions": discovery_goals.actions(pending, first=True),
+    }
+
+
 def consult(
+    catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
+    *, selected_offer_id: str | None = None, product_hint: str | None = None,
+    discovery_hint: str | None = None,
+) -> dict[str, Any]:
+    """Keep independent product needs queued while resolving the active one."""
+    current = _state(state)
+    pending = current.get("deferred_goals", {})
+    text = _clean(_short(message, 2400))
+    awaiting = current["clarification"] == "goal_priority" and len(pending) == 2
+    if not selected_offer_id and not product_hint and not discovery_hint and not requires_exact_item(text):
+        if pair := discovery_goals.pair(text):
+            return _goal_priority(_state({"requirements": text}), pair)
+        if choice := discovery_goals.selected(text, pending, awaiting_priority=awaiting):
+            goal, detail = choice
+            request = pending[goal]
+            if detail:
+                updated = _discovery_update(detail, request)
+                request = f"{request if updated is None else updated} {detail}"
+            result = _consult_single(catalog, "Подберите " + request)
+            pending = {kind: request for kind, request in pending.items() if kind != goal}
+            if pending:
+                result["state"]["deferred_goals"] = pending
+                result["actions"] = discovery_goals.actions(pending, first=False)
+            return result
+        if awaiting and _words(text) in {"оба", "обе", "вместе", "одновременно"}:
+            return _goal_priority(current, pending)
+    result = _consult_single(catalog, message, current, selected_offer_id=selected_offer_id,
+                             product_hint=product_hint, discovery_hint=discovery_hint)
+    if len(pending) == 1:
+        result["state"]["deferred_goals"] = pending
+        result["actions"] = discovery_goals.actions(pending, first=False)
+    return result
+
+
+def _consult_single(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
     discovery_hint: str | None = None,
@@ -1170,7 +1307,12 @@ def consult(
         if (change and explicit_scope) or (not change and not current["selected_offer_id"] and (
             explicit_scope or current["clarification"]
         )):
-            updated = _discovery_update(follow_up, current["requirements"])
+            previous = current["requirements"]
+            if current["clarification"] == "device_unit" and license_devices.requested_devices(follow_up)[0]:
+                previous = _DISCOVERY_USER_CLAUSE.sub(" ", previous)
+            updated = _discovery_update(
+                follow_up, previous, same_goal=not change or "теперь" in change[0],
+            )
             if updated is not None and current["requirements"]:
                 current["requirements"] = updated
                 return _discover(catalog, follow_up, current)
@@ -1224,6 +1366,12 @@ def consult(
     if devices and query in {"", current["query"]}:
         private_device_buyer = private_device_buyer or current["device_personal"]
     if ambiguous_devices or (devices and count):
+        if not selected_offer_id and not requires_exact_item(text) and _GENERIC_ANTIVIRUS_NEED.search(text):
+            return _discover(catalog, text, _state(None))
+        if (current["path"] == "B" and _desktop_antivirus(current["requirements"])
+                and not (selected_offer_id or _named_spans(text)[0] or requires_exact_item(text))):
+            current.update(selected_offer_id=None, candidate_ids=[], clarification="device_scope")
+            return _result("Уточните число устройств и единицу лицензирования.", current, "B", "clarify")
         return _result("Уточните число устройств и единицу лицензирования.", _state({"query": query}), "A", "clarify")
     exclude_cal = bool(NO_CAL.search(text) or NO_CAL.search(query))
     if exclude_cal:
@@ -1293,6 +1441,7 @@ def consult(
         if (
             file_history.requested(text) or file_history.separate_goals(text)
             or photo_editing.requested(text) or discover_scientific_purpose(text)
+            or (BACKUP.search(text) and backup_scope.excludes_cloud(text))
         ):
             return _discover(catalog, text, _state(None))
     if not strict_item and not anchored_rows and not rejected_name and not fact_question:

@@ -41,6 +41,7 @@ type Consultation = {
   answer: string;
   state: unknown;
   offers: Offer[];
+  actions?: { label: string; message: string }[];
   sources?: Source[];
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
@@ -309,10 +310,14 @@ export function SoftlineChat() {
     }
   }
 
-  async function send(event: FormEvent<HTMLFormElement>) {
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const message = draft.trim();
-    if (!message || inFlight.current || restoring || dialogueErased) return;
+    void send(draft);
+  }
+
+  async function send(text: string) {
+    const message = text.trim();
+    if (!message || inFlight.current || restoring || erasing || dialogueErased) return;
     const token = ++epoch.current;
     inFlight.current = true;
     setMemory(null);
@@ -466,7 +471,13 @@ export function SoftlineChat() {
   const memorySession = sessionMemoryEnabled && isSessionUuid(currentSession)
     ? { id: currentSession, epoch: epoch.current } : undefined;
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
-  const showQuote = Boolean(turns.at(-1)?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
+  const latestTurn = turns.at(-1);
+  const showQuote = Boolean(latestTurn?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
+  const actions = !latestTurn?.restored && Array.isArray(latestTurn?.response.actions)
+    ? latestTurn.response.actions.slice(0, 2).filter(action =>
+        typeof action?.label === 'string' && action.label.trim()
+        && typeof action.message === 'string' && action.message.trim() && action.message.length <= 1000)
+    : [];
 
   return <main className="sl-page">
     <header className="sl-heading">
@@ -527,6 +538,15 @@ export function SoftlineChat() {
             {response.answer
               ? <p>{response.answer}</p>
               : <p className="muted">Ответ в журнале не сохранён.</p>}
+            {index === turns.length - 1 && !busy && !dialogueErased && !draft.trim() && actions.length > 0
+              && <div className="sl-chat-actions" role="group" aria-label="Порядок подбора">
+                {actions.map(({ label, message: reply }) => <button type="button" className="secondary"
+                  key={reply} onClick={() => {
+                    if (inFlight.current) return;
+                    setDraft(reply);
+                    void send(reply);
+                  }}>{label}</button>)}
+              </div>}
             {response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
               {response.offers.map(offer => <OfferCard key={offer.offer_id} offer={offer}
                 selected={selection?.offer_id === offer.offer_id}
@@ -547,7 +567,7 @@ export function SoftlineChat() {
         </div>)}
         {sending && <p className="sl-wait" role="status">Ищем по каталогу…</p>}
       </div>
-      <form className="sl-composer" onSubmit={send}>
+      <form className="sl-composer" onSubmit={submit}>
         {selection && <div className="sl-selection sl-offer-actions">
           <span>Вопрос о варианте <strong>{selection.name}</strong></span>
           <button type="button" className="secondary" disabled={busy} onClick={clearOfferSelection}>Снять выбор</button>
