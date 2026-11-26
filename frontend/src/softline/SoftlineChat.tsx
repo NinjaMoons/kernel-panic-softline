@@ -28,6 +28,7 @@ type Consultation = {
   offers: Offer[];
   sources?: Source[];
   features?: { quote?: boolean };
+  journal?: { status: 'saved' | 'unavailable' };
   telemetry?: { model?: string; model_applied?: boolean };
 };
 
@@ -148,9 +149,18 @@ export function SoftlineChat() {
   const [pendingSelection, setPendingSelection] = useState<string>();
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const [journalEnabled, setJournalEnabled] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const inFlight = useRef(false);
+  const sessionId = useRef<string>();
+  const pendingRequest = useRef<{ id?: string; message: string; offerId?: string }>();
+
+  useEffect(() => {
+    void api<{ features?: { journal?: boolean } }>('/api/health')
+      .then(health => setJournalEnabled(health.features?.journal === true))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const log = transcript.current;
@@ -167,8 +177,14 @@ export function SoftlineChat() {
     setSending(true);
     setError('');
     try {
+      sessionId.current ??= crypto.randomUUID?.();
+      if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== pendingSelection) {
+        pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId: pendingSelection };
+      }
       const result = await api<Consultation>('/api/softline/consult', {
         message,
+        session_id: sessionId.current,
+        request_id: pendingRequest.current?.id,
         ...(state !== undefined ? { state } : {}),
         ...(pendingSelection ? { selected_offer_id: pendingSelection } : {}),
       }, 55000);
@@ -181,7 +197,11 @@ export function SoftlineChat() {
       setSelection(result.offers.find(offer => offer.offer_id === id)
         ?? (selection?.offer_id === id ? selection : null));
       setPendingSelection(undefined);
+      pendingRequest.current = undefined;
       setDraft('');
+      if (result.journal?.status === 'unavailable') {
+        setError('Ответ получен, но запись в журнал временно недоступна.');
+      }
     } catch (reason) {
       setError(reason instanceof ApiError && reason.status === 503
         ? 'Поиск временно недоступен. Повторите попытку после загрузки каталога.'
@@ -195,6 +215,8 @@ export function SoftlineChat() {
 
   function reset() {
     if (inFlight.current) return;
+    sessionId.current = undefined;
+    pendingRequest.current = undefined;
     setTurns([]);
     setDraft('');
     setState(undefined);
@@ -226,6 +248,7 @@ export function SoftlineChat() {
         {(turns.length > 0 || draft) && <button type="button" className="sl-reset secondary"
           disabled={sending} onClick={reset}>Новый диалог</button>}
       </header>
+      {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       <div className="sl-log" role="log" aria-label="История консультации"
         aria-busy={sending} ref={transcript}>
         {turns.length === 0 && <div className="sl-starters">

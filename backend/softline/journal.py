@@ -18,6 +18,7 @@ from backend.store import now
 
 _EMAIL = re.compile(r"(?<![\w.])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE = re.compile(r"(?<!\w)(?:\+7|8|7)[ ().-]*(?:\d[ ().-]*){9}\d(?!\d)")
+_LOCAL_PHONE = re.compile(r"(?<!\w)(?:\(\d{3}\)|\d{3})[ .-]+\d{3}[ .-]+\d{2}[ .-]+\d{2}(?!\d)")
 _INTERNATIONAL_PHONE = re.compile(r"(?<!\w)\+[1-9](?:[ ().-]*\d){7,14}(?!\d)")
 _CARD = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _URL = re.compile(r"https?://[^\s<>]+", re.I)
@@ -25,7 +26,7 @@ _KEY = re.compile(r"(?<!\w)(?:sk-(?:proj-)?|gh[pousr]_|github_pat_)[\w-]{18,}", 
 _BEARER = re.compile(r"\b(?:bearer|basic)\s+[a-z0-9._+/=-]{4,}", re.I)
 _HEADER = re.compile(r"\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+", re.I)
 _CREDENTIAL = re.compile(
-    r"""\b((?:(?:api[ _-]?key|secret|token|password|парол\w*|токен\w*|ключ API)\s*[:=]\s*"""
+    r"""\b((?:(?:api[ _-]?key|secret|token|password|парол\w*|токен\w*|ключ API)\s*[:=–—-]\s*"""
     r"""|(?:api[ _-]?key|password|пароль|ключ API)\s+))(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)""",
     re.I,
 )
@@ -77,7 +78,7 @@ def _redact(value, limit):
     for pattern, replacement in (
         (_PEM, "[credential]"), (_HEADER, "[credential]"), (_URL, "[url]"), (_BEARER, "[credential]"),
         (_CREDENTIAL, r"\1[credential]"), (_KEY, "[credential]"), (_EMAIL, "[email]"),
-        (_INTERNATIONAL_PHONE, "[phone]"), (_PHONE, "[phone]"), (_CARD, "[number]"),
+        (_INTERNATIONAL_PHONE, "[phone]"), (_PHONE, "[phone]"), (_LOCAL_PHONE, "[phone]"), (_CARD, "[number]"),
     ):
         text = pattern.sub(replacement, text)
     return text.replace("\x00", "")[:limit]
@@ -287,3 +288,14 @@ class ConsultationJournal:
                 "DELETE FROM softline_journal WHERE owner_hash = ? AND session_id = ?",
                 (owner_hash, session_id),
             ).rowcount
+
+    def recent(self, *, limit=50):
+        """Read redacted recent events after the caller checks manager access."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Journal page limit must be between 1 and 100")
+        with self._db() as db:
+            rows = db.execute("""
+                SELECT * FROM softline_journal WHERE created_at >= ?
+                ORDER BY number DESC LIMIT ?
+            """, (self._cutoff(self.clock()), limit))
+            return [_public(row) for row in rows]

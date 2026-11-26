@@ -4,18 +4,22 @@ import os
 from pathlib import Path
 import sqlite3
 from time import perf_counter
+from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from backend.access import Access
 from backend.metrics import elapsed_ms
 
 from .consultation import consult
 from .index import Catalog
+from .journal import ConsultationJournal, JournalConflict
 from .planning import local_planner
+from .snapshots import SnapshotError, current_snapshot
 
 
 class Turn(BaseModel):
@@ -23,6 +27,8 @@ class Turn(BaseModel):
     message: str = Field(min_length=1, max_length=2400)
     state: dict | None = None
     selected_offer_id: str | None = Field(default=None, max_length=160)
+    session_id: UUID | None = None
+    request_id: UUID | None = None
 
 
 class TimedCatalog:
@@ -48,6 +54,7 @@ class TimedCatalog:
 
 def contest_profile(root: Path):
     path = Path(os.getenv("IK5_SOFTLINE_INDEX") or root / "data" / "softline" / "index.sqlite3")
+    snapshot_dir = os.getenv("IK5_SOFTLINE_SNAPSHOT_DIR")
     dist = root / "frontend" / "dist"
     app = FastAPI(title="KERNEL PANIC · Подбор ПО", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = ["127.0.0.1", "localhost", "testserver"]
@@ -55,17 +62,62 @@ def contest_profile(root: Path):
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     planner = local_planner()
     quote_enabled = os.getenv("IK5_SOFTLINE_QUOTE", "0") == "1"
+    journal_enabled = os.getenv("IK5_SOFTLINE_JOURNAL", "0") == "1"
+    access = Access("protected", os.getenv("IK5_MANAGER_PASSWORD", "")) if quote_enabled or journal_enabled else None
+    journal = None
+    if journal_enabled:
+        journal_path = Path(os.getenv("IK5_SOFTLINE_JOURNAL_DB") or root / "data" / "softline" / "journal.sqlite3")
+        journal = ConsultationJournal(journal_path)
+
+    def resolve_snapshot():
+        try:
+            return current_snapshot(snapshot_dir) if snapshot_dir else None
+        except SnapshotError as error:
+            raise HTTPException(503, "Текущая версия каталога временно недоступна.") from error
+
+    def open_catalog(snapshot):
+        index = snapshot.path if snapshot else path
+        if not index.is_file():
+            raise HTTPException(503, "Каталог ещё не загружен.")
+        return Catalog(index)
 
     def catalog():
-        if not path.is_file():
-            raise HTTPException(503, "Каталог ещё не загружен.")
-        return Catalog(path)
+        return open_catalog(resolve_snapshot())
 
     if quote_enabled:
-        from backend.access import Access
         from .quote import mount_quote
         quote_db = Path(os.getenv("IK5_SOFTLINE_QUOTE_DB") or root / "data" / "softline" / "quote.sqlite3")
-        mount_quote(app, catalog, quote_db, access=Access("protected", os.getenv("IK5_MANAGER_PASSWORD")))
+        mount_quote(app, catalog, quote_db, access=access)
+
+    def journal_owner(request: Request):
+        access.check_origin(request)
+        owner = access.client_owner(request)
+        if owner is None:
+            raise HTTPException(428, "Откройте страницу консультации, чтобы начать защищённый сеанс.")
+        return owner
+
+    if journal is not None:
+        @app.get("/api/softline/journal/bootstrap")
+        def initialize_journal(request: Request, response: Response):
+            response.headers["Cache-Control"] = "no-store"
+            access.bootstrap(request, response)
+            return {"status": "ok"}
+
+        @app.get("/api/softline/journal/sessions/{session_id}")
+        def session_events(session_id: UUID, request: Request, response: Response):
+            response.headers["Cache-Control"] = "no-store"
+            return journal.events(journal_owner(request), session_id)
+
+        @app.delete("/api/softline/journal/sessions/{session_id}")
+        def delete_session(session_id: UUID, request: Request, response: Response):
+            response.headers["Cache-Control"] = "no-store"
+            return {"deleted": journal.erase_session(journal_owner(request), session_id)}
+
+        if quote_enabled:
+            @app.get("/api/softline/journal/manager/recent", dependencies=[Depends(access.require_manager)])
+            def recent_events(response: Response):
+                response.headers["Cache-Control"] = "no-store"
+                return journal.recent()
 
     @app.exception_handler(sqlite3.Error)
     async def unavailable(_request, _error):
@@ -74,21 +126,38 @@ def contest_profile(root: Path):
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "profile": "softline", "catalog": catalog().manifest(),
-                "features": {"quote": quote_enabled, "model": planner is not None}}
+        snapshot = resolve_snapshot()
+        manifest = open_catalog(snapshot).manifest()
+        if snapshot:
+            manifest["published_at"] = snapshot.published_at
+        return {"status": "ok", "profile": "softline", "catalog": manifest,
+                "features": {"quote": quote_enabled, "model": planner is not None, "journal": journal_enabled}}
 
     @app.get("/api/softline/search")
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
         return {"offers": catalog().search(q, limit=limit)}
 
     @app.post("/api/softline/consult")
-    def consultation(body: Turn):
+    def consultation(body: Turn, request: Request, response: Response):
         started = perf_counter()
-        measured = TimedCatalog(catalog())
-        result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
-        planning = {}
-        if planner is not None:
-            result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
+        response.headers["Cache-Control"] = "no-store"
+        event_scope = None
+        if journal is not None:
+            owner = journal_owner(request)
+            event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
+        try:
+            measured = TimedCatalog(catalog())
+            result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
+            planning = {}
+            if planner is not None:
+                result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
+        except (HTTPException, sqlite3.Error):
+            if event_scope is not None:
+                try:
+                    journal.record(*event_scope, body.message, outcome="error")
+                except (JournalConflict, sqlite3.Error):
+                    pass
+            raise
         result["telemetry"] = {
             "mode": "catalog_rules", "retrieval_calls": measured.calls,
             "retrieval_ms": round(measured.ms, 3), "elapsed_ms": elapsed_ms(started),
@@ -97,6 +166,14 @@ def contest_profile(root: Path):
             **planning,
         }
         result["features"] = {"quote": quote_enabled}
+        if event_scope is not None:
+            try:
+                event = journal.record(*event_scope, body.message, result)
+                result["journal"] = {"status": "saved", "event_id": event["event_id"]}
+            except JournalConflict:
+                raise HTTPException(409, "Этот идентификатор уже относится к другой реплике.")
+            except sqlite3.Error:
+                result["journal"] = {"status": "unavailable"}
         return result
 
     if (dist / "assets").is_dir():
@@ -108,10 +185,14 @@ def contest_profile(root: Path):
         return RedirectResponse("/softline")
 
     @app.get("/softline")
-    def browser():
+    def browser(request: Request):
         page = dist / "index.html"
         if not page.is_file():
             raise HTTPException(503, "Клиентский интерфейс нужно собрать.")
-        return FileResponse(page)
+        response = FileResponse(page)
+        if journal_enabled:
+            response.headers["Cache-Control"] = "no-store"
+            access.bootstrap(request, response)
+        return response
 
     return app

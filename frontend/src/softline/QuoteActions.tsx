@@ -185,11 +185,18 @@ export function QuoteManager() {
   const [queue, setQueue] = useState<RequestRecord[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [journalEnabled, setJournalEnabled] = useState(false);
+  const [journal, setJournal] = useState<Array<{
+    event_id: string; created_at: string; question: string; answer: string | null; outcome: string;
+    sources: Array<{ offer_id: string | null; revision: string | null }>;
+  }> | null>(null);
 
   async function refresh() {
     try {
       setQueue(await api<RequestRecord[]>(prefix + '/manager/queue'));
       setAuthenticated(true);
+      const health = await api<{ features?: { journal?: boolean } }>('/api/health');
+      setJournalEnabled(health.features?.journal === true);
     } catch (problem) {
       if (problem instanceof ApiError && problem.status === 401) setAuthenticated(false);
       else setError(errorText(problem));
@@ -197,6 +204,16 @@ export function QuoteManager() {
   }
 
   useEffect(() => { void refresh(); }, []);
+
+  async function refreshJournal() {
+    setError('');
+    try {
+      setJournal(await api<NonNullable<typeof journal>>('/api/softline/journal/manager/recent'));
+    } catch (problem) {
+      setJournal(null);
+      setError(errorText(problem));
+    }
+  }
 
   async function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -236,5 +253,17 @@ export function QuoteManager() {
         <button type="submit" disabled={busy}>Войти</button>
       </form>}
     </section>
+    {authenticated && journalEnabled && <section aria-label="Журнал консультаций" className="panel pad">
+      <h2>Журнал консультаций</h2>
+      <button type="button" className="secondary" onClick={() => void refreshJournal()}>Загрузить записи</button>
+      {journal?.length === 0 && <p>Записей пока нет.</p>}
+      {journal?.map(event => <details key={event.event_id}>
+        <summary>{event.question}</summary>
+        <p>{event.answer || 'Ответ не был сформирован.'}</p>
+        <p>{new Date(event.created_at).toLocaleString('ru-RU')} · {event.outcome}</p>
+        {event.sources.map((source, i) =>
+          <p key={i}>Источник {source.offer_id || 'справка'} · {source.revision || 'версия не указана'}</p>)}
+      </details>)}
+    </section>}
   </main>;
 }

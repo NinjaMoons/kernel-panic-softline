@@ -26,6 +26,8 @@ class SearchCatalog(Protocol):
 
 WORD = re.compile(r"[a-zа-яё0-9]+", re.I)
 COUNT = re.compile(r"\b(\d{1,6})\s*(?:сотрудник\w*|пользовател\w*|рабоч\w*\s+мест\w*)\b")
+NEGATED_COUNT = re.compile(r"\b(?:не|без)\s+(?:на\s+)?" + COUNT.pattern)
+COUNT_QUESTION = "Уточните, на сколько пользователей или рабочих мест нужна лицензия."
 _OS_VERSION = r"\d{1,2}(?:\.\d{1,2}){0,2}"
 PLATFORM = re.compile(
     r"\b(?:windows(?:\s+(?:server(?:\s+20\d{2})?|\d{1,2}))?|"
@@ -95,6 +97,7 @@ MISSING_VALUES = {
 EDITION = re.compile(r"\b(?:standard|std|professional|pro|enterprise|business|edition|редакция)\b")
 NO_CAL = re.compile(r"\bбез\s+cal\b")
 BASE_LICENSE = re.compile(r"\bбазов\w*\s+лицензи\w*(?:\s+сервер[ау])?\b")
+SEPARATE_CAL = re.compile(r"\bотдельн\w*\s+лицензи\w*\s+(?=cal\b)")
 CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
 ADD_ON = re.compile(r"\bactivesync\b|модул\w*\s+расширени")
 EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
@@ -116,7 +119,7 @@ GENERIC_NEED = re.compile(r"\b(?:сервер\w*|клиент\w*|электро�
                           r"редактор\w*|обработк\w*|по|служб\w*|копировани\w*)\b")
 TURN_CHANGE = re.compile(r"^(?:а\s+)?(?:теперь|вместо этого|другая задача)\b[\s,:.]+")
 DISCOVERY_CONSTRAINTS = (
-    (COUNT, re.compile(r"(?:\b(?:для|на)\s+)?" + COUNT.pattern)),
+    (COUNT, re.compile(r"(?:\b(?:не|без)\s+)?(?:\b(?:для|на)\s+)?" + COUNT.pattern)),
     (BUDGET, BUDGET),
     (PLATFORM, re.compile(r"(?:\b(?:для|под|на|только|и|или|ос)\s+)*" + PLATFORM.pattern)),
 )
@@ -240,6 +243,8 @@ def _query(text: str, *, named_product: bool = False) -> str:
         text = pattern.sub(" ", text)
     if named_product and NO_CAL.search(text):
         text = BASE_LICENSE.sub(" ", text)
+    if named_product:
+        text = SEPARATE_CAL.sub(" ", text)
     text = re.sub(r"\bне знаю\b", " ", text)
     return _words(NOISE.sub(" ", text))[:250]
 
@@ -379,11 +384,18 @@ def _discovery_update(text: str, previous: str) -> str | None:
     return None
 
 
+def _unclear_count(text: str) -> bool:
+    return len(set(COUNT.findall(text))) > 1 or NEGATED_COUNT.search(text) is not None
+
+
 def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
     previous = state["requirements"]
     requirements = (previous + " " + message).strip()[-700:]
     state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[])
     normalized = _clean(requirements)
+    if _unclear_count(normalized):
+        state["clarification"] = "scope"
+        return _result(COUNT_QUESTION, state, "B", "clarify")
     topics = [(pattern, aliases) for pattern, aliases in TOPICS if pattern.search(normalized)]
     if ANTIVIRUS.search(normalized):
         topics = [(pattern, aliases) for pattern, aliases in topics if pattern is not PROTECTION]
@@ -605,6 +617,8 @@ def consult(
             generic_query = pattern.sub(" ", generic_query)
         if topics and not _words(generic_query):
             return _discover(catalog, text, _state(None))
+    if _unclear_count(text):
+        return _result(COUNT_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
     rows, relaxed = _known(catalog, message, query, limit=32 if exclude_cal else MAX_CANDIDATES)
     if relaxed and strict_item:
         rows = []

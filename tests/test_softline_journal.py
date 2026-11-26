@@ -20,6 +20,7 @@ def test_records_only_redacted_visible_text_and_approved_metadata(tmp_path):
     question = (
         "Подберите продукт. Тестовый адрес buyer@example.test, звонок +7 (900) 123-45-67. "
         "Пароль: 'synthetic multi word'. Карта 4111 1111 1111 1111. "
+        "Мой телефон 900-123-45-67. Пароль — synthetic-dash-password. "
         "https://fixture.example.test/?secret=link-credential\n"
         "Cookie: ssid=fake-session; next=extra-cookie\n"
         "Authorization: Bearer private-auth"
@@ -56,6 +57,7 @@ def test_records_only_redacted_visible_text_and_approved_metadata(tmp_path):
     for private in (
         "buyer@example.test", "900) 123", "synthetic multi word", "4111 1111", "link-credential",
         "fake-session", "extra-cookie", "private-auth", "synthetic-bare-password", "private-query",
+        "900-123-45-67", "synthetic-dash-password",
         "not-retained-model-prompt", "not-retained-reasoning", "not-retained-full-state", "not-retained-fixture-card",
         "fixture.example.test", OWNER,
     ):
