@@ -1,0 +1,90 @@
+import sqlite3
+
+import pytest
+
+from backend.softline.index import Catalog, build_index
+
+
+def example_offers():
+    return [
+        {
+            "offer_id": "seed-1", "vendor_code": "ML-01", "name": "MailCore Standard",
+            "group_id": "1", "vendor": "MailCore", "category_id": "email",
+            "category": "Почтовый сервер", "attrs": {"Число пользователей": ["10", "25"]},
+            "url": "https://catalog.example.test/mailcore-std", "available": False,
+        },
+        {
+            "offer_id": "seed-2", "vendor_code": "ML-02", "name": "MailCore Pro",
+            "group_id": "1", "vendor": "MailCore", "category_id": "email",
+            "category": "Почтовый сервер", "attrs": {"Версия": "Pro"},
+            "description": "<b>Архив</b> почты", "url": "https://catalog.example.test/mailcore-pro",
+        },
+        {
+            "offer_id": "seed-3", "name": "Ёлка Облако", "category_id": "cloud",
+            "description": "Программа для хранения архива.", "attrs": {},
+            "url": "https://catalog.example.test/cloud",
+        },
+    ]
+
+
+def test_search_recovers_ids_names_cyrillic_and_product_variants(tmp_path):
+    path = tmp_path / "catalog.sqlite"
+    source = build_index(path, iter(example_offers()), revision="synthetic@one")
+    catalog = Catalog(path)
+    assert source == catalog.manifest()
+    assert source["count"] == 3
+
+    row, = catalog.search("ml01")
+    assert row["offer_id"] == "seed-1"
+    assert row["source_revision"] == "synthetic@one"
+    assert row["attrs"] == {"Число пользователей": ["10", "25"]}
+    assert row["available"] is False
+    assert row["url"] == "https://catalog.example.test/mailcore-std"
+    assert catalog.get("seed-2")["attrs"]["Версия"] == "Pro"
+    assert catalog.get("missing") is None
+    assert [row["offer_id"] for row in catalog.variants("seed-2")] == ["seed-2", "seed-1"]
+    assert catalog.variants("seed-3") == []
+
+    assert catalog.search("MAILCORE Stand")[0]["offer_id"] == "seed-1"
+    assert len(catalog.search("Почтовый сервер")) == 2
+    assert catalog.search("Почтовый сервер", category_id="cloud") == []
+    assert catalog.search("архив", category_id="email")[0]["offer_id"] == "seed-2"
+    assert catalog.search("elka oblako")[0]["offer_id"] == "seed-3"
+    assert catalog.search("елка")[0]["offer_id"] == "seed-3"
+    assert catalog.search('("missing") OR !"ML-01"') == []
+    assert catalog.search("!?") == []
+
+
+def test_failed_atomic_import_keeps_prior_snapshot(tmp_path):
+    path = tmp_path / "catalog.sqlite"
+    build_index(path, example_offers(), revision="old")
+
+    def broken():
+        yield {"offer_id": "new-10", "name": "New product"}
+        raise OSError("bad input stream")
+
+    with pytest.raises(OSError, match="bad input"):
+        build_index(path, broken(), revision="bad")
+    assert Catalog(path).manifest()["revision"] == "old"
+    assert Catalog(path).get("new-10") is None
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+    build_index(path, [{"offer_id": "new-10", "name": "New product"}], revision="new")
+    assert Catalog(path).manifest()["revision"] == "new"
+    assert Catalog(path).get("seed-1") is None
+
+
+def test_like_fallback_when_sqlite_has_no_fts5(tmp_path, monkeypatch):
+    class SQLiteWithoutFTS(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql.startswith("CREATE VIRTUAL TABLE"):
+                raise sqlite3.OperationalError("no such module: fts5")
+            return super().execute(sql, parameters)
+
+    original = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: original(*a, factory=SQLiteWithoutFTS, **kw))
+
+    path = tmp_path / "catalog.sqlite"
+    assert build_index(path, example_offers(), revision="fallback")["search_mode"] == "sqlite-like"
+    assert Catalog(path).search("MailCore Pro")[0]["offer_id"] == "seed-2"
+    assert Catalog(path).search("elka")[0]["offer_id"] == "seed-3"

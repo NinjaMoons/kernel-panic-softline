@@ -1,0 +1,232 @@
+"""Build and read an atomic offer snapshot without loading the catalog into memory."""
+
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import unicodedata
+from collections.abc import Iterable, Mapping
+from contextlib import closing
+from html import unescape
+from pathlib import Path
+
+
+_WORDS = re.compile(r"[^\W_]+")
+_HTML = re.compile(r"<[^>]*>")
+_CYRILLIC = str.maketrans(dict(zip(
+    "абвгдежзийклмнопрстуфхцчшщъыьэюя",
+    ("a", "b", "v", "g", "d", "e", "zh", "z", "i", "i", "k", "l", "m", "n",
+     "o", "p", "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch",
+     "", "y", "", "e", "yu", "ya"),
+    strict=True,
+)))
+_SCHEMA = """
+CREATE TABLE offers (
+    offer_id TEXT NOT NULL UNIQUE,
+    offer_key TEXT NOT NULL,
+    vendor_key TEXT NOT NULL,
+    category_id TEXT,
+    group_id TEXT,
+    payload TEXT NOT NULL
+);
+CREATE TABLE manifest (revision TEXT NOT NULL, count INTEGER NOT NULL, search_mode TEXT NOT NULL);
+"""
+_INDEXES = """
+CREATE INDEX offers_id_key ON offers(offer_key);
+CREATE INDEX offers_vendor_key ON offers(vendor_key);
+CREATE INDEX offers_group ON offers(group_id);
+CREATE INDEX offers_category ON offers(category_id);
+"""
+
+
+def _words(value: str) -> list[str]:
+    return _WORDS.findall(unicodedata.normalize("NFKC", value).casefold().replace("ё", "е"))
+
+
+def _key(value: str) -> str:
+    return "".join(_words(value))
+
+
+def _field(row: Mapping, key: str) -> str:
+    return str(row.get(key) or "")
+
+
+def _search_fields(row: Mapping) -> tuple[str, ...]:
+    attrs = row.get("attrs") or {}
+    facts = " ".join(str(value) for value in attrs.values() if value is not None)
+    title = _field(row, "name")
+    vendor = _field(row, "vendor")
+    code = _field(row, "vendor_code")
+    taxonomy = _field(row, "category") + " " + _field(row, "category_path")
+    description = _HTML.sub(" ", unescape(_field(row, "description")))
+    terms = [_words(value) for value in (title, vendor, code, taxonomy + " " + facts, description)]
+    aliases = [alias for word in (*terms[0], *terms[1], *terms[2])
+               if (alias := word.translate(_CYRILLIC)) and alias != word]
+    return tuple(" ".join(words) for words in (*terms, aliases))
+
+
+def _create_search(db: sqlite3.Connection) -> str:
+    try:
+        db.execute(
+            "CREATE VIRTUAL TABLE offer_search USING fts5("
+            "title, vendor, code, facts, description, aliases, content='')"
+        )
+    except sqlite3.OperationalError as error:
+        if "no such module: fts5" not in str(error):
+            raise
+        db.execute("CREATE TABLE offer_search (search_text TEXT NOT NULL)")
+        return "sqlite-like"
+    return "fts5"
+
+
+def _write_snapshot(db: sqlite3.Connection, offers: Iterable[Mapping], revision: str) -> dict:
+    db.executescript(_SCHEMA)
+    db.execute("PRAGMA cache_size = -16384")
+    mode = _create_search(db)
+    count = 0
+    for row in offers:
+        offer_id = _field(row, "offer_id").strip()
+        if not offer_id:
+            raise ValueError("Catalog offer is missing an ID")
+        payload = dict(row, offer_id=offer_id)
+        record = db.execute(
+            "INSERT INTO offers(offer_id, offer_key, vendor_key, category_id, group_id, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (offer_id, _key(offer_id), _key(_field(row, "vendor_code")),
+             _field(row, "category_id") or None, _field(row, "group_id") or None,
+             json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)),
+        )
+        fields = _search_fields(row)
+        if mode == "fts5":
+            db.execute(
+                "INSERT INTO offer_search(rowid, title, vendor, code, facts, description, aliases) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (record.lastrowid, *fields),
+            )
+        else:
+            db.execute("INSERT INTO offer_search(rowid, search_text) VALUES (?, ?)",
+                       (record.lastrowid, " ".join(fields)))
+        count += 1
+    if count == 0:
+        raise ValueError("Catalog contains no offers")
+    db.executescript(_INDEXES)
+    db.execute("INSERT INTO manifest VALUES (?, ?, ?)", (revision, count, mode))
+    db.commit()
+    if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise ValueError("Catalog index failed SQLite validation")
+    return {"revision": revision, "count": count, "search_mode": mode}
+
+
+def build_index(path: Path | str, offers: Iterable[Mapping], *, revision: str) -> dict:
+    """Publish a complete index on success; a bad stream leaves the previous version usable."""
+    if not revision.strip():
+        raise ValueError("Catalog source revision is required")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    pending = Path(name)
+    try:
+        with closing(sqlite3.connect(pending)) as db:
+            result = _write_snapshot(db, offers, revision)
+        os.replace(pending, path)
+        return result
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _term_options(word: str) -> tuple[str, ...]:
+    alias = word.translate(_CYRILLIC)
+    return (word, alias) if alias and alias != word else (word,)
+
+
+def _match(terms: list[str], *, prefix: bool) -> str:
+    clauses = []
+    for word in terms:
+        options = [f'"{term}"' + ("*" if prefix and len(term) >= 4 else "")
+                   for term in _term_options(word)]
+        clauses.append("(" + " OR ".join(options) + ")")
+    return " AND ".join(clauses)
+
+
+def _records(rows: Iterable[sqlite3.Row], revision: str) -> list[dict]:
+    return [dict(json.loads(row[0]), source_revision=revision) for row in rows]
+
+
+class Catalog:
+    def __init__(self, path: Path | str):
+        self.path = Path(path).resolve()
+
+    def _connect(self):
+        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+        db.row_factory = sqlite3.Row
+        return closing(db)
+
+    @staticmethod
+    def _manifest(db: sqlite3.Connection) -> dict:
+        return dict(db.execute("SELECT revision, count, search_mode FROM manifest").fetchone())
+
+    def manifest(self) -> dict:
+        with self._connect() as db:
+            return self._manifest(db)
+
+    def get(self, offer_id: str) -> dict | None:
+        with self._connect() as db:
+            source = self._manifest(db)
+            result = _records(db.execute("SELECT payload FROM offers WHERE offer_id = ?", (offer_id,)),
+                              source["revision"])
+        return result[0] if result else None
+
+    def variants(self, offer_id: str, *, limit: int = 8) -> list[dict]:
+        """List only offers that share the explicitly supplied source group."""
+        with self._connect() as db:
+            source = self._manifest(db)
+            rows = db.execute(
+                "SELECT related.payload FROM offers seed JOIN offers related ON related.group_id = seed.group_id "
+                "WHERE seed.offer_id = ? ORDER BY related.offer_id != ?, related.offer_id LIMIT ?",
+                (offer_id, offer_id, max(1, min(limit, 50))),
+            )
+            return _records(rows, source["revision"])
+
+    def search(self, text: str, *, limit: int = 8, category_id: str | None = None) -> list[dict]:
+        terms = list(dict.fromkeys(_words(text[:400])))[:12]
+        if not terms:
+            return []
+        key = _key(text.strip()[:400])
+        limit = max(1, min(limit, 50))
+        filter_sql = " AND o.category_id = ?" if category_id is not None else ""
+        category_args = (category_id,) if category_id is not None else ()
+        with self._connect() as db:
+            source = self._manifest(db)
+            rows = db.execute(
+                "SELECT o.payload FROM offers o WHERE (o.offer_key = ? OR o.vendor_key = ?)"
+                + filter_sql + " ORDER BY o.offer_id != ?, o.offer_key != ?, o.offer_id LIMIT ?",
+                (key, key, *category_args, text.strip(), key, limit),
+            )
+            direct = _records(rows, source["revision"])
+            if direct:
+                return direct
+            if source["search_mode"] == "sqlite-like":
+                groups = [tuple(f"%{token}%" for token in _term_options(term)) for term in terms]
+                where = " AND ".join(
+                    "(" + " OR ".join("s.search_text LIKE ?" for _ in options) + ")"
+                    for options in groups
+                )
+                rows = db.execute(
+                    "SELECT o.payload FROM offer_search s JOIN offers o ON o.rowid = s.rowid WHERE " + where
+                    + filter_sql + " ORDER BY o.offer_id LIMIT ?",
+                    (*(option for group in groups for option in group), *category_args, limit),
+                )
+                return _records(rows, source["revision"])
+            sql = (
+                "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
+                "WHERE offer_search MATCH ?" + filter_sql
+                + " ORDER BY bm25(offer_search, 9, 4, 7, 2, 0.8, 3), o.offer_id LIMIT ?"
+            )
+            result = _records(db.execute(sql, (_match(terms, prefix=False), *category_args, limit)),
+                              source["revision"])
+            if not result and any(len(term) >= 4 for term in terms):
+                result = _records(db.execute(sql, (_match(terms, prefix=True), *category_args, limit)),
+                                  source["revision"])
+            return result
