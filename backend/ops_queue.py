@@ -6,6 +6,14 @@ import sqlite3
 from backend.store import snapshot
 
 
+SUPPORT_QUEUE_ACTIONS = {
+    "triage": (2, "monitor_diagnosis"),
+    "investigating": (2, "monitor_diagnosis"),
+    "escalated": (1, "review_handoff"),
+    "operator_active": (1, "continue_support"),
+}
+
+
 def build_router(store, access, support_desk=None) -> APIRouter:
     router = APIRouter(prefix="/api/manager/ops")
 
@@ -48,23 +56,31 @@ def build_router(store, access, support_desk=None) -> APIRouter:
         if desk is not None:
             for case in desk.resolver.latest_cases():
                 stage = case.stage.value if hasattr(case.stage, "value") else str(case.stage)
-                if stage in {"triage", "investigating", "escalated"}:
-                    reason = case.handoff.reason if case.handoff is not None else None
-                    items.append({
-                        "id": f"support:{case.session_id}:{case.case_id}",
-                        "kind": "support",
-                        "source": "support_events",
-                        "session_id": str(case.session_id),
-                        "case_id": str(case.case_id),
-                        "organization": None,
-                        "status": stage,
-                        "priority": 1 if stage == "escalated" else 2,
-                        "required_action": "review_handoff" if stage == "escalated" else "monitor_diagnosis",
-                        "basis": reason or "Диагностика по опубликованному регламенту.",
-                        "updated_at": None,
-                        "product": case.facts.product,
-                        "documents": False,
-                    })
+                queue_action = SUPPORT_QUEUE_ACTIONS.get(stage)
+                if queue_action is None:
+                    continue
+                priority, required_action = queue_action
+                reason = case.handoff.reason if case.handoff is not None else None
+                basis = (
+                    "Оператор взял обращение."
+                    if stage == "operator_active"
+                    else reason or "Диагностика по опубликованному регламенту."
+                )
+                items.append({
+                    "id": f"support:{case.session_id}:{case.case_id}",
+                    "kind": "support",
+                    "source": "support_events",
+                    "session_id": str(case.session_id),
+                    "case_id": str(case.case_id),
+                    "organization": None,
+                    "status": stage,
+                    "priority": priority,
+                    "required_action": required_action,
+                    "basis": basis,
+                    "updated_at": None,
+                    "product": case.facts.product,
+                    "documents": False,
+                })
         gateway = getattr(request.app.state, "omni", None)
         context = getattr(request.app.state, "context", None)
         if gateway is not None and context is not None:

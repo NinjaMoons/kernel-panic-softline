@@ -28,8 +28,15 @@ const stageLabel: Record<string, string> = {
 };
 const roleLabel = { customer: 'Клиент', assistant: 'Помощник', manager: 'Оператор' };
 
-function casePath(row: SupportRow) {
+type CaseLink = Pick<SupportRow, 'session_id' | 'case_id'>;
+
+function casePath(row: CaseLink) {
   return '/api/manager/support-cases/' + row.session_id + '/' + row.case_id;
+}
+
+function caseFromHash(hash: string): CaseLink | null {
+  const match = /^#support\/([0-9a-f-]{36})\/([0-9a-f-]{36})$/i.exec(hash);
+  return match ? { session_id: match[1], case_id: match[2] } : null;
 }
 
 export function SupportPanel() {
@@ -41,6 +48,9 @@ export function SupportPanel() {
   const inFlight = useRef(false);
   const retry = useRef(new Map<string, string>());
   const transcript = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const [caseHash, setCaseHash] = useState(() => window.location.hash);
+  const handledHash = useRef('');
 
   async function run(task: () => Promise<void>) {
     if (inFlight.current) return;
@@ -101,12 +111,38 @@ export function SupportPanel() {
     if (transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
   }, [selected?.case_id, selected?.messages?.length]);
 
-  async function open(row: SupportRow) {
+  async function open(row: CaseLink) {
     await run(async () => {
       const detail = await api<SupportRow>(casePath(row));
       if (detail.case_id !== selected?.case_id) setReply('');
       setSelected(detail);
     });
+  }
+
+  useEffect(() => {
+    function syncHash() {
+      setCaseHash(window.location.hash);
+    }
+    window.addEventListener('hashchange', syncHash);
+    return () => window.removeEventListener('hashchange', syncHash);
+  }, []);
+
+  useEffect(() => {
+    if (busy || inFlight.current || handledHash.current === caseHash) return;
+    handledHash.current = caseHash;
+    const target = caseFromHash(caseHash);
+    if (target) {
+      panel.current?.scrollIntoView({ block: 'start' });
+      void open(target);
+    }
+  }, [busy, caseHash]);
+
+  function openFromList(row: SupportRow) {
+    if (caseFromHash(window.location.hash)) {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+      setCaseHash('');
+    }
+    void open(row);
   }
 
   async function operate(action: OperatorAction) {
@@ -135,7 +171,7 @@ export function SupportPanel() {
     });
   }
 
-  return <section className="panel support-panel" aria-label="Техническая поддержка" aria-busy={busy}>
+  return <section ref={panel} className="panel support-panel" aria-label="Техническая поддержка" aria-busy={busy}>
     <div className="panel-heading">
       <h2>Техническая поддержка</h2>
       <button type="button" className="secondary" onClick={() => void refresh()} disabled={busy}>
@@ -146,7 +182,7 @@ export function SupportPanel() {
       {error ? <p className="error" role="alert">{error}</p> : null}
       {rows.length ? <ul className="case-list">{rows.map(row => <li key={row.case_id}>
         <button type="button" className={selected?.case_id === row.case_id ? 'selected' : ''}
-          aria-pressed={selected?.case_id === row.case_id} disabled={busy} onClick={() => void open(row)}>
+          aria-pressed={selected?.case_id === row.case_id} disabled={busy} onClick={() => openFromList(row)}>
           <span>{row.stage} · {row.product || 'продукт не назван'} · {row.version || 'версия не названа'}</span>
         </button>
       </li>)}</ul> : <p className="muted">Технических обращений нет.</p>}
