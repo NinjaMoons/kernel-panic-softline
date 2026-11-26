@@ -72,6 +72,7 @@ NOISE = re.compile(
     r"что[- ]нибудь|кое[- ]что|что|теперь|про|об|о|когда|подробнее|пожалуйста|подскаж\w*|"
     r"покаж\w*|посмотр\w*|расскаж\w*|найд\w*|ищ\w*|посовет\w*|подбер\w*|подобр\w*|"
     r"интересу\w*|хоч\w*|нуж\w*|сколько|стоит|куп\w*|покуп\w*|какие|какая|какой|"
+    r"каково|какова|какое|узна\w*|работает|работают|указан\w*|рассчитан\w*|рабоч\w*\s+мест\w*|"
     r"цен[аыуе]|стоимост\w*|налич\w*|продукт\w*|решени\w*|программ\w*|"
     r"лицензи\w*|верси\w*|редакци\w*|артикул\w*|тип|вариант\w*|"
     r"позиц(?:ия|ии|ию|ий)|каталог\w*|именно|"
@@ -97,7 +98,7 @@ FACTS = (
     ("domestic", DOMESTIC, re.compile(r"реестр|страна происхождения|российск")),
     ("delivery", re.compile(r"достав|постав|получу"), re.compile(r"доставк|срок поставк")),
     ("price", re.compile(r"цен[аыуе]|сколько.*стоит|стоимост|прайс"), re.compile(r"$^")),
-    ("availability", re.compile(r"наличи|доступ[енна]|в продаже"), re.compile(r"$^")),
+    ("availability", re.compile(r"наличи|доступ[енна]|доступност|в продаже"), re.compile(r"$^")),
     (
         "platform",
         re.compile(r"совместим|поддержива|поддержк|системн\w* требовани|работает.*(?:windows|linux|macos)"),
@@ -110,6 +111,12 @@ FACTS = (
     ),
     ("version", re.compile(r"версии?|версия|редакци|издани"), re.compile(r"верси|редакци|издани")),
 )
+FACT_QUESTION = re.compile(r"\?|\b(?:сколько|каков\w*|какие|какая|какой|есть ли|уточните|подскаж\w*)\b")
+LICENSE_SEATS = re.compile(r"пользовател|рабоч\w* мест")
+LICENSE_TERM = re.compile(r"срок|период\w* подписк")
+ASK_LICENSE_TERM = re.compile(r"срок\w*\s+(?:действ|лицензи|подписк)|на какой срок|действует|на (?:год|месяц)")
+LICENSE_KIND_FIELD = re.compile(r"(?:тип|вид|модель)\s+(?:лицензи|подписк)")
+VERSION_PLACEHOLDER = {"лицензия", "продление", "подписка", "полная версия"}
 MAX_CANDIDATES = 6
 MISSING_VALUES = {
     "-", "–", "—", "нет данных", "н/д", "n/a", "null",
@@ -123,7 +130,7 @@ CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
 ADD_ON = re.compile(r"\bactivesync\b|модул\w*\s+расширени")
 EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
 SKU_REFERENCE = re.compile(
-    r"\b(?:артикул(?:ом|у)?|sku|код(?:ом)?\s+(?:товара|позиции))"
+    r"\b(?:артикул(?:ом|у|а)?|sku|код(?:ом|а)?\s+(?:товара|позиции))"
     r"(?:\s*[:№#]\s*|\s+)([\w./+-]{1,128})"
 )
 REJECT_ITEM_BEFORE = re.compile(
@@ -330,6 +337,16 @@ def _named_spans(text: str) -> tuple[list[str], bool]:
     return phrases, rejected
 
 
+def _agrees_with_reference(offer: Offer, text: str) -> bool:
+    reference = SKU_REFERENCE.search(text)
+    if reference and reference[1].rstrip(".") not in {
+        _clean(_short(offer.get(key), 128)) for key in ("offer_id", "vendor_code")
+    }:
+        return False
+    names, _ = _named_spans(SKU_REFERENCE.sub(" ", text))
+    return all(title_has_name(offer, name.split()) for name in names if not PLATFORM.fullmatch(name))
+
+
 def _known(catalog: SearchCatalog, message: str, query: str, *, limit: int = MAX_CANDIDATES) -> tuple[list[Offer], bool]:
     direct = _short(message, 128)
     code = re.fullmatch(r"(?:артикул\s+)?([\w./+-]{1,128})", direct, re.I)
@@ -376,18 +393,31 @@ def _matches_title(row: Offer, query: str) -> bool:
 def _proven_fields(offer: Mapping[str, Any], field: str, keys: re.Pattern) -> list[str]:
     view = _view(offer)
     if field == "price":
-        return [f'{view["price"]} {view["currency"]}'] if view["price"] and view["currency"] else []
+        try:
+            amount = Decimal(view["price"] or "")
+        except InvalidOperation:
+            return []
+        currency = view["currency"] or ""
+        if not amount.is_finite() or amount <= 0 or not re.fullmatch(r"[A-Za-z]{3}|[₽€$]", currency):
+            return []
+        return [f'{view["price"]} {currency}']
     if field == "availability":
         flag = view["available"]
         if flag is None:
             return []
         state = "доступна" if flag else "недоступна"
         return [f"в фиде позиция помечена как {state}. Актуальный остаток и срок уточняются по карточке"]
-    values = [f"{name} — {value}" for name, value in view["attrs"].items() if keys.search(_clean(name))]
-    if field == "version" and view["version"] and not any(
-        view["version"] == value for name, value in view["attrs"].items() if keys.search(_clean(name))
-    ):
-        values.insert(0, f'Версия — {view["version"]}')
+    matched = {name: value for name, value in view["attrs"].items() if keys.search(_clean(name))}
+    if field == "version":
+        matched = {name: value for name, value in matched.items() if _clean(value) not in VERSION_PLACEHOLDER}
+        version = view["version"]
+        if version and _clean(version) not in VERSION_PLACEHOLDER:
+            explicit_versions = {_clean(value) for name, value in matched.items() if _clean(name) == "версия"}
+            if explicit_versions and explicit_versions != {_clean(version)}:
+                return []
+            if not any(_clean(value) == _clean(version) for value in matched.values()):
+                matched = {"Версия": version, **matched}
+    values = [f"{name} — {value}" for name, value in matched.items()]
     return list(dict.fromkeys(values))[:4]
 
 
@@ -398,32 +428,50 @@ def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[
         facts = [("platform", FACTS[4][2])]
     pieces = []
     missing = []
+    blocked_platform = False
     headings = {
         "price": "цена", "availability": "наличие", "platform": "совместимость",
         "license": "параметры лицензии", "version": "версия",
         "delivery": "срок или способ доставки", "domestic": "происхождение или запись в реестре",
     }
     for key, labels in facts:
+        if key == "license":
+            requested = []
+            if LICENSE_SEATS.search(text):
+                requested.append(("число пользователей или рабочих мест", LICENSE_SEATS))
+            if ASK_LICENSE_TERM.search(text):
+                requested.append(("срок действия лицензии", LICENSE_TERM))
+            if LICENSE_KIND_FIELD.search(text):
+                requested.append(("тип лицензии", LICENSE_KIND_FIELD))
+            if requested:
+                for heading, pattern in requested:
+                    confirmed = _proven_fields(offer, key, pattern)
+                    if confirmed:
+                        pieces.extend(confirmed)
+                    else:
+                        missing.append(heading)
+                continue
         missing_label = headings[key]
         if key == "domestic" and "реестр" in text:
             labels = re.compile(r"реестр")
         if key == "delivery" and re.search(r"когда|срок", text):
             labels = re.compile(r"срок\w*\s+(?:достав|постав)")
-        if key == "license" and ("пользовател" in text or COUNT.search(text)):
-            labels = re.compile(r"пользовател|рабоч\w* мест")
-            missing_label = "число пользователей или рабочих мест"
-        if key == "license" and re.search(r"срок|действует|на (?:год|месяц)", text):
-            labels = re.compile(r"срок|период\w* подписк")
-            missing_label = "срок действия лицензии"
         confirmed = _proven_fields(offer, key, labels)
-        requested = PLATFORM.search(text) if key == "platform" else None
-        unconfirmed_platform = requested and not _supports_platform(offer, requested[0])
-        if unconfirmed_platform:
-            missing_label = f"совместимость с {requested[0]}"
-        if not confirmed or unconfirmed_platform:
-            missing.append(missing_label)
-        if confirmed and not unconfirmed_platform:
+        platform_text = text
+        if state["query"] and state["query"] in text:
+            platform_text = text.replace(state["query"], " ", 1)
+        platforms = tuple(dict.fromkeys(PLATFORM.findall(platform_text))) if key == "platform" else ()
+        if platforms:
+            for platform in platforms:
+                if _supports_platform(offer, platform):
+                    pieces.append(f"Поддерживаемая ОС — {platform}")
+                else:
+                    missing.append(f"совместимость с {platform}")
+                    blocked_platform = True
+        elif confirmed:
             pieces.extend(confirmed)
+        else:
+            missing.append(missing_label)
     if not facts:
         view = _view(offer)
         if view["vendor"]:
@@ -440,6 +488,8 @@ def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[
         answer += " В записи каталога не подтверждены: " + ", ".join(missing) + "."
     if not pieces and not missing:
         answer += " В записи каталога нет дополнительных характеристик."
+    if blocked_platform:
+        state = {**state, "selected_offer_id": None, "candidate_ids": []}
     return _result(answer, state, "C", "answered" if pieces else "unknown", [offer])
 
 
@@ -607,17 +657,18 @@ def _domestic(row: Offer) -> bool:
 
 
 def _supports_platform(row: Offer, requested: str) -> bool:
+    confirmed = False
     for key, value in _attrs(row).items():
         if FACTS[4][2].search(_clean(key)):
             for part in re.split(r"[,;/\n]", _clean(value)):
-                if re.search(r"\bне\b|unsupported", part):
-                    continue
                 platforms = PLATFORM.findall(part)
                 if requested in platforms or (
                     requested == "windows" and any(platform.startswith("windows ") for platform in platforms)
                 ):
-                    return True
-    return False
+                    if re.search(r"\b(?:не|без|unsupported|not supported)\b", part):
+                        return False
+                    confirmed = True
+    return confirmed
 
 
 def _user_limits(row: Offer) -> tuple[set[int], set[int], set[int]]:
@@ -738,12 +789,19 @@ def consult(
     remembered_query = query + " без cal" if exclude_cal else query
     facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
+    fact_question = bool(facts and FACT_QUESTION.search(text) and not domestic_analogue)
+    compatibility_question = fact_question and FACTS[4][1].search(text)
     previous_id = exact_selection or current["selected_offer_id"]
     context_question = (facts or "подробнее" in text) and not query and not requested_license
     change_subject = re.search(r"\b(?:теперь|другой продукт)\b", text) and query
     if previous_id and (exact_selection or context_question) and not domestic_analogue and not change_subject:
         selected = catalog.get(previous_id)
         if selected is not None:
+            if exact_selection and fact_question and not _agrees_with_reference(selected, text):
+                return _result(
+                    "Название или артикул в вопросе расходятся с выбранной карточкой. Уточните нужную позицию.",
+                    _state(None), "C", "unknown",
+                )
             if requested_license == "ambiguous" or (
                 requested_license and license_lifecycle(selected).kind != requested_license
             ):
@@ -777,7 +835,7 @@ def consult(
             if anchored_rows:
                 query = name
                 remembered_query = query + " без cal" if exclude_cal else query
-    if not strict_item and not anchored_rows and not rejected_name:
+    if not strict_item and not anchored_rows and not rejected_name and not fact_question:
         if discover_purpose(text) or purpose_conflict(text):
             return _discover(catalog, text, _state(None))
         if not requested_license or not query:
@@ -801,6 +859,13 @@ def consult(
         rows, relaxed = _known(catalog, message, query, limit=lookup_limit)
     if relaxed and strict_item:
         rows = []
+    if strict_item and SKU_REFERENCE.search(text) and rows:
+        rows = [row for row in rows if _agrees_with_reference(row, text)]
+        if not rows:
+            return _result(
+                "Название и артикул указывают на разные позиции. Уточните нужную редакцию или артикул.",
+                _state(None), "C" if fact_question else "A", "unknown",
+            )
     if requested_license and query and not strict_item and not relaxed and not any(
         license_lifecycle(row).kind == requested_license for row in rows
     ):
@@ -817,6 +882,8 @@ def consult(
             query = corrected
             rows = recovery.offers
     if not rows:
+        if fact_question and (SKU_REFERENCE.search(text) or name):
+            return _result("Не удалось подтвердить позицию по этому названию или артикулу.", _state(None), "C", "unknown")
         if not strict_item and not requested_license and not rejected_name and (DISCOVERY.search(text) or topics):
             return _discover(catalog, text, _state(None))
         return _result(
@@ -838,7 +905,7 @@ def consult(
             rows = fitted[:lookup_limit]
     if count:
         rows = [row for row in rows if not _too_many_users(row, int(count[1]))]
-    if required_platforms:
+    if required_platforms and not compatibility_question:
         compatible = any if "или" in text else all
         rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
     if budget:
@@ -885,8 +952,10 @@ def consult(
         )
     if len(rows) == 1:
         current["selected_offer_id"] = rows[0]["offer_id"]
-        if facts and re.search(r"\?|цен[аыуе]|стоит|наличи|совместим", text):
+        if fact_question:
             return _answer_question(text, current, rows[0])
+    elif fact_question:
+        return _result("В каталоге есть несколько позиций. Выберите артикул для точного ответа.", current, "C", "clarify", rows)
     answer = f"Найдено позиций в каталоге — {len(rows)}."
     if count:
         answer += f" Эти варианты подтверждают лицензию на {count[1]} пользователей либо больший лимит."
