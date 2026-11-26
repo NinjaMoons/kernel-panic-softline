@@ -12,6 +12,11 @@ _SKU_MARKER = re.compile(r"\b(?:sku|артикул\w*|part[- ]number|код\s+(?
 _SKU_SHAPE = re.compile(r"(?<!\w)(?=[a-z0-9_/.-]*\d)[a-z0-9]+(?:[-_/][a-z0-9]+)+\b", re.IGNORECASE)
 _NAME_COLUMNS = ("title", "vendor", "aliases")
 _MAX_PREFIX_ROWS = 96
+_VERIFIED_BRANDS = {
+    "винрар": "winrar",  # https://www.rarlab.com/
+    "касперский": "kaspersky",  # https://www.kaspersky.ru/standard
+}
+_EDITION_ALIASES = {"стандарт": "standard"}
 
 
 @dataclass(frozen=True)
@@ -37,9 +42,10 @@ def _one_edit(word: str, candidate: str) -> bool:
 
 
 def _prefixes(word: str) -> tuple[str, ...]:
-    # Keep the first three letters indexed. A swapped pair can straddle that boundary.
-    swaps = [word[:i] + word[i + 1] + word[i] + word[i + 2:] for i in range(3)]
-    return tuple(dict.fromkeys(option[:3] for option in (word, *swaps)))
+    # Longer names need a narrower prefix to stay within the vocabulary scan bound.
+    width = 5 if len(word) >= 8 else 3
+    swaps = [word[:i] + word[i + 1] + word[i] + word[i + 2:] for i in range(width)]
+    return tuple(dict.fromkeys(option[:width] for option in (word, *swaps)))
 
 
 def _in_columns(db: sqlite3.Connection, term: str, columns: tuple[str, ...]) -> bool:
@@ -75,7 +81,7 @@ def _correction(db: sqlite3.Connection, token: str, columns: tuple[str, ...]) ->
     return next(iter(corrections), None)
 
 
-def _starts_with_name(row: dict, terms: list[str]) -> bool:
+def title_has_name(row: dict, terms: list[str]) -> bool:
     title = _words(str(row.get("name") or ""))
     if title[:len(terms)] == terms:
         return True
@@ -94,6 +100,14 @@ def recover_offers(catalog: Catalog, text: str, *, limit: int = 8, category_id: 
     terms = list(dict.fromkeys(_words(text)))
     if not 1 <= len(terms) <= 6 or any(len(term) > 24 for term in terms):
         return None
+    if terms[0] in _VERIFIED_BRANDS:
+        canonical = [_VERIFIED_BRANDS[terms[0]], *(_EDITION_ALIASES.get(term, term) for term in terms[1:])]
+        query = " ".join(canonical)
+        offers = catalog.search(
+            query, limit=limit, category_id=category_id, diversify=diversify,
+            accepts=lambda row: title_has_name(row, canonical) and (accepts is None or accepts(row)),
+        )
+        return RecoveredOffers(query, offers) if offers else None
 
     # A one-token query has no independent anchor. Require a vendor token in that case.
     columns = ("vendor",) if len(terms) == 1 else _NAME_COLUMNS
@@ -130,6 +144,6 @@ def recover_offers(catalog: Catalog, text: str, *, limit: int = 8, category_id: 
         )
         candidates = _records(rows, source["revision"])
         if len(terms) > 1:
-            candidates = [row for row in candidates if _starts_with_name(row, terms)]
+            candidates = [row for row in candidates if title_has_name(row, terms)]
         offers = _eligible(candidates, limit, diversify, accepts)
     return RecoveredOffers(query, offers) if offers else None

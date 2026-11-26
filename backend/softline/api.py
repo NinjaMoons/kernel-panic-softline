@@ -51,6 +51,9 @@ class TimedCatalog:
     def get(self, *args, **kwargs):
         return self._read(self.catalog.get, *args, **kwargs)
 
+    def recover(self, *args, **kwargs):
+        return self._read(self.catalog.recover, *args, **kwargs)
+
 
 def contest_profile(root: Path):
     path = Path(os.getenv("IK5_SOFTLINE_INDEX") or root / "data" / "softline" / "index.sqlite3")

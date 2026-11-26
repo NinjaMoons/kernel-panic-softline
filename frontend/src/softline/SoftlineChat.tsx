@@ -71,7 +71,9 @@ function factsFrom(offer: Offer) {
     const entries = Array.isArray(value) ? value : [value];
     const text = entries.filter(entry => typeof entry === 'string' || typeof entry === 'number')
       .map(entry => String(entry).trim()).filter(entry => entry && !missing.test(entry)).join(' · ');
-    if (text) facts.push([name, text]);
+    if (text && !facts.some(([label, value]) => label.toLowerCase() === name.toLowerCase() && value === text)) {
+      facts.push([name, text]);
+    }
   }
   return facts.sort(([left], [right]) => Number(choice.test(right)) - Number(choice.test(left)));
 }
@@ -141,6 +143,11 @@ function AnswerSources({ sources, offers }: { sources: Source[]; offers: Offer[]
 function selectedId(state: unknown) {
   if (state && typeof state === 'object' && 'selected_offer_id' in state
     && typeof state.selected_offer_id === 'string') return state.selected_offer_id;
+}
+
+function canSelect(state: unknown, offerId: string) {
+  return !!(state && typeof state === 'object' && 'candidate_ids' in state
+    && Array.isArray(state.candidate_ids) && state.candidate_ids.includes(offerId));
 }
 
 export function SoftlineChat() {
@@ -271,7 +278,8 @@ export function SoftlineChat() {
             {response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
               {response.offers.map(offer => <OfferCard key={offer.offer_id} offer={offer}
                 selected={selection?.offer_id === offer.offer_id}
-                onSelect={index === turns.length - 1 && !sending ? () => choose(offer) : undefined} />)}
+                onSelect={index === turns.length - 1 && !sending && canSelect(response.state, offer.offer_id)
+                  ? () => choose(offer) : undefined} />)}
             </div>}
             <AnswerSources sources={response.sources ?? []} offers={response.offers} />
             {response.telemetry?.model_applied && <p className="muted">

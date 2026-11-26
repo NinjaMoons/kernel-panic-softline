@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from .knowledge import store_policy
 from .license_facts import license_lifecycle
+from .recovery import title_has_name
 
 
 Offer = dict[str, Any]
@@ -58,8 +59,9 @@ PLATFORM_REQUIREMENT = re.compile(
 BUDGET = re.compile(
     r"(?:не дороже|не более|бюджет(?:ом)?(?: до)?|до)\s+"
     r"(\d(?:[\d ]{0,11}\d)?(?:[,.]\d{1,2})?)\s*"
-    r"(₽|рубл(?:ь|я|ей)\b|руб\b\.?|rub\b|rur\b|usd\b|eur\b|доллар\w*\b|евро\b|[$€])"
+    r"(₽|рубл(?:ь|я|ей)\b|руб\b\.?|р\b\.?|rub\b|rur\b|usd\b|eur\b|доллар\w*\b|евро\b|[$€])"
 )
+EXPLICIT_PRICE_CAP = re.compile(r"\b(?:не дороже|бюджет(?:ом)?(?: до)?)\s+\d")
 DISCOVERY = re.compile(
     r"\b(?:подбер\w*|подобр\w*|ищ\w*|посовет\w*|порекоменду\w*|аналог\w*|не знаю)\b"
 )
@@ -67,11 +69,11 @@ DOMESTIC = re.compile(r"российск\w*|отечественн\w*|реест
 NOISE = re.compile(
     r"\b(?:а|и|у|есть|ли|для|на|по|из|в|к|он|она|его|него|это|этого|этот|мне|мы|нам|"
     r"что[- ]нибудь|кое[- ]что|что|теперь|про|об|о|когда|подробнее|пожалуйста|подскаж\w*|"
-    r"покаж\w*|расскаж\w*|найд\w*|ищ\w*|посовет\w*|подбер\w*|подобр\w*|"
+    r"покаж\w*|посмотр\w*|расскаж\w*|найд\w*|ищ\w*|посовет\w*|подбер\w*|подобр\w*|"
     r"интересу\w*|хоч\w*|нуж\w*|сколько|стоит|куп\w*|покуп\w*|какие|какая|какой|"
     r"цен[аыуе]|стоимост\w*|налич\w*|продукт\w*|решени\w*|программ\w*|"
     r"лицензи\w*|верси\w*|редакци\w*|артикул\w*|тип|вариант\w*|"
-    r"позиц(?:ия|ии|ию|ий)|именно|"
+    r"позиц(?:ия|ии|ию|ий)|каталог\w*|именно|"
     r"поддержива\w*|поддержк\w*|совместим\w*|такая|такой|характеристик\w*|"
     r"достав\w*|постав\w*|получу|срок\w*|действу\w*|пользовател\w*|доступ[енна]+)\b"
 )
@@ -123,6 +125,13 @@ SKU_REFERENCE = re.compile(
     r"\b(?:артикул(?:ом|у)?|sku|код(?:ом)?\s+(?:товара|позиции))"
     r"(?:\s*[:№#]\s*|\s+)([\w./+-]{1,128})"
 )
+REJECT_ITEM_BEFORE = re.compile(
+    r"\b(?:без|исключи\w*|не\s+(?:нуж\w*|хоч\w*|берите|предлага\w*))"
+    r"(?:\s+(?:этот|этого|именно|товар|позици\w*)){0,3}\s*$"
+)
+REJECT_ITEM_AFTER = re.compile(r"^\s*,?\s*не\s+(?:нуж\w*|подход\w*|предлага\w*|бер\w*)\b")
+NAMED_SPAN = re.compile(r"(?<![\w@./-])[a-z][a-z0-9]*(?:[ \t]+(?:[a-z][a-z0-9]*|20\d{2})){1,8}\b")
+PLATFORM_CONTEXT = re.compile(r"\b(?:для|под|на|совместим\w*\s+с)\s+(?:ос\s+)?$")
 ALTERNATIVE = r"(?:аналог\w*|альтернатив\w*|замен\w*)"
 ASK_ALTERNATIVE = re.compile(
     r"\b(?:подойдет|подойдут|рассмотрю|рассмотрим|предложите|подберите|есть ли|можно)\s+"
@@ -282,6 +291,33 @@ def _catalog_text(row: Mapping[str, Any], *, with_description: bool = False) -> 
 
 def requires_exact_item(text: str) -> bool:
     return bool(EXACT_ITEM.search(text) and (not ASK_ALTERNATIVE.search(text) or DECLINE_ALTERNATIVE.search(text)))
+
+
+def _unclear_item(text: str) -> bool:
+    references = list(SKU_REFERENCE.finditer(text))
+    return len({match[1].rstrip(".") for match in references}) > 1 or any(
+        REJECT_ITEM_BEFORE.search(text[:match.start()])
+        or REJECT_ITEM_AFTER.search(text[match.end():])
+        for match in references
+    )
+
+
+def _named_spans(text: str) -> tuple[list[str], bool]:
+    phrases = []
+    rejected = False
+    for match in NAMED_SPAN.finditer(text):
+        candidate = _words(match[0])
+        prefix, suffix = text[:match.start()], text[match.end():]
+        if REJECT_ITEM_BEFORE.search(prefix) or REJECT_ITEM_AFTER.search(suffix):
+            rejected = True
+            continue
+        if PLATFORM.search(candidate) and PLATFORM_CONTEXT.search(prefix):
+            continue
+        if candidate not in phrases:
+            phrases.append(candidate)
+        if len(phrases) == 3:
+            break
+    return phrases, rejected
 
 
 def _known(catalog: SearchCatalog, message: str, query: str, *, limit: int = MAX_CANDIDATES) -> tuple[list[Offer], bool]:
@@ -552,11 +588,17 @@ def _supports_platform(row: Offer, requested: str) -> bool:
     return False
 
 
-def _user_limits(row: Offer) -> tuple[set[int], set[int]]:
-    caps, exact = set(), set()
+def _user_limits(row: Offer) -> tuple[set[int], set[int], set[int]]:
+    caps, exact, minima = set(), set(), set()
     for key, value in _attrs(row).items():
         key = _clean(key)
         if "пользовател" not in key:
+            continue
+        if interval := re.fullmatch(r"от\s+([1-9]\d{0,5})\s+до\s+([1-9]\d{0,5})", _clean(value)):
+            lower, upper = map(int, interval.groups())
+            if lower <= upper:
+                minima.add(lower)
+                caps.add(upper)
             continue
         number = re.fullmatch(
             r"(до\s+)?([1-9]\d{0,5})(?:\s*(?:чел\.?|пользовател\w*))?", _clean(value),
@@ -564,24 +606,26 @@ def _user_limits(row: Offer) -> tuple[set[int], set[int]]:
         if number:
             target = caps if number[1] or ("до" in key.split()) or "максим" in key else exact
             target.add(int(number[2]))
-    return caps, exact
+    return caps, exact, minima
 
 
 def _too_many_users(row: Offer, requested: int) -> bool:
-    caps, _ = _user_limits(row)
-    return bool(caps and requested > min(caps))
+    caps, exact, _ = _user_limits(row)
+    return bool((caps and requested > min(caps)) or (exact and requested > min(exact)))
 
 
 def _fits_user_count(row: Offer, requested: int) -> bool:
-    caps, exact = _user_limits(row)
+    caps, exact, minima = _user_limits(row)
     exact.update(int(value) for value in COUNT.findall(_clean(row["name"])))
-    if caps and (len(caps) != 1 or requested > min(caps)):
+    if (minima and (len(minima) != 1 or requested < max(minima))) or (
+        caps and (len(caps) != 1 or requested > min(caps))
+    ):
         return False
     return exact == {requested} if exact else bool(caps)
 
 
 def _currency(code: str) -> str:
-    if code.startswith("руб") or code in {"₽", "rur", "rub"}:
+    if code.startswith("руб") or code in {"₽", "р", "р.", "rur", "rub"}:
         return "rub"
     if code.startswith("доллар") or code in {"usd", "$"}:
         return "usd"
@@ -609,9 +653,13 @@ def consult(
 ) -> dict[str, Any]:
     """Answer one user turn using server-resolved offer IDs and published catalog fields."""
     current = _state(state)
-    text = _clean(_short(message, 1000))
+    text = _clean(_short(message, 2400))
     if not text:
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
+    if _unclear_item(text):
+        return _result("Уточните один нужный артикул. Пока не выбираю позицию.", _state(None), "A", "unknown")
+    if EXPLICIT_PRICE_CAP.search(text) and BUDGET.search(text) is None:
+        return _result("Укажите предел цены с валютой.", _state(None), "A", "unknown")
     if not selected_offer_id and (policy := store_policy(text)):
         return {**policy, "state": current}
     if current["path"] == "B" and not selected_offer_id:
@@ -660,6 +708,17 @@ def consult(
     if previous_id and (exact_selection or context_question) and not domestic_analogue and not change_subject:
         selected = catalog.get(previous_id)
         if selected is not None:
+            if requested_license == "ambiguous" or (
+                requested_license and license_lifecycle(selected).kind != requested_license
+            ):
+                return _result(LICENSE_QUESTION, _state({"query": current["query"]}), "C", "unknown")
+            if _unclear_count(text) or (count and _too_many_users(selected, int(count[1]))) or (
+                budget and not _within_budget(selected, budget, count[1] if count else None)
+            ):
+                return _result(
+                    "Выбранная позиция не подтверждает ограничения запроса.",
+                    _state({"query": current["query"]}), "C", "unknown",
+                )
             current["selected_offer_id"] = previous_id
             return _answer_question(text, current, selected)
     if context_question and current["candidate_ids"] and not domestic_analogue:
@@ -667,7 +726,22 @@ def consult(
         return _result("Выберите позицию, чтобы уточнить её характеристики.", current, "C", "clarify", rows)
     topics = any(pattern.search(text) for pattern, _ in TOPICS)
     strict_item = requires_exact_item(text)
+    anchored_rows = []
+    name = None
+    rejected_name = False
     if not strict_item:
+        names, rejected_name = _named_spans(search_text)
+        if len(names) > 1 or (rejected_name and not names):
+            return _result("Уточните одно нужное название и редакцию.", _state(None), "A", "unknown")
+        if len(names) == 1:
+            name = names[0]
+        if name and name != query:
+            anchored_rows = catalog.search(name, limit=32 if requested_license or exclude_cal else MAX_CANDIDATES,
+                                           accepts=lambda row: title_has_name(row, name.split()))
+            if anchored_rows:
+                query = name
+                remembered_query = query + " без cal" if exclude_cal else query
+    if not strict_item and not anchored_rows and not rejected_name:
         if not requested_license or not query:
             if current["path"] == "B" and (current["clarification"] or domestic_analogue):
                 return _discover(catalog, text, current)
@@ -683,7 +757,10 @@ def consult(
     if requested_license == "ambiguous":
         return _result(LICENSE_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
     lookup_limit = 32 if exclude_cal or requested_license else MAX_CANDIDATES
-    rows, relaxed = _known(catalog, message, query, limit=lookup_limit)
+    if anchored_rows or rejected_name:
+        rows, relaxed = anchored_rows, False
+    else:
+        rows, relaxed = _known(catalog, message, query, limit=lookup_limit)
     if relaxed and strict_item:
         rows = []
     if requested_license and query and not strict_item and not relaxed and not any(
@@ -694,8 +771,15 @@ def consult(
         focused = catalog.search(f"{query} {LICENSE_SEARCH_HINTS[requested_license]}", limit=lookup_limit)
         rows = [row for row in focused if _matches_title(row, query)
                 and license_lifecycle(row).kind == requested_license] or rows
+    corrected = None
+    recovery_query = name or query
+    if not rows and recovery_query and not strict_item and hasattr(catalog, "recover"):
+        if recovery := catalog.recover(recovery_query, limit=lookup_limit, explicit_sku=bool(SKU_REFERENCE.search(text))):
+            corrected = recovery.query
+            query = corrected
+            rows = recovery.offers
     if not rows:
-        if not strict_item and not requested_license and (DISCOVERY.search(text) or topics):
+        if not strict_item and not requested_license and not rejected_name and (DISCOVERY.search(text) or topics):
             return _discover(catalog, text, _state(None))
         return _result(
             "Точного варианта в каталоге не найдено. Уточните название, артикул или задачу.",
@@ -708,12 +792,14 @@ def consult(
             _state({"path": "A", "query": query}), "A", "clarify",
         )
     if count and query and not relaxed:
-        focused = catalog.search(f"{query} {count[1]}", limit=lookup_limit)
+        focused = [] if strict_item else catalog.search(f"{query} {count[1]}", limit=lookup_limit)
         combined = {row["offer_id"]: row for row in (*focused, *rows)}
         fitted = [row for row in combined.values() if _fits_user_count(row, int(count[1]))]
         if fitted:
             count_confirmed = True
             rows = fitted[:lookup_limit]
+    if count:
+        rows = [row for row in rows if not _too_many_users(row, int(count[1]))]
     if required_platforms:
         compatible = any if "или" in text else all
         rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
@@ -742,6 +828,12 @@ def consult(
         )
     current = _state({"path": "A", "query": remembered_query, "license_kind": requested_license,
                       "candidate_ids": [row["offer_id"] for row in rows]})
+    if corrected:
+        current["candidate_ids"] = []
+        return _result(
+            f"Возможно, вы имели в виду «{corrected}». Подтвердите название и нужные параметры.",
+            current, "A", "clarify", rows,
+        )
     if relaxed:
         return _result(
             "Запрошенную редакцию подтвердить не удалось. Показываю позиции из найденного семейства. "
