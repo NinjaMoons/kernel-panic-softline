@@ -119,6 +119,11 @@ FACTS = (
 )
 FACT_QUESTION = re.compile(r"\?|\b(?:сколько|каков\w*|какие|какая|какой|есть ли|уточните|подскаж\w*)\b")
 LICENSE_SEATS = re.compile(r"пользовател|рабоч\w* мест")
+SEAT_RANGE = re.compile(r"от\s+([1-9]\d{0,5})\s+до\s+([1-9]\d{0,5})")
+SEAT_CAPACITY_KEY = re.compile(
+    r"(?:^|\b(?:количество|кол-во|к-во|число|лимит)\s+(?:одновременных\s+)?)"
+    r"(?:пользовател\w*|рабоч\w*\s+мест\w*)(?:\s+до)?$"
+)
 LICENSE_TERM = re.compile(r"срок|период\w* подписк")
 ASK_LICENSE_TERM = re.compile(r"срок\w*\s+(?:действ|лицензи|подписк)|на какой срок|действует|на (?:год|месяц)")
 LICENSE_KIND_FIELD = re.compile(r"(?:тип|вид|модель)\s+(?:лицензи|подписк)")
@@ -249,19 +254,28 @@ def _fact(value: object, length: int) -> str:
     return "" if _clean(text) in MISSING_VALUES else text
 
 
-def _attrs(offer: Mapping[str, Any]) -> dict[str, str]:
+def _reversed_seat_range(value: str) -> bool:
+    limits = SEAT_RANGE.fullmatch(_clean(value))
+    return bool(limits and int(limits[1]) > int(limits[2]))
+
+
+def _attrs(offer: Mapping[str, Any], *, filter_invalid_capacity: bool = False) -> dict[str, str]:
     raw = offer.get("attrs")
     if not isinstance(raw, Mapping):
         return {}
     values = {}
     for key, value in raw.items():
         label = _plain(key, 120)
+        capacity = filter_invalid_capacity and SEAT_CAPACITY_KEY.search(_clean(label))
         if isinstance(value, (tuple, list)):
-            value = ", ".join(dict.fromkeys(text for item in value if (text := _fact(item, 160))))
+            value = ", ".join(dict.fromkeys(
+                text for item in value if (text := _fact(item, 160))
+                and not (capacity and _reversed_seat_range(text))
+            ))
         if isinstance(value, (int, float)):
             value = str(value)
         text = _fact(value, 500)
-        if label and text:
+        if label and text and not (capacity and _reversed_seat_range(text)):
             values[label] = text
         if len(values) == 32:
             break
@@ -281,7 +295,7 @@ def _view(offer: Mapping[str, Any]) -> Offer:
         "vendor": _plain(offer.get("vendor"), 120) or None,
         "category": _plain(offer.get("category"), 160) or None,
         "description": _plain(offer.get("description"), 750) or None,
-        "attrs": _attrs(offer),
+        "attrs": _attrs(offer, filter_invalid_capacity=True),
         "family": _plain(offer.get("family"), 120) or None,
         "version": _fact(offer.get("version"), 120) or None,
         "price": _short(str(price), 40) if price is not None else None,
@@ -944,7 +958,7 @@ def _user_limits(row: Offer) -> tuple[set[int], set[int], set[int]]:
         key = _clean(key)
         if "пользовател" not in key:
             continue
-        if interval := re.fullmatch(r"от\s+([1-9]\d{0,5})\s+до\s+([1-9]\d{0,5})", _clean(value)):
+        if interval := SEAT_RANGE.fullmatch(_clean(value)):
             lower, upper = map(int, interval.groups())
             if lower <= upper:
                 minima.add(lower)
@@ -1203,7 +1217,12 @@ def consult(
                 requested_license and license_lifecycle(selected).kind != requested_license
             ):
                 return _result(LICENSE_QUESTION, _state({"query": current["query"]}), "C", "unknown")
-            if _unclear_count(text) or (count and _too_many_users(selected, int(count[1]))) or (
+            if _unclear_count(text) or (
+                count and _too_many_users(
+                    selected, int(count[1]),
+                    include_mail_package=bool(MAIL_SERVER.search(_catalog_text(selected))),
+                )
+            ) or (
                 devices and not license_devices.supports_devices(selected, devices, private_buyer=private_device_buyer)
             ) or (
                 count and license_devices.requires_device_evidence(selected) and not _fits_user_count(selected, int(count[1]))
