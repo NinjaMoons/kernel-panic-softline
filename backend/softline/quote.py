@@ -201,19 +201,33 @@ def _initialize(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with _db(path) as db:
         db.execute("PRAGMA journal_mode=WAL")
-        db.executescript("""
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
             CREATE TABLE IF NOT EXISTS softline_quote_requests (
                 id TEXT PRIMARY KEY,
                 owner TEXT NOT NULL,
                 request_id TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,
+                confirmation_digest TEXT,
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 payload TEXT NOT NULL,
                 UNIQUE(owner, request_id)
-            );
+            )
+        """)
+        if not any(column["name"] == "confirmation_digest" for column in db.execute(
+            "PRAGMA table_info(softline_quote_requests)"
+        )):
+            # Existing receipts have only the request fingerprint and cannot be backfilled.
+            db.execute("ALTER TABLE softline_quote_requests ADD COLUMN confirmation_digest TEXT")
+        db.execute("""
             CREATE INDEX IF NOT EXISTS softline_quote_manager
-                ON softline_quote_requests(status, created_at DESC);
+                ON softline_quote_requests(status, created_at DESC)
+        """)
+        db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS softline_quote_confirmation
+                ON softline_quote_requests(owner, confirmation_digest)
+                WHERE confirmation_digest IS NOT NULL
         """)
 
 
@@ -291,6 +305,9 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
         response.headers["Cache-Control"] = "no-store"
         request_id = str(body.request_id)
         fingerprint = sha256(body.model_dump_json().encode()).hexdigest()
+        expiry, token = body.confirmation.split(".", 1)
+        expires = int(expiry)
+        confirmation_digest = sha256(f"{expires}.{token}".encode("ascii")).hexdigest()
         with _db(path, write=True) as db:
             previous = db.execute(
                 "SELECT * FROM softline_quote_requests WHERE owner=? AND request_id=?", (client, request_id)
@@ -299,8 +316,12 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
                 if previous["fingerprint"] != fingerprint:
                     raise HTTPException(409, "Этот идентификатор уже использован другой заявкой.")
                 return _public(previous)
-            expires, token = body.confirmation.split(".", 1)
-            if int(expires) <= time():
+            if db.execute(
+                "SELECT 1 FROM softline_quote_requests WHERE owner=? AND confirmation_digest=?",
+                (client, confirmation_digest),
+            ).fetchone() is not None:
+                raise HTTPException(409, "Это подтверждение уже использовано. Повторите исходную заявку.")
+            if expires <= time():
                 raise HTTPException(409, "Время подтверждения истекло. Обновите предпросмотр.")
             try:
                 snapshot = _snapshot(catalog(), body)
@@ -308,17 +329,18 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
                 if error.status_code == 404:
                     raise HTTPException(409, STALE) from error
                 raise
-            if not compare_digest(token, _signature(secret, client, int(expires), snapshot)):
+            if not compare_digest(token, _signature(secret, client, expires, snapshot)):
                 raise HTTPException(409, STALE)
             record = {
                 "id": str(uuid4()), "owner": client, "request_id": request_id,
-                "fingerprint": fingerprint, "status": snapshot["status"], "created_at": now(),
+                "fingerprint": fingerprint, "confirmation_digest": confirmation_digest,
+                "status": snapshot["status"], "created_at": now(),
                 "payload": _json(snapshot),
             }
             db.execute("""
                 INSERT INTO softline_quote_requests
-                    (id, owner, request_id, fingerprint, status, created_at, payload)
-                VALUES (:id, :owner, :request_id, :fingerprint, :status, :created_at, :payload)
+                    (id, owner, request_id, fingerprint, confirmation_digest, status, created_at, payload)
+                VALUES (:id, :owner, :request_id, :fingerprint, :confirmation_digest, :status, :created_at, :payload)
             """, record)
         return _public(record)
 
