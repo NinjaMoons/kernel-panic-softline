@@ -23,6 +23,8 @@ from backend.access import Access
 from backend.domain import money
 from backend.store import now, rows
 
+from .journal import _redact
+
 
 PREFIX = "/api/softline/quote"
 PRICE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
@@ -241,9 +243,18 @@ def _initialize(path):
         """)
 
 
+def _with_redacted_context(snapshot):
+    safe = dict(snapshot)
+    if isinstance(safe.get("requirements"), str):
+        safe["requirements"] = _redact(safe["requirements"], 1000)
+    if isinstance(safe.get("history"), list):
+        safe["history"] = [_redact(turn, 500) for turn in safe["history"]]
+    return safe
+
+
 def _public(row):
     return {
-        **json.loads(row["payload"]),
+        **_with_redacted_context(json.loads(row["payload"])),
         "id": row["id"], "created_at": row["created_at"],
         "document_url": f"{PREFIX}/requests/{row['id']}/document",
     }
@@ -348,7 +359,7 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
         expires = int(time()) + 900
         token = _signature(secret, client, expires, snapshot)
         response.headers["Cache-Control"] = "no-store"
-        return {**snapshot, "confirmation": f"{expires}.{token}"}
+        return {**_with_redacted_context(snapshot), "confirmation": f"{expires}.{token}"}
 
     @router.post("/confirm")
     def confirm(body: Confirmation, request: Request, response: Response):
@@ -386,7 +397,7 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
                 "id": str(uuid4()), "owner": client, "request_id": request_id,
                 "fingerprint": fingerprint, "confirmation_digest": confirmation_digest,
                 "status": snapshot["status"], "created_at": now(),
-                "payload": _json(snapshot),
+                "payload": _json(_with_redacted_context(snapshot)),
             }
             db.execute("""
                 INSERT INTO softline_quote_requests

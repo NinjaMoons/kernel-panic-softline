@@ -9,7 +9,7 @@ import sqlite3
 from uuid import uuid4
 
 from .feedback import _help_topic
-from .journal import ConsultationJournal, _OUTCOMES, _PATHS, _json, _scope
+from .journal import ConsultationJournal, JournalConflict, _OUTCOMES, _PATHS, _json, _scope
 
 
 _MAX_ATTEMPTS = 3
@@ -45,6 +45,18 @@ END;
 
 def _after(timestamp, seconds):
     return (datetime.fromisoformat(timestamp) + timedelta(seconds=seconds)).isoformat()
+
+
+def _public_status(row, timestamp):
+    if row is None:
+        return None
+    state = row["state"]
+    if state == "running" and row["lease_until"] <= timestamp:
+        state = "failed" if row["attempts"] >= _MAX_ATTEMPTS else "pending"
+    return {
+        "state": state, "watermark_event_id": row["watermark_event_id"],
+        "summary": json.loads(row["summary"]) if state == "done" else None,
+    }
 
 
 def _summarize(events):
@@ -93,6 +105,40 @@ class SessionMemory:
             VALUES (?,?,?,?,'pending')
         """, (owner_hash, session_id, event_id, _after(timestamp, self.idle_seconds)))
 
+    def finish(self, owner, session_id, watermark_event_id):
+        """Make the caller's retained snapshot eligible for the next worker run."""
+        owner_hash, session_id = _scope(owner, session_id)
+        with self.journal._db(write=True) as db:
+            timestamp = self.journal.clock()
+            cutoff = self.journal._cutoff(timestamp)
+            key = (owner_hash, session_id)
+            latest = db.execute("""
+                SELECT event_id FROM softline_journal
+                WHERE owner_hash=? AND session_id=? AND created_at>=?
+                ORDER BY number DESC LIMIT 1
+            """, (*key, cutoff)).fetchone()
+            if latest is None:
+                return None
+            if latest["event_id"] != str(watermark_event_id):
+                raise JournalConflict("Session has a newer retained turn")
+            # Expired input invalidates a prior summary before queuing the remaining turns.
+            db.execute("""
+                DELETE FROM softline_journal WHERE owner_hash=? AND session_id=? AND created_at<?
+            """, (*key, cutoff))
+            db.execute("""
+                INSERT INTO softline_session_memory(owner_hash,session_id,watermark_event_id,ready_at,state)
+                VALUES (?,?,?,?,'pending')
+                ON CONFLICT(owner_hash,session_id) DO UPDATE SET ready_at=excluded.ready_at
+                WHERE softline_session_memory.watermark_event_id=excluded.watermark_event_id
+                  AND softline_session_memory.state='pending' AND softline_session_memory.attempts=0
+                  AND softline_session_memory.ready_at>excluded.ready_at
+            """, (*key, latest["event_id"], timestamp))
+            row = db.execute("""
+                SELECT * FROM softline_session_memory
+                WHERE owner_hash=? AND session_id=? AND watermark_event_id=?
+            """, (*key, latest["event_id"])).fetchone()
+        return _public_status(row, timestamp)
+
     def status(self, owner, session_id):
         owner_hash, session_id = _scope(owner, session_id)
         timestamp = self.journal.clock()
@@ -104,15 +150,7 @@ class SessionMemory:
                 WHERE m.owner_hash=? AND m.session_id=? AND j.created_at>=?
                   AND (m.summary_first_at IS NULL OR m.summary_first_at>=?)
             """, (owner_hash, session_id, cutoff, cutoff)).fetchone()
-        if row is None:
-            return None
-        state = row["state"]
-        if state == "running" and row["lease_until"] <= timestamp:
-            state = "failed" if row["attempts"] >= _MAX_ATTEMPTS else "pending"
-        return {
-            "state": state, "watermark_event_id": row["watermark_event_id"],
-            "summary": json.loads(row["summary"]) if state == "done" else None,
-        }
+        return _public_status(row, timestamp)
 
     def _claim(self):
         token = str(uuid4())

@@ -6,24 +6,31 @@ from threading import Lock
 import unicodedata
 from pathlib import Path
 
-from .consultation import _clean
+from .consultation import _clean, _outside_catalog_duration
 from .enrichment_contract import CatalogScope, HintBatch
 from .enrichment_sources import resolve_anchor
-from .references import SKU_REFERENCE
+from .references import PLATFORM, SKU_REFERENCE
 
 
 _MAX_BATCH_BYTES = 1024 * 1024
+_OS_LOCATOR = "/attrs/Операционная система"
 _OUTSIDE_PROPERTY = re.compile(
     r"\b(?:и|или|либо|но|не|без|ключ\w*|активаци\w*|перенос\w*|перенест\w*|"
-    r"возврат\w*|вернуть|цен\w*|стоимост\w*|достав\w*|оплат\w*|скача\w*)\b"
+    r"возврат\w*|вернуть|цен\w*|стоимост\w*|достав\w*|оплат\w*|скача\w*|"
+    r"активир\w*|гаранти\w*|поддержк\w*)\b"
     r"|[?!]\s+\S",
+)
+_OS_LIST_REQUEST = re.compile(
+    r"(?:пожалуйста,? )?(?:хочу|нужно) узнать "
+    r"(?:(?:список|перечень) поддерживаемых (?:ос|операционных систем)"
+    r"|поддерживаемые (?:ос|операционные системы)) (?:для(?: позиции с)?|по)"
 )
 _FIELD_QUESTIONS = {
     "/attrs/Срок действия": (
         "Срок действия",
         re.compile(r"\b(?:срок\w*\s+действ\w*|на сколько|до как(?:ого|ой) момент\w*|как долго|какой период)\b|\bдейству\w*"),
     ),
-    "/attrs/Операционная система": (
+    _OS_LOCATOR: (
         "Операционная система",
         re.compile(r"\b(?:операционн\w*\s+систем\w*|на какой ос|для какой ос|под какой ос|какие платформ\w*)\b"),
     ),
@@ -39,6 +46,7 @@ class QuestionLookup:
     def __init__(self, batch: HintBatch):
         self.catalog_revision = batch.catalog_revision
         self._queries = {}
+        self._supported_os = {}
         for hint in batch.hints:
             if hint.validation != "accepted" or len(hint.evidence) != 1:
                 continue
@@ -46,7 +54,15 @@ class QuestionLookup:
             if not isinstance(ref.scope, CatalogScope) or ref.locator not in _FIELD_QUESTIONS:
                 continue
             for phrase in (hint.question, *hint.aliases):
-                self._queries.setdefault(_phrase(phrase), set()).add(ref)
+                normalized = _phrase(phrase)
+                self._queries.setdefault(normalized, set()).add(ref)
+                if ref.locator != _OS_LOCATOR:
+                    continue
+                article = list(SKU_REFERENCE.finditer(normalized))
+                if len(article) == 1 and article[0][1].rstrip(".") == _clean(ref.scope.offer_id):
+                    wording = SKU_REFERENCE.sub(" ", normalized)
+                    if _FIELD_QUESTIONS[_OS_LOCATOR][1].search(wording):
+                        self._supported_os.setdefault(ref.scope.offer_id, set()).add(ref)
 
     @classmethod
     def from_path(cls, path: str | Path):
@@ -69,19 +85,29 @@ class QuestionLookup:
             return None
         named_sku = articles[0]
         scope_text = normalized[:named_sku.start()] + " " + normalized[named_sku.end():]
-        if _OUTSIDE_PROPERTY.search(scope_text):
+        if (
+            _OUTSIDE_PROPERTY.search(scope_text) or PLATFORM.search(scope_text)
+            or _outside_catalog_duration(scope_text)
+        ):
             return None
-        references = self._queries.get(_phrase(question), set())
-        if len(references) != 1:
-            return None
-        ref = next(iter(references))
         offer = baseline["offers"][0]
         source = baseline["sources"][0]
+        references = self._queries.get(_phrase(question))
+        supported_os_request = (
+            references is None
+            and not normalized[named_sku.end():].strip(".?!。 \t\r\n")
+            and _OS_LIST_REQUEST.fullmatch(_phrase(scope_text).rstrip(".").strip()) is not None
+        )
+        if supported_os_request:
+            references = self._supported_os.get(offer["offer_id"])
+        if references is None or len(references) != 1:
+            return None
+        ref = next(iter(references))
         label, grammar = _FIELD_QUESTIONS[ref.locator]
         if (
             ref.scope.offer_id != offer["offer_id"]
             or (source.get("revision"), source.get("url")) != (ref.revision, ref.url)
-            or not grammar.search(scope_text)
+            or not (supported_os_request or grammar.search(scope_text))
         ):
             return None
         canonical = catalog.get(ref.scope.offer_id)

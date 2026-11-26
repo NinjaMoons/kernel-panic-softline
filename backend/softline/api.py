@@ -31,6 +31,11 @@ class Turn(BaseModel):
     request_id: UUID | None = None
 
 
+class FinishSession(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    watermark_event_id: UUID
+
+
 class TimedCatalog:
     def __init__(self, catalog):
         self.catalog = catalog
@@ -138,6 +143,19 @@ def contest_profile(root: Path):
             def session_memory_status(session_id: UUID, request: Request, response: Response):
                 response.headers["Cache-Control"] = "no-store"
                 return journal.memory.status(journal_owner(request), session_id)
+
+            @app.post("/api/softline/journal/sessions/{session_id}/finish", status_code=202)
+            def finish_session(session_id: UUID, body: FinishSession, request: Request, response: Response):
+                owner = journal_owner(request)
+                no_store = {"Cache-Control": "no-store"}
+                try:
+                    status = journal.memory.finish(owner, session_id, body.watermark_event_id)
+                except JournalConflict as error:
+                    raise HTTPException(409, "В диалоге появилась новая реплика.", headers=no_store) from error
+                if status is None:
+                    raise HTTPException(404, "Диалог недоступен.", headers=no_store)
+                response.headers.update(no_store)
+                return status
 
         if quote_enabled:
             @app.get("/api/softline/journal/manager/recent", dependencies=[Depends(access.require_manager)])
