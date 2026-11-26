@@ -130,7 +130,9 @@ REJECT_ITEM_BEFORE = re.compile(
     r"(?:\s+(?:этот|этого|именно|товар|позици\w*)){0,3}\s*$"
 )
 REJECT_ITEM_AFTER = re.compile(r"^\s*,?\s*не\s+(?:нуж\w*|подход\w*|предлага\w*|бер\w*)\b")
-NAMED_SPAN = re.compile(r"(?<![\w@./-])[a-z][a-z0-9]*(?:[ \t]+(?:[a-z][a-z0-9]*|20\d{2})){1,8}\b")
+NAMED_SPAN = re.compile(
+    r"(?<![\w@./-])[a-z][a-z0-9]*(?:[ \t]+(?:[a-z][a-z0-9]*|\d{1,4}(?:\.\d{1,2}){0,2})){1,8}\b"
+)
 PLATFORM_CONTEXT = re.compile(r"\b(?:для|под|на|совместим\w*\s+с)\s+(?:ос\s+)?$")
 ALTERNATIVE = r"(?:аналог\w*|альтернатив\w*|замен\w*)"
 ASK_ALTERNATIVE = re.compile(
@@ -305,9 +307,13 @@ def _unclear_item(text: str) -> bool:
 def _named_spans(text: str) -> tuple[list[str], bool]:
     phrases = []
     rejected = False
+    # Remove only recognized requirements so a seat count is not read as a title version.
+    text = BUDGET.sub(" ", COUNT.sub(" ", text))
     for match in NAMED_SPAN.finditer(text):
         candidate = _words(match[0])
         prefix, suffix = text[:match.start()], text[match.end():]
+        if re.match(r"[ \t]+[a-z0-9]", suffix):
+            continue
         if REJECT_ITEM_BEFORE.search(prefix) or REJECT_ITEM_AFTER.search(suffix):
             rejected = True
             continue
