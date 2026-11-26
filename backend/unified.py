@@ -33,6 +33,12 @@ def create_unified_app(
     access: Access | None = None, agent: Agent | None = None, availability_file: Path | None = None,
     local_smtp: bool | None = None,
 ) -> FastAPI:
+    profile = os.getenv("IK5_APP_PROFILE", "platform")
+    if profile == "softline":
+        from backend.softline.api import contest_profile
+        return contest_profile(ROOT)
+    if profile != "platform":
+        raise ValueError("IK5_APP_PROFILE must be platform or softline")
     directory = qa_dir or Path(os.getenv("IK5_QA_DATASET_DIR") or ROOT / "qa-data")
     dataset, catalog = load_architect_qa(directory)
     if agent is None:

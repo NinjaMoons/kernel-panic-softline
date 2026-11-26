@@ -22,10 +22,12 @@ _CYRILLIC = str.maketrans(dict(zip(
     strict=True,
 )))
 _SCHEMA = """
+PRAGMA user_version = 2;
 CREATE TABLE offers (
     offer_id TEXT NOT NULL UNIQUE,
     offer_key TEXT NOT NULL,
     vendor_key TEXT NOT NULL,
+    name_key TEXT NOT NULL,
     category_id TEXT,
     group_id TEXT,
     payload TEXT NOT NULL
@@ -35,6 +37,7 @@ CREATE TABLE manifest (revision TEXT NOT NULL, count INTEGER NOT NULL, search_mo
 _INDEXES = """
 CREATE INDEX offers_id_key ON offers(offer_key);
 CREATE INDEX offers_vendor_key ON offers(vendor_key);
+CREATE INDEX offers_name_key ON offers(name_key);
 CREATE INDEX offers_group ON offers(group_id);
 CREATE INDEX offers_category ON offers(category_id);
 """
@@ -46,6 +49,10 @@ def _words(value: str) -> list[str]:
 
 def _key(value: str) -> str:
     return "".join(_words(value))
+
+
+def _name_key(value: str) -> str:
+    return " ".join(_words(value))
 
 
 def _field(row: Mapping, key: str) -> str:
@@ -91,9 +98,10 @@ def _write_snapshot(db: sqlite3.Connection, offers: Iterable[Mapping], revision:
             raise ValueError("Catalog offer is missing an ID")
         payload = dict(row, offer_id=offer_id)
         record = db.execute(
-            "INSERT INTO offers(offer_id, offer_key, vendor_key, category_id, group_id, payload) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO offers(offer_id, offer_key, vendor_key, name_key, category_id, group_id, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (offer_id, _key(offer_id), _key(_field(row, "vendor_code")),
+             _name_key(_field(row, "name")),
              _field(row, "category_id") or None, _field(row, "group_id") or None,
              json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)),
         )
@@ -154,6 +162,22 @@ def _records(rows: Iterable[sqlite3.Row], revision: str) -> list[dict]:
     return [dict(json.loads(row[0]), source_revision=revision) for row in rows]
 
 
+def _group_candidates(rows: list[dict], limit: int) -> list[dict]:
+    result = []
+    seen = set()
+    for row in rows:
+        if row.get("group_id"):
+            key = ("group", row["group_id"])
+        else:
+            key = ("title", _name_key(_field(row, "name")) or row["offer_id"])
+        if key not in seen:
+            seen.add(key)
+            result.append(row)
+            if len(result) >= limit:
+                break
+    return result
+
+
 class Catalog:
     def __init__(self, path: Path | str):
         self.path = Path(path).resolve()
@@ -189,12 +213,14 @@ class Catalog:
             )
             return _records(rows, source["revision"])
 
-    def search(self, text: str, *, limit: int = 8, category_id: str | None = None) -> list[dict]:
+    def search(self, text: str, *, limit: int = 8, category_id: str | None = None,
+               diversify: bool = False) -> list[dict]:
         terms = list(dict.fromkeys(_words(text[:400])))[:12]
         if not terms:
             return []
         key = _key(text.strip()[:400])
         limit = max(1, min(limit, 50))
+        candidate_limit = min(200, max(40, limit * 16)) if diversify else limit
         filter_sql = " AND o.category_id = ?" if category_id is not None else ""
         category_args = (category_id,) if category_id is not None else ()
         with self._connect() as db:
@@ -207,6 +233,14 @@ class Catalog:
             direct = _records(rows, source["revision"])
             if direct:
                 return direct
+            if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
+                names = _records(db.execute(
+                    "SELECT o.payload FROM offers o WHERE o.name_key = ?" + filter_sql
+                    + " ORDER BY o.offer_id LIMIT ?",
+                    (_name_key(text[:400]), *category_args, candidate_limit),
+                ), source["revision"])
+                if names:
+                    return _group_candidates(names, limit) if diversify else names
             if source["search_mode"] == "sqlite-like":
                 groups = [tuple(f"%{token}%" for token in _term_options(term)) for term in terms]
                 where = " AND ".join(
@@ -216,17 +250,18 @@ class Catalog:
                 rows = db.execute(
                     "SELECT o.payload FROM offer_search s JOIN offers o ON o.rowid = s.rowid WHERE " + where
                     + filter_sql + " ORDER BY o.offer_id LIMIT ?",
-                    (*(option for group in groups for option in group), *category_args, limit),
+                    (*(option for group in groups for option in group), *category_args, candidate_limit),
                 )
-                return _records(rows, source["revision"])
+                result = _records(rows, source["revision"])
+                return _group_candidates(result, limit) if diversify else result
             sql = (
                 "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
                 "WHERE offer_search MATCH ?" + filter_sql
                 + " ORDER BY bm25(offer_search, 9, 4, 7, 2, 0.8, 3), o.offer_id LIMIT ?"
             )
-            result = _records(db.execute(sql, (_match(terms, prefix=False), *category_args, limit)),
+            result = _records(db.execute(sql, (_match(terms, prefix=False), *category_args, candidate_limit)),
                               source["revision"])
             if not result and any(len(term) >= 4 for term in terms):
-                result = _records(db.execute(sql, (_match(terms, prefix=True), *category_args, limit)),
+                result = _records(db.execute(sql, (_match(terms, prefix=True), *category_args, candidate_limit)),
                                   source["revision"])
-            return result
+            return _group_candidates(result, limit) if diversify else result

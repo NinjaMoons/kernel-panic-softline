@@ -74,6 +74,22 @@ def test_failed_atomic_import_keeps_prior_snapshot(tmp_path):
     assert Catalog(path).get("seed-1") is None
 
 
+def test_exact_title_normalization_precedes_lexical_rank_and_optional_grouping(tmp_path):
+    path = tmp_path / "catalog.sqlite"
+    build_index(path, [
+        *example_offers(),
+        {"offer_id": "fuzzy-1", "name": "Облако Елка"},
+        {"offer_id": "cloud-2", "name": "Ёлка Облако", "category_id": "remote"},
+        {"offer_id": "other-mail", "name": "Cloud Mail", "category": "Почтовый сервер",
+         "group_id": "other"},
+    ], revision="synthetic@two")
+    catalog = Catalog(path)
+    assert [row["offer_id"] for row in catalog.search("Елка-Облако")] == ["cloud-2", "seed-3"]
+    assert catalog.search("Елка-Облако", category_id="cloud")[0]["offer_id"] == "seed-3"
+    assert len(catalog.search("Почтовый сервер")) == 3
+    assert {row["group_id"] for row in catalog.search("Почтовый сервер", diversify=True)} == {"1", "other"}
+
+
 def test_like_fallback_when_sqlite_has_no_fts5(tmp_path, monkeypatch):
     class SQLiteWithoutFTS(sqlite3.Connection):
         def execute(self, sql, parameters=()):

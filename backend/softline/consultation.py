@@ -1,0 +1,492 @@
+"""Bounded catalog consultation. User state contains IDs and requirements, never product facts."""
+
+from __future__ import annotations
+
+import html
+import re
+from collections.abc import Iterable, Mapping
+from decimal import Decimal, InvalidOperation
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+from .knowledge import store_policy
+
+
+Offer = dict[str, Any]
+
+
+class SearchCatalog(Protocol):
+    def search(self, text: str, *, limit: int = 8, diversify: bool = False) -> list[Offer]: ...
+
+    def get(self, offer_id: str) -> Offer | None: ...
+
+
+WORD = re.compile(r"[a-zа-яё0-9]+", re.I)
+COUNT = re.compile(r"\b(\d{1,6})\s*(?:сотрудник\w*|пользовател\w*|рабоч\w*\s+мест\w*)\b")
+PLATFORM = re.compile(r"\b(?:windows(?:\s+(?:server(?:\s+20\d{2})?|\d{1,2}))?|linux|macos|ubuntu|astra linux|android|ios)\b")
+BUDGET = re.compile(r"(?:не дороже|не более|бюджет(?:ом)?(?: до)?|до)\s+(\d[\d ]{1,12})\s*(?:₽|руб)")
+DISCOVERY = re.compile(
+    r"\b(?:подбер\w*|подобр\w*|ищ\w*|посовет\w*|порекоменду\w*|аналог\w*|не знаю)\b"
+)
+DOMESTIC = re.compile(r"российск\w*|отечественн\w*|реестр\w*\s+(?:по|программ)")
+NOISE = re.compile(
+    r"\b(?:а|и|у|есть|ли|для|на|по|из|в|к|он|она|его|него|это|этого|этот|мне|мы|нам|"
+    r"что|когда|подробнее|пожалуйста|подскаж\w*|"
+    r"покаж\w*|расскаж\w*|найд\w*|ищ\w*|посовет\w*|подбер\w*|подобр\w*|"
+    r"интересу\w*|хоч\w*|нуж\w*|сколько|стоит|куп\w*|какие|какая|какой|"
+    r"цен[аыуе]|стоимост\w*|налич\w*|продукт\w*|решени\w*|программ\w*|"
+    r"лицензи\w*|верси\w*|редакци\w*|артикул\w*|тип|вариант\w*|"
+    r"поддержива\w*|совместим\w*|такая|такой|характеристик\w*|"
+    r"достав\w*|постав\w*|получу|срок\w*|действу\w*|пользовател\w*|доступ[енна]+)\b"
+)
+
+TOPICS = (
+    (re.compile(r"\b(?:почт\w*|email|e-mail|mail)\b"), ("почтовый сервер", "почта", "mail")),
+    (re.compile(r"\b(?:файл\w*|file\w*)\b"), ("файл", "file")),
+    (re.compile(r"\b(?:антивирус\w*|защит\w*|безопасност\w*|security|antivirus)\b"), ("защита", "security")),
+    (re.compile(r"\b(?:резервн\w*|бэкап\w*|backup)\b"), ("резервное копирование", "backup")),
+    (re.compile(r"\b(?:график\w*|дизайн\w*|изображен\w*|graphics)\b"), ("графика", "редактор изображений")),
+    (re.compile(r"\b(?:виртуализаци\w*|virtualization)\b"), ("виртуализация", "virtualization")),
+)
+FACTS = (
+    ("domestic", DOMESTIC, re.compile(r"реестр|страна происхождения|российск")),
+    ("delivery", re.compile(r"достав|постав|получу"), re.compile(r"доставк|срок поставк")),
+    ("price", re.compile(r"цен[аыуе]|сколько.*стоит|стоимост|прайс"), re.compile(r"$^")),
+    ("availability", re.compile(r"наличи|доступ[енна]|в продаже"), re.compile(r"$^")),
+    (
+        "platform",
+        re.compile(r"совместим|поддержива|системн\w* требовани|работает.*(?:windows|linux|macos)"),
+        re.compile(r"совместим|системн\w* требовани|платформ|(?:^|\s)ос(?:$|\s)|операционн"),
+    ),
+    (
+        "license",
+        re.compile(r"лиценз|подписк|пользовател|развертыван|разв[её]ртыван|рабоч\w* мест|срок\w* действ"),
+        re.compile(r"лиценз|подписк|пользовател|развертыван|рабоч\w* мест|срок"),
+    ),
+    ("version", re.compile(r"версии?|версия|редакци|издани"), re.compile(r"верси|редакци|издани")),
+)
+MAX_CANDIDATES = 6
+MISSING_VALUES = {
+    "-", "–", "—", "нет данных", "н/д", "n/a", "null",
+    "не указано", "не определено", "другое или отсутствует",
+}
+EDITION = re.compile(r"\b(?:standard|std|professional|pro|enterprise|business|edition|редакция)\b")
+MAIL_SERVER = re.compile(r"\b(?:почтов\w*\s+сервер\w*|сервер\w*\s+(?:электронн\w*\s+)?почт\w*|mail\s+server)\b")
+GENERIC_NEED = re.compile(r"\b(?:сервер\w*|клиент\w*|электронн\w*|систем\w*|"
+                          r"редактор\w*|обработк\w*|по|служб\w*|копировани\w*)\b")
+
+
+def _clean(value: str) -> str:
+    return value.casefold().replace("ё", "е")
+
+
+def _words(value: str) -> str:
+    return " ".join(WORD.findall(_clean(value)))
+
+
+def _short(value: object, length: int = 320) -> str:
+    return value.strip()[:length] if isinstance(value, str) else ""
+
+
+def _source_url(value: object) -> str | None:
+    url = _short(value, 2500)
+    if any(char.isspace() or ord(char) < 32 for char in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None:
+            return url
+    except ValueError:
+        return None
+    return None
+
+
+def _plain(value: object, length: int = 1200) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", _short(value, length))).split())
+
+
+def _fact(value: object, length: int) -> str:
+    text = _plain(value, length)
+    return "" if _clean(text) in MISSING_VALUES else text
+
+
+def _attrs(offer: Mapping[str, Any]) -> dict[str, str]:
+    raw = offer.get("attrs")
+    if not isinstance(raw, Mapping):
+        return {}
+    values = {}
+    for key, value in raw.items():
+        label = _plain(key, 120)
+        if isinstance(value, (tuple, list)):
+            value = ", ".join(dict.fromkeys(text for item in value if (text := _fact(item, 160))))
+        if isinstance(value, (int, float)):
+            value = str(value)
+        text = _fact(value, 500)
+        if label and text:
+            values[label] = text
+        if len(values) == 32:
+            break
+    return values
+
+
+def _view(offer: Mapping[str, Any]) -> Offer:
+    price = offer.get("price")
+    available = offer.get("available")
+    if isinstance(available, str) and available in {"true", "false"}:
+        available = available == "true"
+    return {
+        "offer_id": _short(offer.get("offer_id"), 128),
+        "name": _plain(offer.get("name"), 320),
+        "url": _source_url(offer.get("url")),
+        "vendor": _plain(offer.get("vendor"), 120) or None,
+        "category": _plain(offer.get("category"), 160) or None,
+        "description": _plain(offer.get("description"), 750) or None,
+        "attrs": _attrs(offer),
+        "family": _plain(offer.get("family"), 120) or None,
+        "version": _fact(offer.get("version"), 120) or None,
+        "price": _short(str(price), 40) if price is not None else None,
+        "currency": _short(offer.get("currency"), 12) or None,
+        "available": available if isinstance(available, bool) else None,
+    }
+
+
+def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    raw = raw if isinstance(raw, Mapping) else {}
+    ids = raw.get("candidate_ids")
+    ids = ids if isinstance(ids, list) else []
+    result = {
+        "path": raw.get("path") if raw.get("path") in ("A", "B", "C") else "A",
+        "query": _short(raw.get("query"), 320),
+        "requirements": _short(raw.get("requirements"), 700),
+        "clarification": _short(raw.get("clarification"), 24),
+        "candidate_ids": [value for i in ids[:MAX_CANDIDATES] if (value := _short(i, 128))],
+        "selected_offer_id": None,
+    }
+    selected = _short(raw.get("selected_offer_id"), 128)
+    if selected and selected in result["candidate_ids"]:
+        result["selected_offer_id"] = selected
+    return result
+
+
+def _result(
+    answer: str, state: dict[str, Any], path: str, status: str, offers: Iterable[Offer] = (),
+) -> dict[str, Any]:
+    rows = [(_view(row), row.get("source_revision") or row.get("revision")) for row in offers]
+    sources = [
+        {"offer_id": view["offer_id"], "url": view["url"], "revision": revision}
+        for view, revision in rows
+    ]
+    return {
+        "answer": answer,
+        "state": state,
+        "offers": [view for view, _ in rows],
+        "sources": sources,
+        "status": status,
+        "path": path,
+    }
+
+
+def _query(text: str) -> str:
+    text = _clean(text)
+    for pattern in (COUNT, BUDGET, DOMESTIC, PLATFORM):
+        text = pattern.sub(" ", text)
+    return _words(NOISE.sub(" ", text))[:250]
+
+
+def _catalog_text(row: Mapping[str, Any], *, with_description: bool = False) -> str:
+    keys = ["name", "vendor", "model", "category", "family", "offer_id", "vendor_code"]
+    if with_description:
+        keys.append("description")
+    return _clean(" ".join(_plain(row.get(key)) for key in keys) + " " + " ".join(_attrs(row).values()))
+
+
+def _known(catalog: SearchCatalog, message: str, query: str) -> tuple[list[Offer], bool]:
+    direct = _short(message, 128)
+    code = re.fullmatch(r"(?:артикул\s+)?([\w./+-]{1,128})", direct, re.I)
+    exact = catalog.get(code[1]) if code else None
+    if exact:
+        return [exact], False
+    if not query:
+        return [], False
+    found = catalog.search(query, limit=MAX_CANDIDATES)
+    if found:
+        return found, False
+    family_query = _words(EDITION.sub(" ", query))
+    if family_query and family_query != query:
+        return catalog.search(family_query, limit=MAX_CANDIDATES), True
+    return [], False
+
+
+def _proven_fields(offer: Mapping[str, Any], field: str, keys: re.Pattern) -> list[str]:
+    view = _view(offer)
+    if field == "price":
+        return [f'{view["price"]} {view["currency"]}'] if view["price"] and view["currency"] else []
+    if field == "availability":
+        flag = view["available"]
+        if flag is None:
+            return []
+        state = "доступна" if flag else "недоступна"
+        return [f"в фиде позиция помечена как {state}. Актуальный остаток и срок уточняются по карточке"]
+    values = [f"{name} — {value}" for name, value in view["attrs"].items() if keys.search(_clean(name))]
+    if field == "version" and view["version"] and not any(
+        view["version"] == value for name, value in view["attrs"].items() if keys.search(_clean(name))
+    ):
+        values.insert(0, f'Версия — {view["version"]}')
+    return list(dict.fromkeys(values))[:4]
+
+
+def _answer_question(message: str, state: dict[str, Any], offer: Offer) -> dict[str, Any]:
+    text = _clean(message)
+    facts = [(key, labels) for key, match, labels in FACTS if match.search(text)]
+    if not facts and PLATFORM.search(text):
+        facts = [("platform", FACTS[4][2])]
+    pieces = []
+    missing = []
+    headings = {
+        "price": "цена", "availability": "наличие", "platform": "совместимость",
+        "license": "параметры лицензии", "version": "версия",
+        "delivery": "срок или способ доставки", "domestic": "происхождение или запись в реестре",
+    }
+    for key, labels in facts:
+        missing_label = headings[key]
+        if key == "domestic" and "реестр" in text:
+            labels = re.compile(r"реестр")
+        if key == "delivery" and re.search(r"когда|срок", text):
+            labels = re.compile(r"срок\w*\s+(?:достав|постав)")
+        if key == "license" and ("пользовател" in text or COUNT.search(text)):
+            labels = re.compile(r"пользовател|рабоч\w* мест")
+            missing_label = "число пользователей или рабочих мест"
+        if key == "license" and re.search(r"срок|действует|на (?:год|месяц)", text):
+            labels = re.compile(r"срок|период\w* подписк")
+            missing_label = "срок действия лицензии"
+        confirmed = _proven_fields(offer, key, labels)
+        requested = PLATFORM.search(text) if key == "platform" else None
+        unconfirmed_platform = requested and not _supports_platform(offer, requested[0])
+        if unconfirmed_platform:
+            missing_label = f"совместимость с {requested[0]}"
+        if not confirmed or unconfirmed_platform:
+            missing.append(missing_label)
+        if confirmed:
+            pieces.extend(confirmed)
+    if not facts:
+        view = _view(offer)
+        if view["vendor"]:
+            pieces.append(f'Производитель — {view["vendor"]}')
+        if view["category"]:
+            pieces.append(f'Категория — {view["category"]}')
+        if view["description"]:
+            pieces.append(view["description"])
+    name = _view(offer)["name"]
+    answer = f"{name}."
+    if pieces:
+        answer += " По записи каталога. " + ". ".join(piece.rstrip(".") for piece in pieces) + "."
+    if missing:
+        answer += " В записи каталога не подтверждены: " + ", ".join(missing) + "."
+    if not pieces and not missing:
+        answer += " В записи каталога нет дополнительных характеристик."
+    return _result(answer, state, "C", "answered" if pieces else "unknown", [offer])
+
+
+def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
+    previous = state["requirements"]
+    requirements = (previous + " " + message).strip()[-700:]
+    state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[])
+    normalized = _clean(requirements)
+    topics = [(pattern, aliases) for pattern, aliases in TOPICS if pattern.search(normalized)]
+    query = _query(requirements)
+    if not topics and len(query.split()) < 2:
+        state["clarification"] = "goal"
+        return _result("Какую задачу должно решить ПО? Например, защитить почту или организовать резервное копирование.", state, "B", "clarify")
+    count = COUNT.search(normalized)
+    platforms = PLATFORM.findall(normalized)
+    if re.search(r"\b(?:не|без)\s+(?:только\s+)?(?:для\s+)?" + PLATFORM.pattern, normalized):
+        state["clarification"] = "scope"
+        state["requirements"] = _words(PLATFORM.sub("", normalized))
+        return _result("Уточните, какую операционную систему должна поддерживать программа.", state, "B", "clarify")
+    if state["clarification"] != "scope" and count is None and not platforms:
+        state["clarification"] = "scope"
+        return _result("Для какой среды или числа пользователей нужен продукт?", state, "B", "clarify")
+    state.update(query=query, clarification="")
+    server = MAIL_SERVER.search(normalized)
+    canonical = ["почтовый сервер"] if server else []
+    broad = tuple(dict.fromkeys([*canonical, query, *(alias for _, entries in topics for alias in entries)]))[:7]
+    rows = {
+        row["offer_id"]: row for term in broad if term
+        for row in catalog.search(term, limit=MAX_CANDIDATES, diversify=True)
+    }
+    selected = []
+    domestic = DOMESTIC.search(normalized) is not None
+    budget = BUDGET.search(normalized)
+    seen_families = set()
+    for row in rows.values():
+        evidence_text = _catalog_text(row, with_description=True)
+        if topics and not all(regex.search(evidence_text) for regex, _ in topics):
+            continue
+        if server and not MAIL_SERVER.search(_catalog_text(row)):
+            continue
+        if domestic and not _domestic(row):
+            continue
+        if platforms:
+            supports = any if "или" in normalized else all
+            if not supports(_supports_platform(row, platform) for platform in platforms):
+                continue
+        if count and _too_many_users(row, int(count[1])):
+            continue
+        if budget and not _within_budget(row, budget[1], count[1] if count else None):
+            continue
+        family = row.get("group_id") or _words(row["name"])
+        if family in seen_families:
+            continue
+        seen_families.add(family)
+        selected.append(row)
+        if len(selected) == 3:
+            break
+    if not selected:
+        return _result(
+            "По этим требованиям я не нашёл вариантов с достаточными подтверждениями в каталоге. "
+            "Какое из ограничений можно уточнить или изменить?", state, "B", "unknown",
+        )
+    state["candidate_ids"] = [row["offer_id"] for row in selected]
+    answer = f"Нашёл варианты для проверки ({len(selected)}). Откройте карточки и выберите вариант для уточнения."
+    if count:
+        answer += " Число лицензий и применимость к вашему масштабу нужно сверить по условиям выбранной позиции."
+    return _result(answer, state, "B", "results", selected)
+
+
+def _domestic(row: Offer) -> bool:
+    for key, value in _attrs(row).items():
+        value = _clean(value)
+        if "реестр" in _clean(key) and re.fullmatch(r"(?:да|true|включен|включено|\d{1,12})", value):
+            return True
+    return False
+
+
+def _supports_platform(row: Offer, requested: str) -> bool:
+    for key, value in _attrs(row).items():
+        if FACTS[4][2].search(_clean(key)):
+            for part in re.split(r"[,;/\n]", _clean(value)):
+                if re.search(r"\bне\b|unsupported", part):
+                    continue
+                platforms = PLATFORM.findall(part)
+                if requested in platforms or (
+                    requested == "windows" and any(platform.startswith("windows ") for platform in platforms)
+                ):
+                    return True
+    return False
+
+
+def _user_limits(row: Offer) -> tuple[set[int], set[int]]:
+    caps, exact = set(), set()
+    for key, value in _attrs(row).items():
+        key = _clean(key)
+        if "пользовател" not in key:
+            continue
+        number = re.fullmatch(
+            r"(до\s+)?([1-9]\d{0,5})(?:\s*(?:чел\.?|пользовател\w*))?", _clean(value),
+        )
+        if number:
+            target = caps if number[1] or ("до" in key.split()) or "максим" in key else exact
+            target.add(int(number[2]))
+    return caps, exact
+
+
+def _too_many_users(row: Offer, requested: int) -> bool:
+    caps, _ = _user_limits(row)
+    return bool(caps and requested > min(caps))
+
+
+def _fits_user_count(row: Offer, requested: int) -> bool:
+    caps, exact = _user_limits(row)
+    exact.update(int(value) for value in COUNT.findall(_clean(row["name"])))
+    if caps and (len(caps) != 1 or requested > min(caps)):
+        return False
+    return exact == {requested} if exact else bool(caps)
+
+
+def _within_budget(row: Offer, budget: str, count: str | None) -> bool:
+    if count or _clean(str(row.get("currency", ""))) not in {"rub", "rur", "₽"}:
+        return False
+    try:
+        offer_price = Decimal(str(row.get("price")))
+        return offer_price.is_finite() and 0 < offer_price <= Decimal(budget.replace(" ", ""))
+    except InvalidOperation:
+        return False
+
+
+def consult(
+    catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
+    *, selected_offer_id: str | None = None,
+) -> dict[str, Any]:
+    """Answer one user turn using server-resolved offer IDs and published catalog fields."""
+    current = _state(state)
+    text = _clean(_short(message, 1000))
+    if not text:
+        return _result("Введите название, артикул или задачу.", current, "A", "clarify")
+    if not selected_offer_id and (policy := store_policy(text)):
+        return {**policy, "state": current}
+    exact_selection = _short(selected_offer_id, 128)
+    if exact_selection and exact_selection not in current["candidate_ids"]:
+        return _result("Выберите один из вариантов текущей подборки.", current, "C", "clarify")
+    query = _query(text)
+    count = COUNT.search(text)
+    if count and not query and current["path"] == "A":
+        query = current["query"]
+    facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
+    domestic_analogue = DOMESTIC.search(text) and "аналог" in text
+    previous_id = exact_selection or current["selected_offer_id"]
+    context_question = (facts or "подробнее" in text) and not query
+    if previous_id and (exact_selection or context_question) and not domestic_analogue:
+        selected = catalog.get(previous_id)
+        if selected is not None:
+            current["selected_offer_id"] = previous_id
+            return _answer_question(text, current, selected)
+    if context_question and current["candidate_ids"] and not domestic_analogue:
+        rows = [row for offer_id in current["candidate_ids"] if (row := catalog.get(offer_id))]
+        return _result("Выберите позицию, чтобы уточнить её характеристики.", current, "C", "clarify", rows)
+    topics = any(pattern.search(text) for pattern, _ in TOPICS)
+    if current["path"] == "B" and (current["clarification"] or domestic_analogue):
+        return _discover(catalog, text, current)
+    if (topics and DISCOVERY.search(text)) or (DISCOVERY.search(text) and not query):
+        return _discover(catalog, text, _state(None))
+    generic_query = GENERIC_NEED.sub(" ", query)
+    for pattern, _ in TOPICS:
+        generic_query = pattern.sub(" ", generic_query)
+    if topics and not _words(generic_query):
+        return _discover(catalog, text, _state(None))
+    rows, relaxed = _known(catalog, message, query)
+    if not rows:
+        if DISCOVERY.search(text) or topics:
+            return _discover(catalog, text, _state(None))
+        return _result(
+            "Точного варианта в каталоге не найдено. Уточните название, артикул или задачу.",
+            current, "A", "clarify",
+        )
+    count_confirmed = False
+    if count and query and not relaxed:
+        focused = catalog.search(f"{query} {count[1]}", limit=MAX_CANDIDATES)
+        combined = {row["offer_id"]: row for row in (*focused, *rows)}
+        fitted = [row for row in combined.values() if _fits_user_count(row, int(count[1]))]
+        if fitted:
+            count_confirmed = True
+            rows = fitted[:MAX_CANDIDATES]
+    current = _state({"path": "A", "query": query, "candidate_ids": [row["offer_id"] for row in rows]})
+    if relaxed:
+        return _result(
+            "Запрошенную редакцию подтвердить не удалось. Показываю позиции из найденного семейства. "
+            "Подойдёт другая редакция или у вас есть точный артикул?", current, "A", "clarify", rows,
+        )
+    if count and not count_confirmed:
+        return _result(
+            f"Подтверждённый вариант на {count[1]} пользователей не нашёл. "
+            "Показываю найденные позиции, чтобы сверить единицу лицензирования или точный артикул.",
+            current, "A", "clarify", rows,
+        )
+    if len(rows) == 1:
+        current["selected_offer_id"] = rows[0]["offer_id"]
+        if facts and re.search(r"\?|цен[аыуе]|стоит|наличи|совместим", text):
+            return _answer_question(text, current, rows[0])
+    answer = f"Найдено позиций в каталоге — {len(rows)}."
+    if count:
+        answer += f" Эти варианты подтверждают лицензию на {count[1]} пользователей либо больший лимит."
+    answer += " Выберите позицию, если нужно уточнить редакцию и условия лицензии."
+    return _result(answer, current, "A", "results", rows)

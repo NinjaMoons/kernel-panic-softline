@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, errorText, formatMoney, formatTime, loadAccess, messageTimeoutMs, requireSession } from './api';
@@ -909,7 +909,11 @@ function ManagerGate() {
 const manager = window.location.pathname === '/manager';
 const journey = window.location.pathname === '/journey';
 const automation = window.location.pathname === '/automation';
-createRoot(document.getElementById('root')!).render(<>
+const SoftlineChat = lazy(() => import('./softline/SoftlineChat').then(module => ({ default: module.SoftlineChat })));
+const competition = window.location.pathname === '/softline';
+createRoot(document.getElementById('root')!).render(competition ? (
+  <Suspense fallback={<main role="status">Загружаем консультанта…</main>}><SoftlineChat /></Suspense>
+) : <>
   <Header manager={manager} />
   {automation ? <AutomationCockpit /> : journey ? <JourneyCockpit /> : manager ? <ManagerGate /> : <Client />}
 </>);
