@@ -239,10 +239,14 @@
   cursor: pointer;
 }
 
-.sl-wait, .sl-selection {
+.sl-wait, .sl-selection, .sl-memory-status {
   font-size: .86rem;
   color: #466255;
   overflow-wrap: anywhere;
+}
+
+.sl-memory-status {
+  margin: 0 clamp(.85rem, 3vw, 1.5rem) .55rem;
 }
 
 .sl-composer {

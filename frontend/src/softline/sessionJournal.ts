@@ -1,0 +1,114 @@
+/** Client helpers for optional Softline journal restore. sessionStorage holds only a dialog UUID. */
+
+export const SESSION_STORAGE_KEY = 'softline.journal.sessionId';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export type JournalEvent = {
+  event_id?: string;
+  session_id?: string;
+  request_id?: string;
+  created_at?: string;
+  question?: unknown;
+  answer?: unknown;
+};
+
+export type MemoryStatus = {
+  state: 'pending' | 'running' | 'done' | 'failed';
+  watermark_event_id: string;
+  summary?: {
+    version?: number;
+    turn_count?: number;
+    paths?: Record<string, number>;
+    outcomes?: Record<string, number>;
+    pending_topics?: { source_id: string; event_id: string }[];
+  } | null;
+};
+
+export type RestoredTurn = {
+  message: string;
+  response: { answer: string; state: undefined; offers: [] };
+};
+
+export function isSessionUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
+export function readStoredSessionId(): string | undefined {
+  try {
+    const value = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    return isSessionUuid(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeStoredSessionId(sessionId: string) {
+  if (!isSessionUuid(sessionId)) return;
+  try {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, sessionId);
+  } catch {
+    // Private mode or quota — chat still works without persistence.
+  }
+}
+
+export function clearStoredSessionId() {
+  try {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+/** Map journal rows (newest-first from API) to chat turns oldest→newest. No catalog state. */
+export function turnsFromJournalEvents(events: JournalEvent[]): RestoredTurn[] {
+  if (!Array.isArray(events)) return [];
+  const turns: RestoredTurn[] = [];
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (!event || typeof event.question !== 'string' || !event.question.trim()) continue;
+    const answer = typeof event.answer === 'string' ? event.answer : '';
+    turns.push({
+      message: event.question,
+      response: { answer, state: undefined, offers: [] },
+    });
+  }
+  return turns;
+}
+
+export function memoryStatusLabel(status: MemoryStatus | null | undefined): string | undefined {
+  if (status == null) return undefined;
+  switch (status.state) {
+    case 'pending':
+      return 'Память диалога: ожидает обработки';
+    case 'running':
+      return 'Память диалога: обрабатывается';
+    case 'done': {
+      const turns = status.summary?.turn_count;
+      return typeof turns === 'number'
+        ? `Память диалога: обработана (${turns} репл.)`
+        : 'Память диалога: обработана';
+    }
+    case 'failed':
+      return 'Память диалога: обработка не удалась';
+    default:
+      return undefined;
+  }
+}
+
+export function parseMemoryStatus(value: unknown): MemoryStatus | null {
+  if (value == null) return null;
+  if (!value || typeof value !== 'object') return null;
+  const row = value as Record<string, unknown>;
+  const state = row.state;
+  if (state !== 'pending' && state !== 'running' && state !== 'done' && state !== 'failed') {
+    return null;
+  }
+  if (typeof row.watermark_event_id !== 'string' || !row.watermark_event_id) return null;
+  const summary = row.summary;
+  return {
+    state,
+    watermark_event_id: row.watermark_event_id,
+    summary: summary && typeof summary === 'object' ? summary as MemoryStatus['summary'] : null,
+  };
+}
