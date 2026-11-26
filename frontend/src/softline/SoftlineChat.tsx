@@ -13,6 +13,7 @@ import {
   type MemoryStatus,
 } from './sessionJournal';
 import { SessionFinishControls } from './SessionFinishControls';
+import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
 
 type Offer = {
@@ -204,6 +205,9 @@ export function SoftlineChat() {
   const [error, setError] = useState('');
   const [journalEnabled, setJournalEnabled] = useState(false);
   const [sessionMemoryEnabled, setSessionMemoryEnabled] = useState(false);
+  const [quoteEnabled, setQuoteEnabled] = useState(false);
+  const [quoteReceiptId, setQuoteReceiptId] = useState(readStoredQuoteRequestId);
+  const [quoteLinkEpoch, setQuoteLinkEpoch] = useState(0);
   const [memory, setMemory] = useState<MemoryStatus | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
@@ -217,10 +221,11 @@ export function SoftlineChat() {
   sessionMemoryEnabledRef.current = sessionMemoryEnabled;
 
   useEffect(() => {
-    void api<{ features?: { journal?: boolean; session_memory?: boolean } }>('/api/health')
+    void api<{ features?: { journal?: boolean; session_memory?: boolean; quote?: boolean } }>('/api/health')
       .then(health => {
         setJournalEnabled(health.features?.journal === true);
         setSessionMemoryEnabled(health.features?.session_memory === true);
+        setQuoteEnabled(health.features?.quote === true);
       })
       .catch(() => {});
   }, []);
@@ -381,6 +386,9 @@ export function SoftlineChat() {
   }
 
   function reset(options?: { keepDraft?: boolean }) {
+    discardQuoteReceiptLink();
+    setQuoteReceiptId(undefined);
+    setQuoteLinkEpoch(value => value + 1);
     const keptDraft = options?.keepDraft ? draft : '';
     epoch.current += 1;
     inFlight.current = false;
@@ -456,6 +464,7 @@ export function SoftlineChat() {
   const memorySession = sessionMemoryEnabled && isSessionUuid(currentSession)
     ? { id: currentSession, epoch: epoch.current } : undefined;
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
+  const showQuote = Boolean(turns.at(-1)?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
 
   return <main className="sl-page">
     <header className="sl-heading">
@@ -471,7 +480,7 @@ export function SoftlineChat() {
         <div className="sl-chat-actions">
           {canErase && (eraseArmed ? (
             <div className="sl-chat-actions sl-erase-confirm" role="group" aria-label="Подтверждение удаления истории">
-              <span id="sl-erase-note">Удалить сохранённую историю и её сводку?</span>
+              <span id="sl-erase-note">Удалить историю чата и сводку? Отправленные заявки на КП хранятся отдельно.</span>
               <button type="button" className="sl-reset" disabled={busy} aria-describedby="sl-erase-note"
                 onClick={eraseHistory}>{erasing ? 'Удаляем…' : 'Удалить'}</button>
               <button type="button" className="sl-reset secondary" disabled={busy}
@@ -479,7 +488,7 @@ export function SoftlineChat() {
             </div>
           ) : <button type="button" className="sl-reset secondary" disabled={busy}
             onClick={() => setEraseArmed(true)}>Удалить историю</button>)}
-          {!dialogueErased && (turns.length > 0 || draft || restoring) && <button type="button" className="sl-reset secondary"
+          {!dialogueErased && (turns.length > 0 || draft || restoring || quoteReceiptId) && <button type="button" className="sl-reset secondary"
             disabled={sending || erasing} onClick={() => { if (!inFlight.current) reset(); }}>Новый диалог</button>}
         </div>
       </header>
@@ -557,8 +566,9 @@ export function SoftlineChat() {
           <button type="submit" disabled={busy || dialogueErased || !draft.trim()}>Отправить</button>
         </div>
       </form>
-      {turns.at(-1)?.response.features?.quote && <Suspense fallback={null}>
-        <QuoteActions offer={selection} history={turns.filter(turn => !turn.restored).map(turn => turn.message).slice(-8)} enabled />
+      {showQuote && <Suspense fallback={null}>
+        <QuoteActions offer={selection} history={turns.filter(turn => !turn.restored).map(turn => turn.message).slice(-8)}
+          enabled linkEpoch={quoteLinkEpoch} onReceipt={setQuoteReceiptId} />
       </Suspense>}
     </section>
   </main>;

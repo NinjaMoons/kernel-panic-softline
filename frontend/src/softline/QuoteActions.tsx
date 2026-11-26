@@ -1,6 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError, errorText } from '../api';
+import { isSessionUuid } from './sessionJournal';
+import {
+  currentReceiptEpoch, forgetStoredQuoteRequestId, readStoredQuoteRequestId, rememberVerifiedQuoteRequestId,
+} from './quoteReceipt';
 import './softline.css';
 
 const prefix = '/api/softline/quote';
@@ -43,6 +47,19 @@ type RequestRecord = QuoteSnapshot & {
   history: string[];
 };
 type Access = { manager_authenticated: boolean };
+type ReceiptPhase = 'idle' | 'loading' | 'retry' | 'missing';
+
+function isOwnedReceipt(value: Partial<RequestRecord> | null | undefined, expectedId: string): value is RequestRecord {
+  return !!value
+    && value.id === expectedId
+    && isSessionUuid(value.id)
+    && value.document_url === `${prefix}/requests/${value.id}/document`
+    && (value.status === 'needs_manager' || value.status === 'draft_ready')
+    && Array.isArray(value.lines)
+    && Array.isArray(value.manager_question)
+    && !!value.known_subtotals
+    && typeof value.known_subtotals === 'object';
+}
 
 function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot }) {
   const sums = Object.entries(snapshot.known_subtotals);
@@ -81,10 +98,12 @@ function quantityFieldId(offerId: string) {
   return `quote-qty-${offerId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
 }
 
-export function QuoteActions({ offer, history = [], enabled = true }: {
+export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 0, onReceipt }: {
   offer?: OfferRef | null;
   history?: string[];
   enabled?: boolean;
+  linkEpoch?: number;
+  onReceipt?: (id: string) => void;
 }) {
   const selected = offer?.offer_id;
   const contextKey = quoteContextKey(selected, history);
@@ -99,7 +118,9 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState<{ payload: Confirmation; error?: string }>();
   const [quantityDrafts, setQuantityDrafts] = useState<Record<string, string>>({});
-  const busy = previewing || !!attempt;
+  const [receiptPhase, setReceiptPhase] = useState<ReceiptPhase>('idle');
+  const [receiptReload, setReceiptReload] = useState(0);
+  const busy = previewing || !!attempt || !available || receiptPhase === 'loading';
   const pending = prepared?.contextKey === contextKey ? prepared : undefined;
 
   function quantityText(item: CartLine) {
@@ -120,14 +141,69 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
   }, [contextKey]);
 
   useEffect(() => {
+    setRecord(undefined);
+    setAttempt(undefined);
+    setPending(undefined);
+    setError('');
+    setPreviewing(false);
+    activePreview.current = 0;
+    confirming.current = false;
+  }, [linkEpoch]);
+
+  useEffect(() => {
     if (!enabled) return;
+    const epoch = currentReceiptEpoch();
+    const saved = readStoredQuoteRequestId();
     let alive = true;
-    api<Access>(prefix + '/access').then(
-      () => { if (alive) setAvailable(true); },
-      () => { if (alive) setAvailable(false); },
-    );
+    if (saved) setReceiptPhase('loading');
+    void (async () => {
+      let accessOk = false;
+      try {
+        await api<Access>(prefix + '/access');
+        accessOk = true;
+      } catch {
+        accessOk = false;
+      }
+      if (!alive || epoch !== currentReceiptEpoch()) return;
+      setAvailable(accessOk);
+      if (!accessOk) {
+        if (saved) setReceiptPhase('retry');
+        return;
+      }
+      if (!saved) {
+        setReceiptPhase('idle');
+        return;
+      }
+      try {
+        const loaded = await api<RequestRecord>(`${prefix}/requests/${encodeURIComponent(saved)}`);
+        if (!alive || epoch !== currentReceiptEpoch()) return;
+        if (readStoredQuoteRequestId() !== saved) {
+          setReceiptPhase('idle');
+          return;
+        }
+        if (!isOwnedReceipt(loaded, saved)) {
+          setReceiptPhase('retry');
+          return;
+        }
+        setRecord(loaded);
+        setReceiptPhase('idle');
+      } catch (problem) {
+        if (!alive || epoch !== currentReceiptEpoch()) return;
+        if (readStoredQuoteRequestId() !== saved) {
+          setReceiptPhase('idle');
+          return;
+        }
+        if (problem instanceof ApiError && problem.status === 404) {
+          forgetStoredQuoteRequestId(saved);
+          setRecord(undefined);
+          setReceiptPhase('missing');
+          return;
+        }
+        setReceiptPhase('retry');
+      }
+    })();
     return () => { alive = false; };
-  }, [enabled]);
+  }, [enabled, linkEpoch, receiptReload]);
 
   function updateCart(next: CartLine[]) {
     setCart(next);
@@ -158,7 +234,7 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
   }
 
   async function prepare() {
-    if (activePreview.current || confirming.current || attempt || quantityBlocked) return;
+    if (busy || activePreview.current || confirming.current || quantityBlocked) return;
     const visibleItems = offer && !cart.some(item => item.offer_id === offer.offer_id)
       ? [...cart, { ...offer, quantity: 1 }]
       : cart;
@@ -170,6 +246,7 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
     if (ready.some(item => item === null)) return;
     const items = ready.filter((item): item is CartLine => item !== null);
     const serial = ++requestSerial.current;
+    const epoch = currentReceiptEpoch();
     activePreview.current = serial;
     updateCart(items);
     const selection = {
@@ -180,32 +257,40 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
     setPreviewing(true);
     try {
       const preview = await api<QuoteSnapshot & { confirmation: string }>(prefix + '/preview', selection);
-      if (activePreview.current !== serial) return;
+      if (activePreview.current !== serial || epoch !== currentReceiptEpoch()) return;
       setPending({
         contextKey,
         preview,
         payload: { ...selection, confirmed: true, confirmation: preview.confirmation, request_id: crypto.randomUUID() },
       });
     } catch (problem) {
-      if (activePreview.current === serial) setError(errorText(problem));
+      if (activePreview.current === serial && epoch === currentReceiptEpoch()) setError(errorText(problem));
     } finally {
       if (activePreview.current === serial) {
         activePreview.current = 0;
-        setPreviewing(false);
+        if (epoch === currentReceiptEpoch()) setPreviewing(false);
       }
     }
   }
 
   async function confirm(payload: Confirmation) {
     if (confirming.current || activePreview.current || quantityBlocked) return;
+    const epoch = currentReceiptEpoch();
     confirming.current = true;
     setPending(undefined);
     setAttempt({ payload });
     setError('');
     try {
-      setRecord(await api<RequestRecord>(prefix + '/confirm', payload));
+      const saved = await api<RequestRecord>(prefix + '/confirm', payload);
+      if (epoch !== currentReceiptEpoch()) return;
+      setRecord(saved);
       setAttempt(undefined);
+      if (isOwnedReceipt(saved, saved?.id ?? '')) {
+        rememberVerifiedQuoteRequestId(saved.id, epoch);
+        onReceipt?.(saved.id);
+      }
     } catch (problem) {
+      if (epoch !== currentReceiptEpoch()) return;
       if (problem instanceof ApiError && problem.status === 409) {
         setAttempt(undefined);
         setError(errorText(problem));
@@ -214,11 +299,13 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
         setAttempt({ payload, error: errorText(problem) });
       }
     } finally {
-      confirming.current = false;
+      if (epoch === currentReceiptEpoch()) confirming.current = false;
     }
   }
 
-  if (!enabled || !available || (!offer && !attempt && !record && !error)) return null;
+  const receiptNotice = receiptPhase !== 'idle';
+  const canPreview = Boolean(offer) || cart.length > 0;
+  if (!enabled || (!available && !receiptNotice) || (!offer && !attempt && !record && !error && !receiptNotice)) return null;
   const selectedInCart = cart.some(item => item.offer_id === selected);
   const simpleMissingPrice = offer && !cart.length && !(Number(offer.price) > 0);
   return <section aria-label="Черновик и уточнение цены" className="sl-selection">
@@ -242,7 +329,7 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
     <div className="sl-offer-actions">
       {offer && cart.length < 12 && !selectedInCart && <button type="button" className="secondary"
         disabled={busy} onClick={() => updateCart([...cart, { ...offer, quantity: 1 }])}>Добавить к подбору</button>}
-      {!pending && !attempt && !record && <button type="button" disabled={busy || quantityBlocked || (cart.length >= 12 && !!offer && !selectedInCart)}
+      {!pending && !attempt && !record && canPreview && <button type="button" disabled={busy || quantityBlocked || (cart.length >= 12 && !!offer && !selectedInCart)}
         onClick={() => void prepare()}>{simpleMissingPrice ? 'Уточнить цену' : 'Предпросмотр КП'}</button>}
     </div>
     {pending && <>
@@ -256,6 +343,12 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
       <p role="alert">{attempt.error}</p>
       <button type="button" onClick={() => void confirm(attempt.payload)}>Повторить отправку</button>
     </> : <p role="status">Отправляем подтверждение…</p>)}
+    {receiptPhase === 'loading' && <p role="status">Загружаем сохранённую заявку…</p>}
+    {receiptPhase === 'retry' && <>
+      <p role="alert">Не удалось загрузить сохранённую заявку.</p>
+      <button type="button" onClick={() => setReceiptReload(value => value + 1)}>Повторить загрузку</button>
+    </>}
+    {receiptPhase === 'missing' && <p role="status">Сохранённая заявка недоступна.</p>}
     {record && <>
       <p role="status">{record.status === 'needs_manager'
         ? 'Заявка добавлена в локальную очередь. Продолжайте консультацию.'
