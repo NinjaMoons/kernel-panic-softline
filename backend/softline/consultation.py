@@ -199,6 +199,11 @@ DECLINE_ALTERNATIVE = re.compile(
 )
 SOFTWARE_ONLY = re.compile(r"\b(?:программ[ауы]|программное обеспечение|софт)\b")
 MAIL_SERVER = re.compile(r"\b(?:почтов\w*\s+сервер\w*|сервер\w*\s+(?:электронн\w*\s+)?почт\w*|mail\s+server)\b")
+MAIL_PACKAGE_COUNT = re.compile(
+    r"(?:^|[,;(])\s*(?:(?:лицензи\w*\s+)?(?:на|для|до|не более)\s+|"
+    r"(?:от\s+)?[1-9]\d{0,5}\s*(?:до|[-–—])\s*)?"
+    + COUNT.pattern + r"(?=\s*(?:[,;)]|$))"
+)
 GENERIC_NEED = re.compile(r"\b(?:сервер\w*|клиент\w*|электронн\w*|систем\w*|"
                           r"редактор\w*|обработк\w*|по|служб\w*|копировани\w*)\b")
 TURN_CHANGE = re.compile(r"^(?:а\s+)?(?:теперь|вместо этого|другая задача)\b[\s,:.]+")
@@ -816,7 +821,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
             state, "B", "clarify",
         )
     state.update(query=query, clarification="")
-    server = MAIL_SERVER.search(normalized)
+    server = MAIL_SERVER.search(normalized) is not None
     canonical = purpose.query_terms if purpose else (["почтовый сервер"] if server else [])
     broad = tuple(dict.fromkeys([*canonical, query, *(alias for _, entries in topics for alias in entries)]))
     broad = broad[:3 if purpose else 7]
@@ -865,7 +870,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
             supports = any if "или" in normalized else all
             if not supports(_supports_platform(row, platform) for platform in platforms):
                 return False
-        if count and _too_many_users(row, int(count[1])):
+        if count and _too_many_users(row, int(count[1]), include_mail_package=server):
             return False
         return not budget or _within_budget(row, budget, count[1] if count else None)
 
@@ -954,8 +959,10 @@ def _user_limits(row: Offer) -> tuple[set[int], set[int], set[int]]:
     return caps, exact, minima
 
 
-def _too_many_users(row: Offer, requested: int) -> bool:
+def _too_many_users(row: Offer, requested: int, *, include_mail_package: bool = False) -> bool:
     caps, exact, _ = _user_limits(row)
+    if include_mail_package:
+        caps.update(int(limit) for limit in MAIL_PACKAGE_COUNT.findall(_clean(row["name"])))
     return bool((caps and requested > min(caps)) or (exact and requested > min(exact)))
 
 
