@@ -54,13 +54,13 @@ def _in_columns(db: sqlite3.Connection, term: str, columns: tuple[str, ...]) -> 
     ))
 
 
-def _correction(db: sqlite3.Connection, token: str, columns: tuple[str, ...]) -> str | None:
+def _corrections(db: sqlite3.Connection, token: str, columns: tuple[str, ...]) -> tuple[str, ...]:
     forms = _term_options(token)
     # The existing transliteration uses i for й. Product names sometimes end in English y.
     if len(forms) > 1 and token.endswith("ий"):
         alternate = forms[1][:-2] + "y"
         if _in_columns(db, alternate, columns):
-            return alternate
+            return (alternate,)
 
     corrections = set()
     for word in forms:
@@ -73,12 +73,12 @@ def _correction(db: sqlite3.Connection, token: str, columns: tuple[str, ...]) ->
                 (prefix, prefix + "\U0010ffff", _MAX_PREFIX_ROWS + 1),
             ))
             if len(rows) > _MAX_PREFIX_ROWS:
-                return None
+                return ()
             corrections.update(term for term, col in rows
                                if col in columns and term.isalpha() and _one_edit(word, term))
-            if len(corrections) > 1:
-                return None
-    return next(iter(corrections), None)
+            if len(corrections) > 4:
+                return ()
+    return tuple(sorted(corrections))
 
 
 def title_has_name(row: dict, terms: list[str]) -> bool:
@@ -127,23 +127,26 @@ def recover_offers(catalog: Catalog, text: str, *, limit: int = 8, category_id: 
         unknown = missing[0]
         if not terms[unknown].isalpha() or len(terms[unknown]) < 5:
             return None
-        correction = _correction(db, terms[unknown], columns)
-        if correction is None or any(correction in _term_options(term)
-                                     for i, term in enumerate(terms) if i != unknown):
-            return None
-        terms[unknown] = correction
-        query = " ".join(terms)
-        # Require a contiguous source title phrase, so unrelated mentions do not endorse the guess.
         field = "vendor" if len(terms) == 1 else "title"
-        expression = f'{field}: "{query}"'
-        rows = db.execute(
-            "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
-            "WHERE offer_search MATCH ?" + category_sql
-            + " ORDER BY bm25(offer_search, 9, 4, 7, 2, 0.8, 3), o.offer_id LIMIT ?",
-            (expression, *category_args, candidate_limit),
-        )
-        candidates = _records(rows, source["revision"])
-        if len(terms) > 1:
-            candidates = [row for row in candidates if title_has_name(row, terms)]
-        offers = _eligible(candidates, limit, diversify, accepts)
-    return RecoveredOffers(query, offers) if offers else None
+        originals = {form for index, term in enumerate(terms) if index != unknown for form in _term_options(term)}
+        confirmed = None
+        for correction in _corrections(db, terms[unknown], columns):
+            if correction in originals:
+                continue
+            fixed = [*terms[:unknown], correction, *terms[unknown + 1:]]
+            query = " ".join(fixed)
+            rows = db.execute(
+                "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
+                "WHERE offer_search MATCH ?" + category_sql
+                + " ORDER BY bm25(offer_search, 9, 4, 7, 2, 0.8, 3), o.offer_id LIMIT ?",
+                (f'{field}: "{query}"', *category_args, candidate_limit),
+            )
+            candidates = _records(rows, source["revision"])
+            if len(fixed) > 1:
+                candidates = [row for row in candidates if title_has_name(row, fixed)]
+            if not candidates:
+                continue
+            if confirmed:
+                return None
+            confirmed = RecoveredOffers(query, _eligible(candidates, limit, diversify, accepts))
+    return confirmed if confirmed and confirmed.offers else None
