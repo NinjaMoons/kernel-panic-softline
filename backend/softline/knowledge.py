@@ -8,22 +8,62 @@ _DELIVERY_SOURCE = {
     "url": "https://store.softline.ru/delivery_info/",
     "revision": "store-policy:2026-11-26",
 }
+_ORDER_CONTACT = {"title": "Softline Store · вопросы по заказам", "url": "https://store.softline.ru/contacts/"}
 _DIGITAL = re.compile(
     r"(?:как|куда|на какую почту)\b.{0,55}\b(?:доставля\w*|присыла\w*|получ\w*|приход\w*|отправля\w*)"
     r".{0,40}\b(?:электронн\w*\s+(?:лицензи\w*|ключ\w*))",
     re.IGNORECASE,
 )
 _COST = re.compile(r"^(?:как (?:узнать|рассчитать)|где (?:посмотреть|узнать))\s+стоимость доставки\b", re.I)
+_AFTER_PAYMENT = re.compile(r"\bпосле\s+(?:(?:подтверждения|поступления|внесения)\s+)?(?:оплаты|покупки)(?:\s+заказа)?\b")
+_LICENSE_ITEM = r"(?:(?:электронн\w*|лицензионн\w*|серийн\w*)\s+)?(?:ключ\w*|код\w*|лицензи\w*)(?:\s+активации)?"
+_RECEIPT_ACTION = (
+    r"(?:получ\w*|найти|посмотр\w*|прид\w*|поступ\w*|приход\w*|пришл\w*|"
+    r"присыл\w*|высыла\w*|отправ\w*|достав\w*)"
+)
+_LICENSE_RECEIPT = re.compile(
+    rf"(?:как|куда|где|когда|на\s+какую\s+почту|через\s+сколько)"
+    rf"(?:\s+(?:можно|мне|я|смогу|будет))*\s+{_RECEIPT_ACTION}\s+{_LICENSE_ITEM}"
+    rf"|{_LICENSE_ITEM}\s+(?:куда|когда)\s+{_RECEIPT_ACTION}"
+)
+_LICENSE_ACTIVATION = re.compile(
+    rf"как\s+(?:(?:нужно|можно)\s+)?активировать\s+{_LICENSE_ITEM}"
+    rf"|{_LICENSE_ITEM}\s+активиру\w*(?:\s+автоматически)?"
+    rf"|активиру\w*\s+ли\s+{_LICENSE_ITEM}(?:\s+автоматически)?"
+)
+_ORDER_STATUS = re.compile(
+    r"\b(?:мо(?:й|я|ю|его|ей)|наш(?:а|у|его|ей)?|сво(?:й|ю|его))\s+(?:заказ\w*|платеж\w*|ключ\w*|лицензи\w*)"
+    r"|\b(?:заказ\w*|платеж\w*)\s*(?:(?:№|#|no\.?|номер\w*)\s*\w+|\s+[0-9]{3,})\b"
+    r"|\b(?:я|мы)\s+(?:уже\s+)?оплатил\w*\b"
+    r"|\b(?:ключ|код|лицензия)(?:\s+по\s+заказу)?\s+(?:до\s+сих\s+пор\s+)?не\s+(?:приш\w*|поступ\w*)\b"
+)
+_DELIVERY_ANSWER = (
+    "По правилам Softline Store электронную лицензию отправляют на почту, указанную в заказе. "
+    "Срок для конкретной позиции смотрите в её карточке."
+)
 
 
 def store_policy(message: str) -> dict | None:
     """Respond only to general policy questions. Offer-specific facts belong to the catalog."""
-    query = " ".join(message.split())
-    if _DIGITAL.search(query):
-        answer = (
-            "По правилам Softline Store электронную лицензию отправляют на почту, указанную в заказе. "
-            "Срок для конкретной позиции смотрите в её карточке."
-        )
+    query = " ".join(message.casefold().replace("ё", "е").split())
+    if _ORDER_STATUS.search(query):
+        return {
+            "answer": "Статус оплаты, доставки ключа или активации по этому заказу не подтверждён. "
+                      "По вопросу заказа обратитесь в Softline Store.",
+            "path": "C", "status": "unknown", "offers": [], "sources": [],
+            "documentation": [dict(_ORDER_CONTACT)],
+        }
+    if (payment := _AFTER_PAYMENT.search(query)) and re.search(rf"\b{_LICENSE_ITEM}\b", query):
+        question = " ".join((query[:payment.start()].rstrip(" ,") + " " + query[payment.end():]).split())
+        question = question.strip(" ,.!?")
+        if _LICENSE_ACTIVATION.fullmatch(question):
+            answer = _DELIVERY_ANSWER + " Для активации следуйте инструкции конкретного продукта."
+        elif _LICENSE_RECEIPT.fullmatch(question):
+            answer = _DELIVERY_ANSWER
+        else:
+            return None
+    elif _DIGITAL.search(query):
+        answer = _DELIVERY_ANSWER
     elif _COST.search(query):
         answer = "Стоимость физической доставки рассчитывается при оформлении заказа с учётом состава заказа и региона."
     else:
