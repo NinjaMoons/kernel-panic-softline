@@ -1,0 +1,332 @@
+"""Quote drafts and a local price-clarification queue for the contest profile."""
+
+from collections import defaultdict
+from contextlib import closing, contextmanager
+from decimal import Decimal
+from hashlib import sha256
+from hmac import compare_digest, digest as sign
+from html import escape
+import json
+from pathlib import Path
+import re
+from secrets import token_bytes
+import sqlite3
+from time import time
+from typing import Literal
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+from backend.access import Access
+from backend.domain import money
+from backend.store import now, rows
+
+
+PREFIX = "/api/softline/quote"
+PRICE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
+CURRENCY = {"RUR": "RUB", "RUB": "RUB", "USD": "USD", "EUR": "EUR", "CNY": "CNY"}
+UNKNOWN = {"", "-", "нет данных", "не указано", "другое или отсутствует", "unknown", "n/a"}
+STALE = "Каталог или условия изменились. Обновите предпросмотр и подтвердите заново."
+
+
+class Line(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    offer_id: str = Field(min_length=1, max_length=160)
+    quantity: int = Field(default=1, ge=1, le=10000, strict=True)
+
+
+class Selection(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    items: list[Line] = Field(min_length=1, max_length=12)
+    requirements: str | None = Field(default=None, max_length=1000)
+    customer: str | None = Field(default=None, max_length=160)
+    history: list[str] = Field(default_factory=list, max_length=8)
+
+
+class Confirmation(Selection):
+    request_id: UUID
+    confirmation: str = Field(pattern=r"^[0-9]{1,12}\.[a-f0-9]{64}$", max_length=77)
+    confirmed: Literal[True]
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: SecretStr = Field(max_length=4096)
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _known(value):
+    return isinstance(value, str) and value.strip().casefold() not in UNKNOWN
+
+
+def _attr(offer, *keys):
+    values = offer.get("attrs") or {}
+    return next((values[key].strip() for key in keys if _known(values.get(key))), None)
+
+
+def _source_url(value):
+    if isinstance(value, str):
+        try:
+            url = urlsplit(value)
+        except ValueError:
+            return None
+        if url.scheme in {"http", "https"} and url.hostname == "store.softline.ru" and not url.username:
+            return value
+    return None
+
+
+def _line(offer: dict, quantity: int) -> dict:
+    reported = str(offer.get("price") or "")
+    price = Decimal(reported) if PRICE.fullmatch(reported) else None
+    price = price if price and price > 0 else None
+    currency = CURRENCY.get(str(offer.get("currency") or "").strip().upper())
+    period = _attr(offer, "Срок действия", "Период лицензии")
+    unit = _attr(offer, "Единица измерения", "Единица лицензирования")
+    unresolved = []
+    if price is None:
+        unresolved.append("цена")
+    if not currency:
+        unresolved.append("валюта")
+    if not unit and quantity > 1:
+        unresolved.append("единица для выбранного количества")
+    line_total = price * quantity if price is not None and not unresolved else None
+    return {
+        "offer_id": offer["offer_id"], "name": offer["name"],
+        "vendor_code": offer.get("vendor_code"), "url": _source_url(offer.get("url")),
+        "family": offer.get("family") or offer.get("group_id"),
+        "version": offer.get("version") if _known(offer.get("version")) else None,
+        "license_type": _attr(offer, "Тип лицензии", "Модель лицензирования"),
+        "quantity": quantity, "unit": unit, "period": period,
+        "price": money(price) if price is not None else None, "currency": currency,
+        "amount": money(line_total) if line_total is not None else None,
+        "unresolved": unresolved,
+    }
+
+
+def _snapshot(catalog, body: Selection):
+    ids = [item.offer_id for item in body.items]
+    if len(set(ids)) != len(ids):
+        raise HTTPException(422, "Объедините повторяющиеся позиции в одну строку.")
+    if any(len(entry) > 500 for entry in body.history):
+        raise HTTPException(422, "Строка истории слишком длинная.")
+    revision = catalog.manifest()["revision"]
+    lines = []
+    subtotals = defaultdict(Decimal)
+    for item in body.items:
+        offer = catalog.get(item.offer_id)
+        if offer is None:
+            raise HTTPException(404, "Позиция каталога не найдена.")
+        if revision != offer["source_revision"]:
+            raise HTTPException(409, STALE)
+        line = _line(offer, item.quantity)
+        lines.append(line)
+        if line["amount"] is not None:
+            subtotals[line["currency"]] += Decimal(line["amount"])
+    if revision != catalog.manifest()["revision"]:
+        raise HTTPException(409, STALE)
+    pending = [
+        {"offer_id": line["offer_id"], "fields": line["unresolved"]}
+        for line in lines if line["unresolved"]
+    ]
+    return {
+        "catalog_revision": revision,
+        "lines": lines, "known_subtotals": {currency: money(total) for currency, total in subtotals.items()},
+        "total": None, "vat": None, "payment_terms": None, "delivery_terms": None,
+        "valid_until": None, "customer": body.customer,
+        "requirements": body.requirements, "history": body.history,
+        "status": "needs_manager" if pending else "draft_ready",
+        "manager_question": pending,
+    }
+
+
+def _signature(secret, owner, expires, snapshot):
+    return sign(secret, _json([owner, expires, snapshot]).encode(), "sha256").hex()
+
+
+@contextmanager
+def _db(path, *, write=False):
+    with closing(sqlite3.connect(path, timeout=5, isolation_level=None)) as connection:
+        connection.row_factory = sqlite3.Row
+        if write:
+            connection.execute("BEGIN IMMEDIATE")
+        with connection:
+            yield connection
+
+
+def _initialize(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _db(path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS softline_quote_requests (
+                id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                UNIQUE(owner, request_id)
+            );
+            CREATE INDEX IF NOT EXISTS softline_quote_manager
+                ON softline_quote_requests(status, created_at DESC);
+        """)
+
+
+def _public(row):
+    return {
+        **json.loads(row["payload"]),
+        "id": row["id"], "created_at": row["created_at"],
+        "document_url": f"{PREFIX}/requests/{row['id']}/document",
+    }
+
+
+def _draft(current):
+    def escaped(value):
+        return escape(str(value)) if value is not None else "Требует уточнения"
+
+    table = "".join(
+        "<tr>" + "".join(
+            f"<td>{escaped(value)}</td>" for value in (
+                line["vendor_code"] or line["offer_id"], line["name"], line["quantity"],
+                line["unit"], line["period"], line["price"], line["currency"], line["amount"],
+            )
+        ) + "</tr>" for line in current["lines"]
+    )
+    priced = "; ".join(
+        f"{escaped(amount)} {escaped(currency)}" for currency, amount in current["known_subtotals"].items()
+    ) or "Нет подтверждённых сумм"
+    return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Черновик коммерческого предложения</title>
+<style>body{{font:16px system-ui;max-width:960px;margin:2rem auto;padding:1rem}}
+table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid #bcc3ce;padding:.5rem;text-align:left}}</style>
+<h1>Черновик коммерческого предложения</h1>
+<p>Расчёт по снимку каталога. Для проверки менеджером. К оплате не предъявляется.</p>
+<p>Заказчик — {escaped(current['customer'])}<br>
+Дата — {escaped(current['created_at'][:10])}<br>Ревизия каталога — {escaped(current['catalog_revision'])}</p>
+<table><thead><tr><th>Артикул</th><th>Наименование</th><th>Количество</th><th>Единица</th>
+<th>Период</th><th>Цена</th><th>Валюта</th><th>Сумма</th></tr></thead><tbody>{table}</tbody></table>
+<p>Известная часть — {priced}.</p>
+<p>НДС, окончательный итог, условия оплаты, срок поставки и срок действия требуют уточнения.</p>
+</html>"""
+
+
+def mount_quote(app, catalog, db_path: Path, *, access: Access):
+    """Add only quote routes. The legacy commerce and automation routers remain independent."""
+    if not access.protected:
+        raise ValueError("Quote routes require protected access.")
+    path = Path(db_path)
+    _initialize(path)
+    secret = token_bytes(32)
+    router = APIRouter(prefix=PREFIX, dependencies=[Depends(access.check_origin)])
+
+    def owner(request: Request):
+        bound = access.client_owner(request)
+        if bound is None:
+            raise HTTPException(401, "Сначала откройте форму черновика.")
+        return bound
+
+    @router.get("/access")
+    def bootstrap(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return access.bootstrap(request, response)
+
+    @router.post("/preview")
+    def preview(body: Selection, request: Request, response: Response):
+        client = owner(request)
+        snapshot = _snapshot(catalog(), body)
+        expires = int(time()) + 900
+        token = _signature(secret, client, expires, snapshot)
+        response.headers["Cache-Control"] = "no-store"
+        return {**snapshot, "confirmation": f"{expires}.{token}"}
+
+    @router.post("/confirm")
+    def confirm(body: Confirmation, request: Request, response: Response):
+        client = owner(request)
+        response.headers["Cache-Control"] = "no-store"
+        request_id = str(body.request_id)
+        fingerprint = sha256(body.model_dump_json().encode()).hexdigest()
+        with _db(path, write=True) as db:
+            previous = db.execute(
+                "SELECT * FROM softline_quote_requests WHERE owner=? AND request_id=?", (client, request_id)
+            ).fetchone()
+            if previous is not None:
+                if previous["fingerprint"] != fingerprint:
+                    raise HTTPException(409, "Этот идентификатор уже использован другой заявкой.")
+                return _public(previous)
+            expires, token = body.confirmation.split(".", 1)
+            if int(expires) <= time():
+                raise HTTPException(409, "Время подтверждения истекло. Обновите предпросмотр.")
+            try:
+                snapshot = _snapshot(catalog(), body)
+            except HTTPException as error:
+                if error.status_code == 404:
+                    raise HTTPException(409, STALE) from error
+                raise
+            if not compare_digest(token, _signature(secret, client, int(expires), snapshot)):
+                raise HTTPException(409, STALE)
+            record = {
+                "id": str(uuid4()), "owner": client, "request_id": request_id,
+                "fingerprint": fingerprint, "status": snapshot["status"], "created_at": now(),
+                "payload": _json(snapshot),
+            }
+            db.execute("""
+                INSERT INTO softline_quote_requests
+                    (id, owner, request_id, fingerprint, status, created_at, payload)
+                VALUES (:id, :owner, :request_id, :fingerprint, :status, :created_at, :payload)
+            """, record)
+        return _public(record)
+
+    def owned(request_id, request):
+        with _db(path) as db:
+            row = db.execute(
+                "SELECT * FROM softline_quote_requests WHERE id=? AND owner=?",
+                (str(request_id), owner(request)),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Заявка не найдена.")
+        return _public(row)
+
+    @router.get("/requests/{request_id}")
+    def status(request_id: UUID, request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return owned(request_id, request)
+
+    @router.get("/requests/{request_id}/document")
+    def document(request_id: UUID, request: Request):
+        return Response(
+            _draft(owned(request_id, request)), media_type="text/html",
+            headers={
+                "Content-Disposition": 'attachment; filename="softline-quote-draft.html"',
+                "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+            },
+        )
+
+    @router.post("/manager/login")
+    def login(body: Login, request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return access.login(request, response, body.password.get_secret_value())
+
+    @router.post("/manager/logout")
+    def logout(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return access.logout(request, response)
+
+    @router.get("/manager/queue", dependencies=[Depends(access.require_manager)])
+    def queue(response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with _db(path) as db:
+            pending = rows(db, """
+                SELECT * FROM softline_quote_requests WHERE status='needs_manager'
+                ORDER BY created_at DESC, id LIMIT 50
+            """)
+        return [_public(row) for row in pending]
+
+    app.include_router(router)

@@ -1,0 +1,240 @@
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { api, ApiError, errorText } from '../api';
+import './softline.css';
+
+const prefix = '/api/softline/quote';
+
+type OfferRef = { offer_id: string; name: string; price?: string | number | null };
+type CartLine = OfferRef & { quantity: number };
+type QuoteLine = {
+  offer_id: string;
+  name: string;
+  url: string | null;
+  version: string | null;
+  period: string | null;
+  quantity: number;
+  unit: string | null;
+  amount: string | null;
+  currency: string | null;
+};
+type QuoteSelection = {
+  items: { offer_id: string; quantity: number }[];
+  requirements?: string;
+  history: string[];
+};
+type QuoteSnapshot = {
+  lines: QuoteLine[];
+  known_subtotals: Record<string, string>;
+  status: 'needs_manager' | 'draft_ready';
+  manager_question: { offer_id: string; fields: string[] }[];
+  catalog_revision: string;
+};
+type Pending = {
+  selected?: string;
+  preview: QuoteSnapshot;
+  payload: QuoteSelection & { confirmation: string; request_id: string; confirmed: true };
+};
+type RequestRecord = QuoteSnapshot & {
+  id: string;
+  document_url: string;
+  requirements?: string;
+  history: string[];
+};
+type Access = { manager_authenticated: boolean };
+
+function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot }) {
+  const sums = Object.entries(snapshot.known_subtotals);
+  return <>
+    <ul>{snapshot.lines.map(line => <li key={line.offer_id}>
+      {line.url ? <a href={line.url} target="_blank" rel="noreferrer">{line.name}</a> : line.name}
+      {line.version && ` · ${line.version}`}
+      {' · '}{line.quantity}{line.unit && ` ${line.unit}`}{line.period && ` · ${line.period}`}
+      {' · '}{line.amount ? `${line.amount} ${line.currency}` : 'Сумма требует уточнения'}
+    </li>)}</ul>
+    <p>Известная часть — {sums.length
+      ? sums.map(([currency, amount]) => `${amount} ${currency}`).join(' · ')
+      : 'сумм пока нет'}.</p>
+    <p>Итог, НДС, оплата и сроки требуют проверки.</p>
+    {snapshot.manager_question.length > 0 && <ul aria-label="Что уточнить">
+      {snapshot.manager_question.map(item => <li key={item.offer_id}>
+        {snapshot.lines.find(line => line.offer_id === item.offer_id)?.name ?? item.offer_id} — {item.fields.join(', ')}
+      </li>)}
+    </ul>}
+    <details><summary>Ревизия каталога</summary><p>{snapshot.catalog_revision}</p></details>
+  </>;
+}
+
+export function QuoteActions({ offer, history = [], enabled = true }: {
+  offer?: OfferRef | null;
+  history?: string[];
+  enabled?: boolean;
+}) {
+  const [available, setAvailable] = useState(false);
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [prepared, setPending] = useState<Pending>();
+  const [record, setRecord] = useState<RequestRecord>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const selected = offer?.offer_id;
+  const pending = prepared?.selected === selected ? prepared : undefined;
+
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    api<Access>(prefix + '/access').then(
+      () => { if (alive) setAvailable(true); },
+      () => { if (alive) setAvailable(false); },
+    );
+    return () => { alive = false; };
+  }, [enabled]);
+
+  function updateCart(next: CartLine[]) {
+    setCart(next);
+    setPending(undefined);
+    setRecord(undefined);
+    setError('');
+  }
+
+  async function prepare() {
+    if (busy) return;
+    const visibleItems = offer && !cart.some(item => item.offer_id === offer.offer_id)
+      ? [...cart, { ...offer, quantity: 1 }]
+      : cart;
+    if (!visibleItems.length) return;
+    updateCart(visibleItems);
+    const selection = {
+      items: visibleItems.map(({ offer_id, quantity }) => ({ offer_id, quantity })),
+      requirements: history.at(-1)?.slice(0, 1000),
+      history: history.slice(-8).map(line => line.slice(0, 500)),
+    };
+    setBusy(true);
+    try {
+      const preview = await api<QuoteSnapshot & { confirmation: string }>(prefix + '/preview', selection);
+      setPending({
+        selected,
+        preview,
+        payload: { ...selection, confirmed: true, confirmation: preview.confirmation, request_id: crypto.randomUUID() },
+      });
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirm() {
+    if (!pending || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      setRecord(await api<RequestRecord>(prefix + '/confirm', pending.payload));
+      setPending(undefined);
+    } catch (problem) {
+      if (problem instanceof ApiError && problem.status === 409) setPending(undefined);
+      setError(errorText(problem));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!enabled || !available || (!offer && cart.length === 0)) return null;
+  const selectedInCart = cart.some(item => item.offer_id === selected);
+  const simpleMissingPrice = offer && !cart.length && !(Number(offer.price) > 0);
+  return <section aria-label="Черновик и уточнение цены" className="sl-selection">
+    {cart.length > 0 && <details>
+      <summary>Позиции черновика ({cart.length})</summary>
+      <ul>{cart.map(item => <li key={item.offer_id}>
+        <label>{item.name} · Количество <input type="number" min={1} max={10000}
+          value={item.quantity} disabled={busy} onChange={event => {
+            const quantity = Number(event.currentTarget.value);
+            if (Number.isInteger(quantity) && quantity >= 1 && quantity <= 10000) {
+              updateCart(cart.map(entry => entry.offer_id === item.offer_id ? { ...entry, quantity } : entry));
+            }
+          }} /></label>
+        <button type="button" className="secondary" disabled={busy}
+          onClick={() => updateCart(cart.filter(entry => entry.offer_id !== item.offer_id))}>Убрать</button>
+      </li>)}</ul>
+    </details>}
+    <div className="sl-offer-actions">
+      {offer && cart.length < 12 && !selectedInCart && <button type="button" className="secondary"
+        disabled={busy} onClick={() => updateCart([...cart, { ...offer, quantity: 1 }])}>Добавить к подбору</button>}
+      {!pending && !record && <button type="button" disabled={busy || (cart.length >= 12 && !!offer && !selectedInCart)}
+        onClick={() => void prepare()}>{simpleMissingPrice ? 'Уточнить цену' : 'Предпросмотр КП'}</button>}
+    </div>
+    {pending && <>
+      <h3>Проверьте выбранные позиции</h3>
+      <QuoteDetails snapshot={pending.preview} />
+      <button type="button" disabled={busy} onClick={() => void confirm()}>
+        {pending.preview.status === 'needs_manager' ? 'Подтвердить заявку менеджеру' : 'Подтвердить черновик'}
+      </button>
+    </>}
+    {record && <>
+      <p role="status">{record.status === 'needs_manager'
+        ? 'Заявка добавлена в локальную очередь. Продолжайте консультацию.'
+        : 'Черновик КП сохранён.'}</p>
+      <a href={record.document_url} download>Скачать черновик КП</a>
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </section>;
+}
+
+export function QuoteManager() {
+  const [authenticated, setAuthenticated] = useState(false);
+  const [password, setPassword] = useState('');
+  const [queue, setQueue] = useState<RequestRecord[]>([]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function refresh() {
+    try {
+      setQueue(await api<RequestRecord[]>(prefix + '/manager/queue'));
+      setAuthenticated(true);
+    } catch (problem) {
+      if (problem instanceof ApiError && problem.status === 401) setAuthenticated(false);
+      else setError(errorText(problem));
+    }
+  }
+
+  useEffect(() => { void refresh(); }, []);
+
+  async function login(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      await api<Access>(prefix + '/manager/login', { password });
+      await refresh();
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setPassword('');
+      setBusy(false);
+    }
+  }
+
+  return <main className="sl-page">
+    <header className="sl-heading"><div>
+      <h1>Уточнения для менеджера</h1>
+      <p>Заявки из локальной консультации по каталогу</p>
+    </div></header>
+    <section aria-label="Очередь уточнений" className="panel pad">
+      {error && <p role="alert">{error}</p>}
+      {authenticated ? <>
+        <button type="button" className="secondary" onClick={() => void refresh()}>Обновить очередь</button>
+        {queue.length === 0 && <p>Заявок пока нет.</p>}
+        {queue.map(item => <details key={item.id}>
+          <summary>{item.lines[0]?.name} · требуется уточнение</summary>
+          <QuoteDetails snapshot={item} />
+          {item.requirements && <p>Запрос клиента — {item.requirements}</p>}
+          {!!item.history.length && <ul aria-label="История запроса">{item.history.map((entry, i) =>
+            <li key={i}>{entry}</li>)}</ul>}
+        </details>)}
+      </> : <form onSubmit={login}>
+        <label>Пароль менеджера <input autoComplete="current-password" type="password"
+          required value={password} onChange={event => setPassword(event.target.value)} /></label>
+        <button type="submit" disabled={busy}>Войти</button>
+      </form>}
+    </section>
+  </main>;
+}
