@@ -46,7 +46,7 @@ def _continuation_state(raw):
         return None
     if state["clarification"] not in {
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
-        "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "cal_scope",
+        "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "cal_scope", "purchase_term",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)

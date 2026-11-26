@@ -13,7 +13,7 @@ from . import backup_scope, discovery_goals, file_history, license_devices, phot
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
 from .knowledge import store_policy
-from .license_facts import license_lifecycle, lifecycle_intent, renewal_expiry
+from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, renewal_expiry
 from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
 from .references import PLATFORM, SKU_REFERENCE
@@ -813,6 +813,12 @@ def _answer_question(
     message: str, state: dict[str, Any], offer: Offer, *, exact_field: str | None = None,
 ) -> dict[str, Any]:
     text = _clean(message)
+    term = purchase_term(text)
+    if term.ambiguous or (term.duration and not _confirmed_purchase_term(offer, term.duration)):
+        follow_up = {**state, "clarification": "purchase_term", "requirements": text,
+                     "candidate_ids": [], "selected_offer_id": None}
+        return _result("В каталоге не подтверждена цена выбранной позиции для запрошенного срока лицензии. "
+                       "Уточните срок или артикул.", follow_up, "C", "clarify" if term.ambiguous else "unknown")
     if entitlements := _catalog_entitlement_questions(text):
         return _unconfirmed_catalog_entitlements(state, entitlements)
     if exact_field:
@@ -1088,6 +1094,10 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[],
                  device_count=None, device_personal=False)
     normalized = _clean(requirements)
+    term = purchase_term(normalized)
+    if term.ambiguous:
+        state["clarification"] = "purchase_term"
+        return _result("Уточните один срок для покупки лицензии.", state, "B", "clarify")
     if file_history.separate_goals(normalized):
         state["clarification"] = "goal"
         return _result("Что подобрать сначала: защиту почты или резервное копирование файлов?", state, "B", "clarify")
@@ -1128,7 +1138,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     if _unclear_count(normalized):
         state["clarification"] = "scope"
         return _result(COUNT_QUESTION, state, "B", "clarify")
-    search_text, requested_license = _license_request(normalized)
+    search_text, requested_license = _license_request(term.lookup_text)
     if state["device_personal"]:
         search_text = license_devices.DEVICE_PURPOSE.sub(" ", search_text)
     if requested_license == "ambiguous":
@@ -1213,6 +1223,8 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
 
     def eligible(row: Offer) -> bool:
         nonlocal needs_budget_evidence
+        if term.duration and not _confirmed_purchase_term(row, term.duration):
+            return False
         if devices and (
             not ANTIVIRUS.search(_clean(row["name"]))
             or not license_devices.supports_devices(row, devices, private_buyer=state["device_personal"])
@@ -1428,6 +1440,11 @@ def _within_budget(row: Offer, budget: re.Match, count: str | None) -> bool:
         return False
 
 
+def _confirmed_purchase_term(row: Offer, duration: int | str) -> bool:
+    return bool(_source_url(row.get("url")) and (row.get("source_revision") or row.get("revision"))
+                and confirms_license_duration(row, duration))
+
+
 def _package_within_budget(row: Offer, budget: re.Match, devices: int) -> bool | None:
     if not license_devices.confirms_fixed_purchase_unit(row, devices):
         return None
@@ -1554,6 +1571,9 @@ def _select_windows_cal(catalog: SearchCatalog, text: str, year: int, scope: str
     query = f"windows server {year} cal"
     state = _state({"path": "A", "query": query, "requirements": text,
                     "clarification": "cal_scope", "cal_year": year})
+    term = purchase_term(text)
+    if term.ambiguous:
+        return _result("Уточните один срок лицензии Windows Server CAL.", state, "A", "clarify")
     if scope == "ambiguous":
         return _result("Уточните один тип Windows Server CAL: на пользователя или на устройство.",
                        state, "A", "clarify")
@@ -1568,6 +1588,7 @@ def _select_windows_cal(catalog: SearchCatalog, text: str, year: int, scope: str
         and all(_supports_platform(row, platform) for platform in platforms)
         and (not DOMESTIC.search(text) or _domestic(row))
         and (not budget or _within_budget(row, budget, None))
+        and (not term.duration or _confirmed_purchase_term(row, term.duration))
     ))
     available = [row for row in rows if row.get("available") is True]
     if available:
@@ -1650,6 +1671,12 @@ def _consult_single(
             "В каталоге подходящая услуга пока не подтверждена. Уточните продукт и желаемый уровень поддержки.",
             state, "A", "unknown",
         )
+    if not selected_offer_id and current["clarification"] == "purchase_term" and current["requirements"]:
+        correction = purchase_term("Нужна лицензия " + text)
+        if correction.duration and _words(correction.lookup_text) == "нужна лицензия":
+            previous = purchase_term(current["requirements"])
+            if previous.duration:
+                return _consult_single(catalog, previous.lookup_text.rstrip(" .!?") + " " + text)
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
@@ -1741,7 +1768,12 @@ def _consult_single(
             return _select_windows_cal(catalog, text, year, scope)
         if current.get("cal_year") and (scope := requested_cal_scope(text, follow_up=True)):
             return _select_windows_cal(catalog, text, current["cal_year"], scope)
-    search_text, requested_license = _license_request(text)
+    term = purchase_term(text)
+    if term.ambiguous:
+        current.update(clarification="purchase_term", candidate_ids=[], selected_offer_id=None)
+        return _result("Уточните один срок для покупки лицензии.", current,
+                       "C" if exact_selection else "A", "clarify")
+    search_text, requested_license = _license_request(term.lookup_text)
     query = _query(search_text, named_product=True)
     if product_hint and _clean(product_hint) in text:
         query = _clean(product_hint)
@@ -1847,7 +1879,7 @@ def _consult_single(
         if len(names) == 1:
             name = names[0]
         if name and (strict_name or name != query):
-            anchored_rows = catalog.search(name, limit=32 if requested_license or exclude_cal else MAX_CANDIDATES,
+            anchored_rows = catalog.search(name, limit=32 if requested_license or exclude_cal or term.duration else MAX_CANDIDATES,
                                            accepts=lambda row: _exact_catalog_title(row, name) if strict_name else title_has_name(row, name.split()))
             if anchored_rows:
                 query = name
@@ -1876,7 +1908,7 @@ def _consult_single(
         return _result(COUNT_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
     if requested_license == "ambiguous":
         return _result(LICENSE_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
-    lookup_limit = 32 if exclude_cal or requested_license else MAX_CANDIDATES
+    lookup_limit = 32 if exclude_cal or requested_license or term.duration else MAX_CANDIDATES
     if devices and query and not strict_item and not rejected_name:
         rows = catalog.search(
             query, limit=lookup_limit,
@@ -1953,6 +1985,12 @@ def _consult_single(
     if budget:
         quantity_for_budget = count[1] if count else str(devices) if devices else None
         rows = [row for row in rows if _within_budget(row, budget, quantity_for_budget)]
+    if term.duration:
+        rows = [row for row in rows if _confirmed_purchase_term(row, term.duration)]
+        if not rows:
+            unresolved = _state({"query": remembered_query, "requirements": text, "clarification": "purchase_term"})
+            return _result("Подходящая запись каталога с запрошенным сроком лицензии не подтверждена. "
+                           "Уточните артикул или допустимый срок.", unresolved, "C" if fact_question else "A", "unknown")
     if exclude_cal:
         rows = [row for row in rows if not CLIENT_LICENSE.search(_clean(row["name"]))]
     if not strict_item and (cal_year := _windows_cal_year(text)):

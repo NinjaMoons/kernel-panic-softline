@@ -5,6 +5,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
+from .references import SKU_REFERENCE
+from .scientific import Duration, requested_license_duration
+
 
 @dataclass(frozen=True)
 class LicenseEvidence:
@@ -26,6 +29,13 @@ class RenewalExpiryEvidence:
     kind: Literal["expired", "active", "unknown"]
     locator: str | None = None
     value: str | None = None
+
+
+@dataclass(frozen=True)
+class PurchaseTerm:
+    duration: Duration | None
+    lookup_text: str
+    ambiguous: bool = False
 
 
 _ATTR_KEY = "Тип лицензии"
@@ -74,6 +84,53 @@ _NEGATED = re.compile(
 )
 
 _LICENSE_NOUN = r"(?:лицензи\w*|подписк\w*)"
+_TERM_COUNT = r"(?:\d{1,3}|один|одна|два|две|три|четыре|пять)"
+_TERM_UNIT = r"(?:год(?:а|ов)?|лет|мес(?:яц(?:а|ев)?)?)"
+_TERM_RANGE = rf"{_TERM_COUNT}(?:\s*[-–—]\s*|\s+(?:до|или|либо)\s+)"
+_TERM_VALUE = rf"(?:(?:{_TERM_RANGE})?{_TERM_COUNT}\s+{_TERM_UNIT}|полгода|год|месяц|бессрочно)"
+_TERM_ESTIMATE = r"(?:от|до|около|примерно|(?:не\s+)?(?:более|менее|меньше|больше))(?:\s+чем)?"
+_PURCHASE_TERM = re.compile(
+    rf"\b(?:(?:сроком\s+)?на(?:\s+срок)?\s+|сроком\s+)"
+    rf"(?:(?P<approx>{_TERM_ESTIMATE})\s+)?(?P<value>{_TERM_VALUE})\b"
+    rf"|\b(?P<unbounded>{_TERM_ESTIMATE}\s+{_TERM_VALUE})\b"
+    rf"|\b(?P<adjective>(?:бессрочн|годов|месячн|полугодов)(?:ая|ую|ой))\b"
+    rf"(?=\s+{_LICENSE_NOUN}\b)|\b(?P<perpetual>бессрочно)\b",
+    re.IGNORECASE,
+)
+_TERM_CLAUSE_BOUNDARY = re.compile(r"[!?;\n]|(?<!мес)\.(?=\s|$)", re.IGNORECASE)
+_TERM_NEGATION = re.compile(r"\b(?:не|без)(?:\s+(?:нуж\w*|хочу|надо))?\s*$", re.IGNORECASE)
+_TERM_APPROX_PREFIX = re.compile(rf"\b{_TERM_ESTIMATE}\s+$", re.IGNORECASE)
+_TERM_ALTERNATIVE = re.compile(
+    rf"\s*(?:(?:или|либо|до|и)\s+|[-–—]\s*)(?:на\s+)?{_TERM_VALUE}\b", re.IGNORECASE,
+)
+_TERM_DENIED_SUFFIX = re.compile(r"\s*,?\s*не\s+(?:нуж\w*|подход\w*|рассматрива\w*)\b", re.IGNORECASE)
+_TERM_BUYING = re.compile(
+    r"\b(?:нуж(?:ен|на|но|ны)|надо|требу\w*|хоч\w*|ищу|подбер\w*|подбир\w*|подобр\w*|"
+    r"предлож\w*|куп(?:ить|лю|им|ите)|приобрес\w*|оформ(?:ить|лю|им|ите)|закаж\w*|продлит\w*|продлени\w*|"
+    r"цен\w*|стоимост\w*|стоит\w*|(?:можно|хочу)\s+(?:ли\s+)?взять)\b",
+    re.IGNORECASE,
+)
+_TERM_DENIED_BUYING = re.compile(
+    r"\bне\s+(?:нуж\w*|надо|хоч\w*|буду|покупа\w*|подбира\w*)\b", re.IGNORECASE,
+)
+_TERM_EXISTING = re.compile(r"\bу\s+(?:меня|нас)\s+(?:(?:уже|еще)\s+)?(?:есть\s+)?", re.IGNORECASE)
+_TERM_SUBJECT = re.compile(rf"\b{_LICENSE_NOUN}\b", re.IGNORECASE)
+_TERM_NAMED_PRODUCT = re.compile(r"\b[a-z][a-z0-9.-]+\s+(?:[a-z][a-z0-9.-]+|\d{1,2})\b", re.IGNORECASE)
+_TERM_FACT_QUESTION = re.compile(
+    r"\b(?:како(?:й|в|ва|во)\s+(?:указанн\w*\s+)?(?:срок|период|длительность)|"
+    r"на\s+какой\s+срок|сколько\s+(?:времени\s+)?(?:действ\w*|остал\w*)|"
+    r"действует|истекает|истекл?а?|заканчивается|дат\w*\s+(?:окончан\w*|истечен\w*))\b",
+    re.IGNORECASE,
+)
+_TERM_OTHER_SUBJECT = re.compile(
+    r"\b(?:демо\w*|пробн\w*|гаранти\w*|техподдерж\w*|поддержк\w*|"
+    r"обновлен\w*|акци\w*|скидк\w*|достав\w*|поставк\w*|рассрочк\w*|оплат\w*)\b",
+    re.IGNORECASE,
+)
+_TERM_OTHER_SUFFIX = re.compile(
+    r"\s+(?:назад|(?:гаранти|техподдерж|поддержк|обновлен|достав|поставк|рассрочк)\w*)\b",
+    re.IGNORECASE,
+)
 _RENEWAL_VERB = r"\b(?:продлени\w*|продлит(?:ь|е)|продлева\w*)\b"
 _RENEWAL_MENTION = (
     _RENEWAL_VERB + r"(?!\s+(?:техподдерж\w*|техническ\w*\s+поддерж\w*))"
@@ -142,6 +199,49 @@ _ROW_STATUS = {
 
 def _fold(text: str) -> str:
     return " ".join(text.casefold().replace("ё", "е").split())
+
+
+def purchase_term(text: str) -> PurchaseTerm:
+    """Extract an attributable acquisition term and leave all other query text intact."""
+    choices = []
+    start = 0
+    for clause in _TERM_CLAUSE_BOUNDARY.split(text):
+        for match in _PURCHASE_TERM.finditer(clause):
+            before, after = clause[:match.start()], clause[match.end():]
+            if not _TERM_BUYING.search(clause) or _TERM_FACT_QUESTION.search(clause):
+                continue
+            if not (_TERM_SUBJECT.search(clause) or SKU_REFERENCE.search(_fold(clause))
+                    or _TERM_NAMED_PRODUCT.search(before)):
+                continue
+            if (existing := _TERM_EXISTING.search(before)) and not _TERM_BUYING.search(before, existing.end()):
+                continue
+            license_end = max((m.end() for m in _TERM_SUBJECT.finditer(before)), default=0)
+            other_end = max((m.end() for m in _TERM_OTHER_SUBJECT.finditer(before)), default=0)
+            if other_end > license_end or _TERM_OTHER_SUFFIX.match(after):
+                continue
+            if (match["approx"] or match["unbounded"] or _TERM_NEGATION.search(before)
+                    or _TERM_APPROX_PREFIX.search(before) or _TERM_ALTERNATIVE.match(after)
+                    or _TERM_DENIED_BUYING.search(before) or _TERM_DENIED_SUFFIX.match(after)):
+                return PurchaseTerm(None, text, ambiguous=True)
+            value = match["value"] or match["adjective"] or match["perpetual"]
+            duration = requested_license_duration(value)
+            if duration is None:
+                return PurchaseTerm(None, text, ambiguous=True)
+            end = start + match.end()
+            if _fold(value).endswith(" мес") and re.match(r"\.\s+\w", text[end:]):
+                end += 1
+            choices.append((duration, start + match.start(), end))
+        start += len(clause) + 1
+    if not choices:
+        return PurchaseTerm(None, text)
+    if len(choices) > 1:
+        return PurchaseTerm(None, text, ambiguous=True)
+    duration, first, last = choices[0]
+    before, after = text[:first].rstrip(), text[last:].lstrip()
+    if before.endswith(",") and after[:1] in {",", ".", "!", "?", ";"}:
+        before = before[:-1].rstrip()
+    separator = " " if before and after and after[0] not in ".,!?:;" else ""
+    return PurchaseTerm(duration, before + separator + after)
 
 
 def _requested_expiry(text: str) -> Literal["expired", "active", "conflict"] | None:
