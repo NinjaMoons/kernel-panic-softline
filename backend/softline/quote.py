@@ -132,7 +132,7 @@ def _line(offer: dict, quantity: int) -> dict:
         or (bound["maximum"] is not None and quantity > bound["maximum"])
     ))
     if available is False:
-        unresolved.append("availability")
+        unresolved.append("доступность позиции")
     if unresolved:
         price = None
     else:

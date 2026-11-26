@@ -42,7 +42,7 @@ def _withheld(snapshot):
     assert snapshot["known_subtotals"] == {}
     assert line["available"] is False
     assert line["price"] is None and line["amount"] is None
-    assert snapshot["manager_question"] == [{"offer_id": "A", "fields": ["availability"]}]
+    assert snapshot["manager_question"] == [{"offer_id": "A", "fields": ["доступность позиции"]}]
 
 
 @pytest.mark.parametrize(("start", "flipped", "priced_first"), [
@@ -109,7 +109,7 @@ def test_mixed_draft_keeps_only_confirmed_amounts_for_missing_or_unknown_availab
         assert lines["UNK"]["amount"] == "1.00"
         assert preview["status"] == "needs_manager"
         assert preview["known_subtotals"] == {"EUR": "15.20", "RUB": "6.00"}
-        assert preview["manager_question"] == [{"offer_id": "OUT", "fields": ["availability"]}]
+        assert preview["manager_question"] == [{"offer_id": "OUT", "fields": ["доступность позиции"]}]
         request = {
             **selection, "request_id": str(uuid4()), "confirmed": True,
             "confirmation": preview["confirmation"],
@@ -148,7 +148,7 @@ def test_same_revision_true_to_false_requires_fresh_confirmation(tmp_path, avail
         assert blocked["known_subtotals"] == {}
         assert blocked["lines"][0]["available"] is False
         assert blocked["lines"][0]["price"] is None and blocked["lines"][0]["amount"] is None
-        assert blocked["manager_question"] == [{"offer_id": "A", "fields": ["availability"]}]
+        assert blocked["manager_question"] == [{"offer_id": "A", "fields": ["доступность позиции"]}]
         request["confirmation"] = blocked["confirmation"]
         created = client.post(PREFIX + "/confirm", json=request).raise_for_status().json()
         assert created["status"] == "needs_manager" and created["known_subtotals"] == {}
