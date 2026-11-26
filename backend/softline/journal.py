@@ -60,11 +60,20 @@ CREATE TABLE IF NOT EXISTS softline_journal (
 );
 CREATE INDEX IF NOT EXISTS softline_journal_age ON softline_journal(created_at);
 CREATE INDEX IF NOT EXISTS softline_journal_session ON softline_journal(owner_hash, session_id, number);
+CREATE TABLE IF NOT EXISTS softline_journal_erased (
+    scope_digest TEXT PRIMARY KEY,
+    erased_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS softline_journal_erased_age ON softline_journal_erased(erased_at);
 """
 
 
 class JournalConflict(ValueError):
     """A request identifier was already used with a different visible event."""
+
+
+class JournalSessionErased(JournalConflict):
+    """The owner cleared this session while it was still usable."""
 
 
 def _json(value):
@@ -184,6 +193,10 @@ def _scope(owner, session_id):
     return digest("softline-journal:" + owner), str(UUID(str(session_id)))
 
 
+def _erased_scope(owner_hash, session_id):
+    return digest(f"softline-journal-erased:{owner_hash}:{session_id}")
+
+
 def _public(row):
     return {
         "event_id": row["event_id"], "session_id": row["session_id"], "request_id": row["request_id"],
@@ -234,6 +247,7 @@ class ConsultationJournal:
         return (datetime.fromisoformat(timestamp) - self.retention).isoformat()
 
     def _purge(self, db, cutoff):
+        db.execute("DELETE FROM softline_journal_erased WHERE erased_at < ?", (cutoff,))
         expired = db.execute("DELETE FROM softline_journal WHERE created_at < ?", (cutoff,)).rowcount
         overflow = db.execute("""
             DELETE FROM softline_journal WHERE number IN (
@@ -255,6 +269,12 @@ class ConsultationJournal:
         timestamp = self.clock()
         cutoff = self._cutoff(timestamp)
         with self._db(write=True) as db:
+            erased = db.execute(
+                "SELECT 1 FROM softline_journal_erased WHERE scope_digest = ? AND erased_at >= ?",
+                (_erased_scope(owner_hash, session_id), cutoff),
+            ).fetchone()
+            if erased:
+                raise JournalSessionErased("Journal session was erased")
             existing = db.execute("""
                 SELECT * FROM softline_journal
                 WHERE owner_hash = ? AND session_id = ? AND request_id = ? AND created_at >= ?
@@ -289,7 +309,17 @@ class ConsultationJournal:
 
     def erase_session(self, owner, session_id):
         owner_hash, session_id = _scope(owner, session_id)
+        scope = _erased_scope(owner_hash, session_id)
+        timestamp = self.clock()
         with self._db(write=True) as db:
+            db.execute("DELETE FROM softline_journal_erased WHERE erased_at < ?", (self._cutoff(timestamp),))
+            saved = db.execute(
+                "SELECT 1 FROM softline_journal_erased WHERE scope_digest = ?", (scope,),
+            ).fetchone()
+            if not saved:
+                if db.execute("SELECT COUNT(*) FROM softline_journal_erased").fetchone()[0] >= self.max_entries:
+                    raise sqlite3.OperationalError("Journal erase markers are at capacity")
+                db.execute("INSERT INTO softline_journal_erased VALUES (?, ?)", (scope, timestamp))
             return db.execute(
                 "DELETE FROM softline_journal WHERE owner_hash = ? AND session_id = ?",
                 (owner_hash, session_id),

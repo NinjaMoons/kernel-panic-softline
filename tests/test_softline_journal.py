@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -125,3 +126,31 @@ def test_concurrent_replay_inserts_one_event(tmp_path):
         ))
     assert len({row["event_id"] for row in events}) == 1
     assert journal.events(OWNER, session_id) == events[:1]
+
+
+def test_erased_session_is_fenced_on_restart_and_can_expire(tmp_path):
+    current = datetime(2026, 11, 26, tzinfo=timezone.utc)
+    path = tmp_path / "journal.sqlite3"
+    session_id, request_id = uuid4(), uuid4()
+    journal = ConsultationJournal(path, retention_days=1, max_entries=1, clock=lambda: current.isoformat())
+
+    # No event has finished yet. The first delayed write must still be fenced.
+    assert journal.erase_session(OWNER, session_id) == 0
+    reopened = ConsultationJournal(path, retention_days=1, max_entries=1, clock=lambda: current.isoformat())
+    assert reopened.erase_session(OWNER, session_id) == 0
+    with pytest.raises(JournalConflict, match="was erased"):
+        reopened.record(OWNER, session_id, request_id, "Задержанная запись")
+    assert reopened.events(OWNER, session_id) == []
+
+    unaffected = reopened.record(OTHER, session_id, request_id, "Чужая сессия")
+    with pytest.raises(sqlite3.OperationalError, match="at capacity"):
+        reopened.erase_session(OTHER, session_id)
+    assert reopened.events(OTHER, session_id) == [unaffected]
+    with pytest.raises(JournalConflict, match="was erased"):
+        reopened.record(OWNER, session_id, uuid4(), "Повтор после переполнения")
+
+    current += timedelta(days=2)
+    assert reopened.purge() == 1
+    assert reopened.erase_session(OTHER, session_id) == 0
+    later = reopened.record(OWNER, session_id, request_id, "Запись после истечения метки")
+    assert reopened.events(OWNER, session_id) == [later]

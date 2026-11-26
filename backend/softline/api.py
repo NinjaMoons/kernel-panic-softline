@@ -17,7 +17,7 @@ from backend.metrics import elapsed_ms
 
 from .consultation import _state, consult
 from .index import Catalog
-from .journal import ConsultationJournal, JournalConflict
+from .journal import ConsultationJournal, JournalConflict, JournalSessionErased
 from .planning import local_planner
 from .snapshots import SnapshotError, current_snapshot
 
@@ -64,13 +64,10 @@ def contest_profile(root: Path):
     hosts.extend(host.strip() for host in os.getenv("IK5_SOFTLINE_HOSTS", "").split(",") if host.strip())
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     planner = local_planner()
-    hint_lookup = None
+    published_hints = None
     if hint_path := os.getenv("IK5_SOFTLINE_QUESTION_HINTS_FILE"):
-        from .enrichment_lookup import QuestionLookup
-        try:
-            hint_lookup = QuestionLookup.from_path(hint_path)
-        except (OSError, ValueError):
-            pass
+        from .enrichment_lookup import PublishedQuestionHints
+        published_hints = PublishedQuestionHints(hint_path)
     quote_enabled = os.getenv("IK5_SOFTLINE_QUOTE", "0") == "1"
     journal_enabled = os.getenv("IK5_SOFTLINE_JOURNAL", "0") == "1"
     knowledge_enabled = os.getenv("IK5_SOFTLINE_KNOWLEDGE", "0") == "1"
@@ -163,8 +160,9 @@ def contest_profile(root: Path):
                     "knowledge": knowledge_enabled}
         if memory_enabled:
             features["session_memory"] = True
-        if hint_path:
-            features["question_hints"] = hint_lookup is not None
+        if published_hints is not None:
+            hint_lookup = published_hints.get()
+            features["question_hints"] = hint_lookup is not None and hint_lookup.catalog_revision == manifest["revision"]
         return {"status": "ok", "profile": "softline", "catalog": manifest, "features": features}
 
     @app.get("/api/softline/search")
@@ -190,6 +188,7 @@ def contest_profile(root: Path):
             else:
                 measured = TimedCatalog(catalog())
                 result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
+                hint_lookup = published_hints.get() if published_hints is not None else None
                 if hint_lookup and (enriched := hint_lookup.answer(measured, body.message, result)):
                     result, used_hint = enriched, True
                 if planner is not None:
@@ -219,6 +218,8 @@ def contest_profile(root: Path):
                 outcome = "manager_request" if knowledge_lookup and result["status"] == "unknown" else None
                 event = journal.record(*event_scope, body.message, result, outcome=outcome)
                 result["journal"] = {"status": "saved", "event_id": event["event_id"]}
+            except JournalSessionErased:
+                raise HTTPException(409, "История диалога удалена. Начните новый диалог.")
             except JournalConflict:
                 raise HTTPException(409, "Этот идентификатор уже относится к другой реплике.")
             except sqlite3.Error:

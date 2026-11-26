@@ -1,6 +1,8 @@
 """Use accepted, snapshot-pinned question hints to resolve supported catalog fields."""
 
 import re
+from stat import S_ISREG
+from threading import Lock
 import unicodedata
 from pathlib import Path
 
@@ -29,6 +31,7 @@ def _phrase(value: str) -> str:
 
 class QuestionLookup:
     def __init__(self, batch: HintBatch):
+        self.catalog_revision = batch.catalog_revision
         self._queries = {}
         for hint in batch.hints:
             if hint.validation != "accepted" or len(hint.evidence) != 1:
@@ -88,3 +91,35 @@ class QuestionLookup:
             "status": "answered",
             "state": {**baseline["state"], "selected_offer_id": None, "candidate_ids": []},
         }
+
+
+class PublishedQuestionHints:
+    """Read an atomically published bounded package once per file version."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = Lock()
+        self._identity = None
+        self._lookup = None
+
+    def _signature(self):
+        info = self.path.stat()
+        if not S_ISREG(info.st_mode):
+            raise OSError("Question hint package is not a regular file")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def get(self) -> QuestionLookup | None:
+        with self._lock:
+            try:
+                identity = self._signature()
+                if identity != self._identity:
+                    try:
+                        lookup = QuestionLookup.from_path(self.path)
+                    except ValueError:
+                        lookup = None
+                    if self._signature() != identity:
+                        return None
+                    self._identity, self._lookup = identity, lookup
+            except OSError:
+                return None
+            return self._lookup
