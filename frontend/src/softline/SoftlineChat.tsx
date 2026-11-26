@@ -485,7 +485,7 @@ export function SoftlineChat() {
           <button type="submit" disabled={busy || !draft.trim()}>Отправить</button>
         </div>
       </form>
-      {selection && turns.at(-1)?.response.features?.quote && <Suspense fallback={null}>
+      {turns.at(-1)?.response.features?.quote && <Suspense fallback={null}>
         <QuoteActions offer={selection} history={turns.filter(turn => !turn.restored).map(turn => turn.message).slice(-8)} enabled />
       </Suspense>}
     </section>

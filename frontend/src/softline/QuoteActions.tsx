@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError, errorText } from '../api';
 import './softline.css';
@@ -30,10 +30,11 @@ type QuoteSnapshot = {
   manager_question: { offer_id: string; fields: string[] }[];
   catalog_revision: string;
 };
+type Confirmation = QuoteSelection & { confirmation: string; request_id: string; confirmed: true };
 type Pending = {
-  selected?: string;
+  contextKey: string;
   preview: QuoteSnapshot;
-  payload: QuoteSelection & { confirmation: string; request_id: string; confirmed: true };
+  payload: Confirmation;
 };
 type RequestRecord = QuoteSnapshot & {
   id: string;
@@ -65,19 +66,36 @@ function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot }) {
   </>;
 }
 
+function quoteContextKey(selected: string | undefined, history: string[]) {
+  return JSON.stringify([selected ?? null, history.slice(-8)]);
+}
+
 export function QuoteActions({ offer, history = [], enabled = true }: {
   offer?: OfferRef | null;
   history?: string[];
   enabled?: boolean;
 }) {
+  const selected = offer?.offer_id;
+  const contextKey = quoteContextKey(selected, history);
+  const requestSerial = useRef(0);
+  const activePreview = useRef(0);
+  const confirming = useRef(false);
   const [available, setAvailable] = useState(false);
   const [cart, setCart] = useState<CartLine[]>([]);
   const [prepared, setPending] = useState<Pending>();
   const [record, setRecord] = useState<RequestRecord>();
-  const [busy, setBusy] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
   const [error, setError] = useState('');
-  const selected = offer?.offer_id;
-  const pending = prepared?.selected === selected ? prepared : undefined;
+  const [attempt, setAttempt] = useState<{ payload: Confirmation; error?: string }>();
+  const busy = previewing || !!attempt;
+  const pending = prepared?.contextKey === contextKey ? prepared : undefined;
+
+  useLayoutEffect(() => {
+    activePreview.current = 0;
+    setPending(undefined);
+    setError('');
+    setPreviewing(false);
+  }, [contextKey]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -97,48 +115,61 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
   }
 
   async function prepare() {
-    if (busy) return;
+    if (activePreview.current || confirming.current || attempt) return;
     const visibleItems = offer && !cart.some(item => item.offer_id === offer.offer_id)
       ? [...cart, { ...offer, quantity: 1 }]
       : cart;
     if (!visibleItems.length) return;
+    const serial = ++requestSerial.current;
+    activePreview.current = serial;
     updateCart(visibleItems);
     const selection = {
       items: visibleItems.map(({ offer_id, quantity }) => ({ offer_id, quantity })),
       requirements: history.at(-1)?.slice(0, 1000),
       history: history.slice(-8).map(line => line.slice(0, 500)),
     };
-    setBusy(true);
+    setPreviewing(true);
     try {
       const preview = await api<QuoteSnapshot & { confirmation: string }>(prefix + '/preview', selection);
+      if (activePreview.current !== serial) return;
       setPending({
-        selected,
+        contextKey,
         preview,
         payload: { ...selection, confirmed: true, confirmation: preview.confirmation, request_id: crypto.randomUUID() },
       });
     } catch (problem) {
-      setError(errorText(problem));
+      if (activePreview.current === serial) setError(errorText(problem));
     } finally {
-      setBusy(false);
+      if (activePreview.current === serial) {
+        activePreview.current = 0;
+        setPreviewing(false);
+      }
     }
   }
 
-  async function confirm() {
-    if (!pending || busy) return;
-    setBusy(true);
+  async function confirm(payload: Confirmation) {
+    if (confirming.current || activePreview.current) return;
+    confirming.current = true;
+    setPending(undefined);
+    setAttempt({ payload });
     setError('');
     try {
-      setRecord(await api<RequestRecord>(prefix + '/confirm', pending.payload));
-      setPending(undefined);
+      setRecord(await api<RequestRecord>(prefix + '/confirm', payload));
+      setAttempt(undefined);
     } catch (problem) {
-      if (problem instanceof ApiError && problem.status === 409) setPending(undefined);
-      setError(errorText(problem));
+      if (problem instanceof ApiError && problem.status === 409) {
+        setAttempt(undefined);
+        setError(errorText(problem));
+      } else {
+        // The server may have committed before the response was lost.
+        setAttempt({ payload, error: errorText(problem) });
+      }
     } finally {
-      setBusy(false);
+      confirming.current = false;
     }
   }
 
-  if (!enabled || !available || (!offer && cart.length === 0)) return null;
+  if (!enabled || !available || (!offer && !attempt && !record && !error)) return null;
   const selectedInCart = cart.some(item => item.offer_id === selected);
   const simpleMissingPrice = offer && !cart.length && !(Number(offer.price) > 0);
   return <section aria-label="Черновик и уточнение цены" className="sl-selection">
@@ -159,16 +190,20 @@ export function QuoteActions({ offer, history = [], enabled = true }: {
     <div className="sl-offer-actions">
       {offer && cart.length < 12 && !selectedInCart && <button type="button" className="secondary"
         disabled={busy} onClick={() => updateCart([...cart, { ...offer, quantity: 1 }])}>Добавить к подбору</button>}
-      {!pending && !record && <button type="button" disabled={busy || (cart.length >= 12 && !!offer && !selectedInCart)}
+      {!pending && !attempt && !record && <button type="button" disabled={busy || (cart.length >= 12 && !!offer && !selectedInCart)}
         onClick={() => void prepare()}>{simpleMissingPrice ? 'Уточнить цену' : 'Предпросмотр КП'}</button>}
     </div>
     {pending && <>
       <h3>Проверьте выбранные позиции</h3>
       <QuoteDetails snapshot={pending.preview} />
-      <button type="button" disabled={busy} onClick={() => void confirm()}>
+      <button type="button" disabled={busy} onClick={() => void confirm(pending.payload)}>
         {pending.preview.status === 'needs_manager' ? 'Подтвердить заявку менеджеру' : 'Подтвердить черновик'}
       </button>
     </>}
+    {attempt && (attempt.error ? <>
+      <p role="alert">{attempt.error}</p>
+      <button type="button" onClick={() => void confirm(attempt.payload)}>Повторить отправку</button>
+    </> : <p role="status">Отправляем подтверждение…</p>)}
     {record && <>
       <p role="status">{record.status === 'needs_manager'
         ? 'Заявка добавлена в локальную очередь. Продолжайте консультацию.'
