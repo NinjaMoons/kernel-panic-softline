@@ -186,6 +186,8 @@ export function QuoteManager() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [journalEnabled, setJournalEnabled] = useState(false);
+  const [knowledgeEnabled, setKnowledgeEnabled] = useState(false);
+  const [draftEvent, setDraftEvent] = useState<string>();
   const [journal, setJournal] = useState<Array<{
     event_id: string; created_at: string; question: string; answer: string | null; outcome: string;
     sources: Array<{ offer_id: string | null; revision: string | null }>;
@@ -195,8 +197,9 @@ export function QuoteManager() {
     try {
       setQueue(await api<RequestRecord[]>(prefix + '/manager/queue'));
       setAuthenticated(true);
-      const health = await api<{ features?: { journal?: boolean } }>('/api/health');
+      const health = await api<{ features?: { journal?: boolean; knowledge?: boolean } }>('/api/health');
       setJournalEnabled(health.features?.journal === true);
+      setKnowledgeEnabled(health.features?.knowledge === true);
     } catch (problem) {
       if (problem instanceof ApiError && problem.status === 401) setAuthenticated(false);
       else setError(errorText(problem));
@@ -263,7 +266,11 @@ export function QuoteManager() {
         <p>{new Date(event.created_at).toLocaleString('ru-RU')} · {event.outcome}</p>
         {event.sources.map((source, i) =>
           <p key={i}>Источник {source.offer_id || 'справка'} · {source.revision || 'версия не указана'}</p>)}
+        {knowledgeEnabled && event.outcome === 'manager_request' && <button type="button"
+          onClick={() => setDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </details>)}
     </section>}
+    {authenticated && knowledgeEnabled && <KnowledgeReview eventId={draftEvent} />}
   </main>;
 }
+import { KnowledgeReview } from './KnowledgeReview';

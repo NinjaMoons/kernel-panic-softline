@@ -41,7 +41,7 @@ _PATHS = {"A", "B", "C"}
 _STATUSES = {"answered", "results", "clarify", "unknown"}
 _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request"}
 _TELEMETRY = {
-    "mode": {"catalog_rules", "local_model", "model_fallback"},
+    "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge"},
     "model_status": {"busy", "ok", "invalid", "provider_or_schema_error", "unverified_plan", "clarify", "unconfirmed"},
     "model_action": {"discover", "find_product", "inspect_offer", "clarify"},
     "model_tool": {"discover", "find_product", "inspect_offer"},
@@ -299,3 +299,12 @@ class ConsultationJournal:
                 ORDER BY number DESC LIMIT ?
             """, (self._cutoff(self.clock()), limit))
             return [_public(row) for row in rows]
+
+    def manager_event(self, event_id: UUID):
+        """Read one retained event after manager authorization by the caller."""
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM softline_journal WHERE event_id=? AND created_at>=?",
+                (str(event_id), self._cutoff(self.clock())),
+            ).fetchone()
+            return _public(row) if row else None

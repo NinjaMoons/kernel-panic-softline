@@ -15,7 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from backend.access import Access
 from backend.metrics import elapsed_ms
 
-from .consultation import consult
+from .consultation import _state, consult
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict
 from .planning import local_planner
@@ -63,11 +63,20 @@ def contest_profile(root: Path):
     planner = local_planner()
     quote_enabled = os.getenv("IK5_SOFTLINE_QUOTE", "0") == "1"
     journal_enabled = os.getenv("IK5_SOFTLINE_JOURNAL", "0") == "1"
+    knowledge_enabled = os.getenv("IK5_SOFTLINE_KNOWLEDGE", "0") == "1"
+    if knowledge_enabled and not (quote_enabled and journal_enabled):
+        raise ValueError("Softline knowledge feedback requires the protected manager screen and journal")
     access = Access("protected", os.getenv("IK5_MANAGER_PASSWORD", "")) if quote_enabled or journal_enabled else None
     journal = None
     if journal_enabled:
         journal_path = Path(os.getenv("IK5_SOFTLINE_JOURNAL_DB") or root / "data" / "softline" / "journal.sqlite3")
         journal = ConsultationJournal(journal_path)
+    knowledge = None
+    if knowledge_enabled:
+        from .feedback import FeedbackKnowledge, feedback_router
+        knowledge_path = Path(os.getenv("IK5_SOFTLINE_KNOWLEDGE_DB") or root / "data" / "softline" / "knowledge.sqlite3")
+        knowledge = FeedbackKnowledge(knowledge_path)
+        app.include_router(feedback_router(knowledge, journal, access))
 
     def resolve_snapshot():
         try:
@@ -131,7 +140,8 @@ def contest_profile(root: Path):
         if snapshot:
             manifest["published_at"] = snapshot.published_at
         return {"status": "ok", "profile": "softline", "catalog": manifest,
-                "features": {"quote": quote_enabled, "model": planner is not None, "journal": journal_enabled}}
+                "features": {"quote": quote_enabled, "model": planner is not None, "journal": journal_enabled,
+                             "knowledge": knowledge_enabled}}
 
     @app.get("/api/softline/search")
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
@@ -146,11 +156,17 @@ def contest_profile(root: Path):
             owner = journal_owner(request)
             event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
         try:
-            measured = TimedCatalog(catalog())
-            result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
+            result = knowledge.answer(body.message) if knowledge and not body.selected_offer_id else None
             planning = {}
-            if planner is not None:
-                result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
+            knowledge_lookup = result is not None
+            if knowledge_lookup:
+                measured = None
+                result["state"] = _state(body.state)
+            else:
+                measured = TimedCatalog(catalog())
+                result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
+                if planner is not None:
+                    result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
         except (HTTPException, sqlite3.Error):
             if event_scope is not None:
                 try:
@@ -159,8 +175,10 @@ def contest_profile(root: Path):
                     pass
             raise
         result["telemetry"] = {
-            "mode": "catalog_rules", "retrieval_calls": measured.calls,
-            "retrieval_ms": round(measured.ms, 3), "elapsed_ms": elapsed_ms(started),
+            "mode": "reviewed_knowledge" if knowledge_lookup else "catalog_rules",
+            "retrieval_calls": measured.calls if measured else 0,
+            "retrieval_ms": round(measured.ms, 3) if measured else 0,
+            "elapsed_ms": elapsed_ms(started),
             "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
             "provider_cost_usd": "0", "infrastructure_cost": None,
             **planning,
@@ -168,7 +186,8 @@ def contest_profile(root: Path):
         result["features"] = {"quote": quote_enabled}
         if event_scope is not None:
             try:
-                event = journal.record(*event_scope, body.message, result)
+                outcome = "manager_request" if knowledge_lookup and result["status"] == "unknown" else None
+                event = journal.record(*event_scope, body.message, result, outcome=outcome)
                 result["journal"] = {"status": "saved", "event_id": event["event_id"]}
             except JournalConflict:
                 raise HTTPException(409, "Этот идентификатор уже относится к другой реплике.")

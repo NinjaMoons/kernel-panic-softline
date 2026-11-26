@@ -37,6 +37,12 @@ class StaleReview(ValueError):
     pass
 
 
+def initialize(db):
+    for statement in SCHEMA.split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
 def store_import(db, sources: list[SourceRevision]) -> list[dict]:
     output = []
     for source in sources:
@@ -183,3 +189,23 @@ def review(
         INSERT INTO intel_reviews (kind,source_id,revision,decision,at) VALUES (?,?,?,?,?)
     """, (kind, source_id, revision, decision, now()))
     return stage_view(db, new_row, dataset)
+
+
+def revoke_knowledge(db, source_id: str, revision: str) -> None:
+    """Remove only the reviewed active revision and keep the audit trail."""
+    revoked = db.execute("""
+        UPDATE intel_sources SET status='superseded'
+        WHERE kind='kb' AND source_id=? AND revision=? AND status='published'
+    """, (source_id, revision)).rowcount
+    if not revoked:
+        already = db.execute("""
+            SELECT 1 FROM intel_reviews
+            WHERE kind='kb' AND source_id=? AND revision=? AND decision='revoke'
+        """, (source_id, revision)).fetchone()
+        if already is None:
+            raise StaleReview("Активная версия знания изменилась.")
+        return
+    db.execute("""
+        INSERT INTO intel_reviews(kind,source_id,revision,decision,at)
+        VALUES ('kb',?,?,'revoke',?)
+    """, (source_id, revision, now()))

@@ -17,6 +17,7 @@ type Offer = {
 };
 
 type Source = {
+  kind?: 'knowledge';
   offer_id?: string | null;
   url?: string | null;
   revision?: string | null;
@@ -128,10 +129,11 @@ function AnswerSources({ sources, offers }: { sources: Source[]; offers: Offer[]
     <ul>
       {references.map((source, index) => {
         const href = sourceUrl(source.url);
-        const label = source.offer_id ? `Каталог · ${source.offer_id}` : 'Страница источника';
+        const label = source.kind === 'knowledge' ? 'Справка Softline'
+          : source.offer_id ? `Каталог · ${source.offer_id}` : 'Страница источника';
         return <li key={index}>{href ? <a href={href} target="_blank" rel="noreferrer">{label}</a> : label}</li>;
       })}
-      {revision && <li>Ревизия каталога {revision}</li>}
+      {revision && <li>{sources.some(source => source.kind === 'knowledge') ? 'Версия справки' : 'Ревизия каталога'} {revision}</li>}
     </ul>
   </details>;
 }

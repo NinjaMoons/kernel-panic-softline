@@ -15,7 +15,7 @@ from backend.main import ROOT, create_app
 from backend.store import Store, rows
 
 from .adapters import BadSource, ImportRequest, Kind, Revision, SourceId, import_payload
-from .registry import SCHEMA, StaleReview, active_knowledge, review, stage_view, store_import
+from .registry import StaleReview, active_knowledge, initialize as initialize_registry, review, stage_view, store_import
 
 
 class ReviewRequest(StrictModel):
@@ -103,12 +103,6 @@ def build_router(store: Store, access: Access) -> APIRouter:
             """, (limit,))}
 
     return router
-
-
-def initialize_registry(db):
-    for statement in SCHEMA.split(";"):
-        if statement.strip():
-            db.execute(statement)
 
 
 def create_knowledge_app(
