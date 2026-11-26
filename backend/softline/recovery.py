@@ -1,0 +1,135 @@
+"""Conservative name recovery on the current read-only FTS5 snapshot."""
+
+import re
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from .index import Catalog, _eligible, _records, _term_options, _words
+
+
+_SKU_MARKER = re.compile(r"\b(?:sku|артикул\w*|part[- ]number|код\s+(?:товара|продукта))\b", re.IGNORECASE)
+_SKU_SHAPE = re.compile(r"(?<!\w)(?=[a-z0-9_/.-]*\d)[a-z0-9]+(?:[-_/][a-z0-9]+)+\b", re.IGNORECASE)
+_NAME_COLUMNS = ("title", "vendor", "aliases")
+_MAX_PREFIX_ROWS = 96
+
+
+@dataclass(frozen=True)
+class RecoveredOffers:
+    query: str
+    offers: list[dict]
+
+
+def _one_edit(word: str, candidate: str) -> bool:
+    """Check one insertion, deletion, substitution, or adjacent transposition."""
+    if word == candidate or abs(len(word) - len(candidate)) > 1:
+        return False
+    if len(word) > len(candidate):
+        word, candidate = candidate, word
+    start = next((i for i, (a, b) in enumerate(zip(word, candidate)) if a != b), len(word))
+    if len(word) != len(candidate):
+        return word[start:] == candidate[start + 1:]
+    return (
+        word[start + 1:] == candidate[start + 1:]
+        or word[start:start + 2] == candidate[start:start + 2][::-1]
+        and word[start + 2:] == candidate[start + 2:]
+    )
+
+
+def _prefixes(word: str) -> tuple[str, ...]:
+    # Keep the first three letters indexed. A swapped pair can straddle that boundary.
+    swaps = [word[:i] + word[i + 1] + word[i] + word[i + 2:] for i in range(3)]
+    return tuple(dict.fromkeys(option[:3] for option in (word, *swaps)))
+
+
+def _in_columns(db: sqlite3.Connection, term: str, columns: tuple[str, ...]) -> bool:
+    return any(row[0] in columns for row in db.execute(
+        "SELECT col FROM recovery_vocab WHERE term = ?", (term,),
+    ))
+
+
+def _correction(db: sqlite3.Connection, token: str, columns: tuple[str, ...]) -> str | None:
+    forms = _term_options(token)
+    # The existing transliteration uses i for й. Product names sometimes end in English y.
+    if len(forms) > 1 and token.endswith("ий"):
+        alternate = forms[1][:-2] + "y"
+        if _in_columns(db, alternate, columns):
+            return alternate
+
+    corrections = set()
+    for word in forms:
+        if not word.isalpha() or len(word) < 5:
+            continue
+        for prefix in _prefixes(word):
+            # The virtual table can seek by term. Bound all rows, including non-name columns.
+            rows = list(db.execute(
+                "SELECT term, col FROM recovery_vocab WHERE term >= ? AND term < ? LIMIT ?",
+                (prefix, prefix + "\U0010ffff", _MAX_PREFIX_ROWS + 1),
+            ))
+            if len(rows) > _MAX_PREFIX_ROWS:
+                return None
+            corrections.update(term for term, col in rows
+                               if col in columns and term.isalpha() and _one_edit(word, term))
+            if len(corrections) > 1:
+                return None
+    return next(iter(corrections), None)
+
+
+def _starts_with_name(row: dict, terms: list[str]) -> bool:
+    title = _words(str(row.get("name") or ""))
+    if title[:len(terms)] == terms:
+        return True
+    vendor = " " + " ".join(_words(str(row.get("vendor") or ""))) + " "
+    # Many catalog titles print the supplier before the product name.
+    return any(title[offset:offset + len(terms)] == terms
+               and f" {' '.join(title[:offset])} " in vendor
+               for offset in range(1, min(6, len(title) - len(terms)) + 1))
+
+
+def recover_offers(catalog: Catalog, text: str, *, limit: int = 8, category_id: str | None = None,
+                   diversify: bool = False, accepts: Callable[[dict], bool] | None = None,
+                   explicit_sku: bool = False) -> RecoveredOffers | None:
+    if explicit_sku or len(text) > 120 or _SKU_MARKER.search(text) or _SKU_SHAPE.search(text):
+        return None
+    terms = list(dict.fromkeys(_words(text)))
+    if not 1 <= len(terms) <= 6 or any(len(term) > 24 for term in terms):
+        return None
+
+    # A one-token query has no independent anchor. Require a vendor token in that case.
+    columns = ("vendor",) if len(terms) == 1 else _NAME_COLUMNS
+    limit = max(1, min(limit, 50))
+    candidate_limit = min(160, max(40, limit * 12))
+    category_sql = " AND o.category_id = ?" if category_id is not None else ""
+    category_args = (category_id,) if category_id is not None else ()
+    with catalog._connect() as db:
+        source = catalog._manifest(db)
+        if source["search_mode"] != "fts5" or db.execute("PRAGMA user_version").fetchone()[0] < 2:
+            return None
+        db.execute("CREATE VIRTUAL TABLE temp.recovery_vocab USING fts5vocab(main, offer_search, col)")
+        missing = [i for i, term in enumerate(terms)
+                   if not any(_in_columns(db, form, _NAME_COLUMNS) for form in _term_options(term))]
+        if len(missing) != 1:
+            return None
+        unknown = missing[0]
+        if not terms[unknown].isalpha() or len(terms[unknown]) < 5:
+            return None
+        correction = _correction(db, terms[unknown], columns)
+        if correction is None or any(correction in _term_options(term)
+                                     for i, term in enumerate(terms) if i != unknown):
+            return None
+        terms[unknown] = correction
+        query = " ".join(terms)
+        # Require a contiguous source title phrase, so unrelated mentions do not endorse the guess.
+        field = "vendor" if len(terms) == 1 else "title"
+        expression = f'{field}: "{query}"'
+        rows = db.execute(
+            "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
+            "WHERE offer_search MATCH ?" + category_sql
+            + " ORDER BY bm25(offer_search, 9, 4, 7, 2, 0.8, 3), o.offer_id LIMIT ?",
+            (expression, *category_args, candidate_limit),
+        )
+        candidates = _records(rows, source["revision"])
+        if len(terms) > 1:
+            candidates = [row for row in candidates if _starts_with_name(row, terms)]
+        offers = _eligible(candidates, limit, diversify, accepts)
+    return RecoveredOffers(query, offers) if offers else None

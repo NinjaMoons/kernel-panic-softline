@@ -11,6 +11,10 @@ from contextlib import closing
 from html import unescape
 from itertools import islice
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .recovery import RecoveredOffers
 
 
 _WORDS = re.compile(r"[^\W_]+")
@@ -219,6 +223,15 @@ class Catalog:
                 (offer_id, offer_id, max(1, min(limit, 50))),
             )
             return _records(rows, source["revision"])
+
+    def recover(self, text: str, *, limit: int = 8, category_id: str | None = None,
+                diversify: bool = False, accepts: Callable[[dict], bool] | None = None,
+                explicit_sku: bool = False) -> "RecoveredOffers | None":
+        """Try one confirmed spelling correction after an empty named lookup."""
+        from .recovery import recover_offers
+
+        return recover_offers(self, text, limit=limit, category_id=category_id, diversify=diversify,
+                              accepts=accepts, explicit_sku=explicit_sku)
 
     def search(self, text: str, *, limit: int = 8, category_id: str | None = None,
                diversify: bool = False, accepts: Callable[[dict], bool] | None = None) -> list[dict]:
