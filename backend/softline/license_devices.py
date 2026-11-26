@@ -13,6 +13,7 @@ _FIELD = re.compile(r"^(?:количеств\w*|к-во|число)\s+" + _DEVIC
 _NODE_FIELD = re.compile(r"^(?:количеств\w*|к-во|число)\s+узлов$")
 _TIER = re.compile(r"(?:от\s+([1-9]\d{0,5})\s+до\s+)?(?:до\s+)?([1-9]\d{0,5})")
 _PACKAGE = re.compile(rf"\b(?:на|до)\s+([1-9]\d{{0,5}})\s+(?:пк\s*/\s*мобильн\w*\s+)?{_DEVICE_UNIT}\b")
+_FIXED_PACKAGE = re.compile(rf"\bна\s+([1-9]\d{{0,5}})\s+(?:пк\s*/\s*мобильн\w*\s+)?{_DEVICE_UNIT}\b")
 _LICENSE = re.compile(r"\b(?:лицензи\w*|подписк\w*|licen[cs]\w*|subscription)\b")
 
 
@@ -50,6 +51,14 @@ def supports_devices(row: Mapping, count: int, *, private_buyer=False) -> bool:
         return False
     limits = _bounds(row)
     return len(limits) == 1 and all(lower <= count <= upper for lower, upper in limits)
+
+
+def fixed_package_size(row: Mapping) -> int | None:
+    title = str(row.get("name") or "").casefold()
+    if not _LICENSE.search(title):
+        return None
+    sizes = {int(match[1]) for match in _FIXED_PACKAGE.finditer(title)}
+    return next(iter(sizes)) if len(sizes) == 1 else None
 
 
 def requires_device_evidence(row: Mapping) -> bool:

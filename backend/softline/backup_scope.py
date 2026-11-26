@@ -7,6 +7,10 @@ _LOCAL_ONLY = re.compile(
     r"\b(?:без\s+(?:(?:использовани\w*|доступ\w*)\s+(?:к\s+)?)?"
     r"(?:облак\w*|облачн\w*|saas|cloud)|не\s+(?:в\s+облак\w*|облачн\w*)|no\s+cloud)\b"
 )
+_FILE_WORKLOAD = re.compile(r"\b(?:файл\w*|папк\w*)\b")
+_CLOUD_REQUEST = re.compile(
+    r"\b(?:облачн\w*\s+(?:резервн\w*\s+копирован\w*|б[эе]кап\w*)|в\s+облак\w*)\b"
+)
 _WORKSTATION = re.compile(r"\b(?:1|один|одного|одном)\s+(?:пк|компьютер\w*|рабоч\w*\s+мест\w*)\b")
 _OTHER_SCOPE = re.compile(
     r"\b(?:сервер\w*|vm|вм|виртуальн\w*|nas|linux|macos|без\s+интернет\w*|офлайн|offline"
@@ -25,6 +29,14 @@ LOCAL_STORAGE_SOURCE = {
 
 def excludes_cloud(text: str) -> bool:
     return _LOCAL_ONLY.search(text) is not None
+
+
+def cloud_requested(text: str) -> bool:
+    return _CLOUD_REQUEST.search(text) is not None and not excludes_cloud(text)
+
+
+def file_workload(text: str) -> bool:
+    return _FILE_WORKLOAD.search(text) is not None
 
 
 def single_file_workstation(text: str) -> bool:

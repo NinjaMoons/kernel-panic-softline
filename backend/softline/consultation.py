@@ -249,6 +249,10 @@ _DESKTOP_DEVICE_SCOPE = re.compile(r"\b(?:пк|компьютер\w*|pcs?|comput
 _NON_DESKTOP_DEVICE_SCOPE = re.compile(
     r"\b(?:сервер\w*|server\w*|android|ios|андроид\w*|мобильн\w*|смартфон\w*|планшет\w*)\b"
 )
+_SHARED_PLATFORM_REPLY = re.compile(
+    r"(?:у\s+нас\s+|используем\s+|работаем\s+на\s+|(?:для|под|на)\s+)?"
+    r"(" + PLATFORM.pattern + r")[.!?]?"
+)
 CONSTRAINT_CONNECTORS = re.compile(r"\b(?:а|на|для|под|только|ос|и|или|не|без)\b")
 
 
@@ -831,8 +835,9 @@ def _discover_local_backup(catalog: SearchCatalog, text: str, state: dict[str, A
                 state, "B", "results", rows, documentation=[backup_scope.LOCAL_STORAGE_SOURCE],
             )
     return _result(
-        "Ищу резервное копирование без облака. Для этих условий подходящая лицензия пока не подтверждена. "
-        "Что нужно копировать и сколько компьютеров или серверов участвует?",
+        ("Ищу резервное копирование без облака. " if backup_scope.excludes_cloud(text) else "")
+        + "Для этих условий подходящая лицензия пока не подтверждена. "
+        "Что нужно копировать, где хранить копии и сколько компьютеров или серверов участвует?",
         state, "B", "clarify",
     )
 
@@ -903,7 +908,11 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         state["clarification"] = "scope"
         state["requirements"] = _words(PLATFORM.sub("", normalized))
         return _result("Уточните, какую операционную систему должна поддерживать программа.", state, "B", "clarify")
-    if not scientific and BACKUP.search(normalized) and backup_scope.excludes_cloud(normalized):
+    backup = not scientific and BACKUP.search(normalized)
+    cloud_backup = bool(backup and backup_scope.cloud_requested(normalized))
+    if backup and (backup_scope.excludes_cloud(normalized) or (
+        not purpose and not cloud_backup and backup_scope.file_workload(normalized)
+    )):
         return _discover_local_backup(catalog, normalized, state, platforms, requested_license)
     if scientific:
         state["clarification"] = "scope"
@@ -971,6 +980,10 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
             return False
         if scientific and not (scientific.confirms_buyer(row, normalized) and scientific.confirms_duration(row, normalized)):
             return False
+        if cloud_backup and (
+            row.get("available") is not True or not HOSTED_BACKUP.search(_catalog_text(row))
+        ):
+            return False
         if (
             purpose and purpose.key == "vm_backup" and VM_HOST_CONTEXT.search(normalized)
             and HOSTED_BACKUP.search(_clean(row["name"])) and not HOSTED_BACKUP.search(normalized)
@@ -1015,7 +1028,11 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     }
     selected = []
     seen_families = set()
+    larger_packages: list[int] = []
     for row in rows.values():
+        if devices and (size := license_devices.fixed_package_size(row)) and size > devices:
+            larger_packages.append(size)
+            continue
         family = (_clean(_attrs(row).get("Версия") or row["name"]) if scientific
                   else row.get("group_id") or _words(row["name"]))
         if family in seen_families:
@@ -1025,6 +1042,14 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         if len(selected) == 3:
             break
     if not selected:
+        if larger_packages:
+            alternative = min(larger_packages)
+            state["clarification"] = "device_scope"
+            return _result(
+                f"Лицензия на {devices} ПК не подтверждена. Ближайший найденный пакет — на {alternative} ПК. "
+                f"Если он подходит, ответьте «На {alternative} ПК».",
+                state, "B", "clarify",
+            )
         if devices:
             return _result(
                 f"В каталоге не нашёл антивируса с подтверждённой лицензией на {devices} устройств "
@@ -1242,8 +1267,15 @@ def consult(
                 result["state"]["deferred_goals"] = pending
                 result["actions"] = discovery_goals.actions(pending, first=False)
             return result
-        if awaiting and _words(text) in {"оба", "обе", "вместе", "одновременно"}:
-            return _goal_priority(current, pending)
+        if awaiting:
+            if platform := _SHARED_PLATFORM_REPLY.fullmatch(text):
+                pending = {
+                    kind: requirement if PLATFORM.search(requirement) else f"{requirement} под {platform[1]}"
+                    for kind, requirement in pending.items()
+                }
+                return _goal_priority(current, pending)
+            if re.match(r"^(?:оба|обе|вместе|одновременно)\b", text):
+                return _goal_priority(current, pending)
     result = _consult_single(catalog, message, current, selected_offer_id=selected_offer_id,
                              product_hint=product_hint, discovery_hint=discovery_hint)
     if len(pending) == 1:
