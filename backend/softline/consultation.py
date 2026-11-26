@@ -189,6 +189,31 @@ EXACT_CATALOG_FIELDS = (
         r"\b[^.!?;]*\b(?:лицензи\w*|подписк\w*))\b"
     )),
 )
+_SELECTED_CARD_REFERENCE = re.compile(
+    r"\b(?:эт(?:а|ой|у|от|ого|ом)|(?:данн|выбранн|текущ|указанн)(?:ая|ой|ую|ый|ого|ом))\s+"
+    r"(?:верси\w*|редакци\w*|позици\w*|карточк\w*|товар\w*|продукт\w*)\b"
+)
+_SELECTED_CATALOG_WORDS = re.compile(
+    r"\b(?:а|и|или|либо|не|без|только|лишь|с|со|в|у|по|от|до|под|для|на|из|ли|ее|она|оно|он|"
+    r"эт(?:а|ой|у|от|ого|ом)|(?:данн|выбранн|текущ|указанн)(?:ая|ой|ую|ый|ого|ом)|"
+    r"как\w*|что|сколько|когда|времен\w*|долго|пожалуйста|будет|именно|"
+    r"подскаж\w*|уточните|скажите|назовите|сообщите|покажите|укажите|"
+    r"есть|записан\w*|указан\w*|написан\w*|значени\w*|поле|атрибут\w*|содерж\w*|"
+    r"поддерж\w*|совместим\w*|работа\w*|запуска\w*|подойд\w*|подход\w*|"
+    r"перечень|список|ос|операционн\w*|систем\w*|"
+    r"срок\w*|период\w*|длительност\w*|продолжительност\w*|действ\w*|"
+    r"рассчитан\w*|лицензи\w*|подписк\w*|верси\w*|редакци\w*|"
+    r"цен\w*|стоит\w*|стоимост\w*|гаранти\w*|техническ\w*|акци\w*|скидк\w*|"
+    r"моей|нашей|активированн\w*|дат\w*|окончани\w*|истеч\w*|истека\w*|остаток|остал\w*)\b"
+)
+_SELECTED_SCOPE_AMBIGUITY = re.compile(r"\b(?:не|без|только|лишь|или|либо)\b")
+_SELECTED_PLATFORM_QUESTION = re.compile(r"\b(?:совместим\w*|работа\w*|поддерж\w*|подойд\w*|подход\w*|запуска\w*)\b")
+_SELECTED_PLATFORM_SHORTHAND = re.compile(PLATFORM.pattern + r"\s+(?:и|или|либо)\s+\d{1,2}(?:\.\d{1,2}){0,2}\b")
+_SELECTED_DURATION = re.compile(r"\b" + DURATION_NOUN + r"\b")
+_SELECTED_EDITION_FIELDS = (
+    ("Версия", re.compile(r"\bверси\w*\b")),
+    ("Редакция", re.compile(r"\bредакци\w*\b")),
+)
 PROMOTION_DURATION = re.compile(
     r"\b(?:" + DURATION_NOUN + r"\s+(?:действ\w*\s+)?|действу\w*\s+)"
     r"(?:акци\w*|скид\w*|промо\w*|купон\w*)\b"
@@ -458,6 +483,77 @@ def _exact_catalog_field(text: str) -> str | None:
     ):
         return label
     return None
+
+
+def _selected_catalog_fact(text: str) -> tuple[str, str] | None:
+    if requires_exact_item(text):
+        return None
+    text = PROPERTY_GREETING.sub("", text, count=1)
+    if re.search(r"[.!?]\s+\S|;", text) or not (
+        FACT_QUESTION.search(text) or PROPERTY_ASK.search(text)
+    ):
+        return None
+    wording = _SELECTED_CARD_REFERENCE.sub(" ", text)
+    scope = _SELECTED_PLATFORM_SHORTHAND.sub(" ", wording)
+    if _words(_SELECTED_CATALOG_WORDS.sub(" ", PLATFORM.sub(" ", scope))):
+        return None
+    if outside := _outside_catalog_duration(text):
+        return "outside", outside
+    platforms = tuple(dict.fromkeys(PLATFORM.findall(wording)))
+    price_question = FACTS[2][1].search(wording)
+    if platforms and price_question:
+        return "clarify", ""
+    if platforms and not _SELECTED_PLATFORM_QUESTION.search(wording):
+        return None
+    fields = [label for label, pattern in (*EXACT_CATALOG_FIELDS, *_SELECTED_EDITION_FIELDS) if pattern.search(wording)]
+    if "Срок действия" not in fields and _SELECTED_DURATION.search(wording) and LICENSE_DURATION_SUBJECT.search(wording):
+        fields.append("Срок действия")
+    # Asking whether one named OS is supported is narrower than listing every OS.
+    if platforms and "Операционная система" in fields:
+        fields.remove("Операционная система")
+    if not fields and not platforms:
+        return None
+    if (len(fields) + len(platforms) != 1 or scope != wording
+            or _SELECTED_SCOPE_AMBIGUITY.search(wording) or price_question):
+        return "clarify", ""
+    return ("platform", platforms[0]) if platforms else ("field", fields[0])
+
+
+def _answer_selected_catalog_fact(
+    catalog: SearchCatalog, state: dict[str, Any], offer_id: str, question: tuple[str, str],
+) -> dict[str, Any]:
+    offer = catalog.get(offer_id)
+    state["clarification"] = "selected_catalog_fact"
+    if offer is None or _short(offer.get("offer_id"), 128) != offer_id:
+        state.update(selected_offer_id=None, candidate_ids=[])
+        return _result("Выбранная позиция больше не подтверждается в каталоге. Уточните артикул.", state, "C", "unknown")
+    state["selected_offer_id"] = offer_id
+    kind, target = question
+    if kind == "clarify":
+        return _result("Вы спрашиваете о выбранной позиции или о другой версии? Уточните один параметр.", state, "C", "clarify")
+    view = _view(offer)
+    if kind == "outside":
+        return _result(f'В записи каталога нет подтверждения для этого вопроса: {target}.', state, "C", "unknown")
+    label = "Операционная система" if kind == "platform" else target
+    value = view["attrs"].get(label)
+    has_source = view["url"] and (offer.get("source_revision") or offer.get("revision"))
+    if kind == "platform":
+        evidence = (re.sub(r"\bwindows\s+server(?:\s+20\d{2})?\b", " ", _clean(value))
+                    if value and target == "windows" else value)
+        if evidence and has_source and _supports_platform({"attrs": {label: evidence}}, target):
+            answer = f'{view["name"]}. По записи каталога. Поддерживаемая ОС — {target}.'
+            return _result(answer, state, "C", "answered", [offer])
+        return _result(f'В записи каталога не подтверждена совместимость выбранной позиции с {target}.', state, "C", "unknown")
+    if label == "Версия" and value and view["version"] and _clean(view["version"]) != _clean(value):
+        value = None
+    if value and has_source and (label not in {"Версия", "Редакция"} or _clean(value) not in VERSION_PLACEHOLDER):
+        answer = f'{view["name"]}. По записи каталога. {label} — {value.rstrip(".")}.'
+        return _result(answer, state, "C", "answered", [offer])
+    missing = "срок действия лицензии" if label == "Срок действия" else f'поле «{label}»'
+    return _result(
+        f"В записи каталога для выбранной позиции не подтверждено: {missing}.",
+        state, "C", "unknown", [offer] if has_source else (),
+    )
 
 
 def _unclear_item(text: str) -> bool:
@@ -1361,6 +1457,9 @@ def _consult_single(
     exact_selection = _short(selected_offer_id, 128)
     if exact_selection and exact_selection not in current["candidate_ids"]:
         return _result("Выберите один из вариантов текущей подборки.", current, "C", "clarify")
+    if not product_hint and (selected := exact_selection or current["selected_offer_id"]):
+        if question := _selected_catalog_fact(text):
+            return _answer_selected_catalog_fact(catalog, current, selected, question)
     search_text, requested_license = _license_request(text)
     query = _query(search_text, named_product=True)
     if product_hint and _clean(product_hint) in text:
