@@ -37,6 +37,7 @@ def catalog(tmp_path):
     "Сколько стоит артикул AS-100, если работает на Windows 10 и 11?",
     "Сколько стоит артикул AS-100, если работает от Windows 10?",
     "Сколько стоит артикул AS-100, если работает на Windows 10 и новее?",
+    "Какая цена по артикулу AS-100, если он работает на Windows 2022?",
     "Какая цена по артикулу VS-100, если он работает на Windows?",
     "Какая цена по артикулу CS-100, если он совместим с Linux?",
     "Какая цена Aster Shield Standard, если совместим с Linux?",
@@ -70,6 +71,34 @@ def test_product_family_does_not_offer_incompatible_price_variants(catalog):
 
     assert (result["path"], result["status"]) == ("C", "clarify")
     assert {offer["offer_id"] for offer in result["offers"]} == {"linux", "mixed"}
+
+
+@pytest.mark.parametrize(("question", "unsupported"), [
+    ("Поддерживает ли артикул AS-100 Linux?", "linux"),
+    ("Будет ли работать артикул AS-100 на Windows 2022?", "windows 2022"),
+    ("Поддерживает ли артикул AS-100 Windows Server 2022?", "windows server 2022"),
+    ("Будет ли работать артикул AS-100 на Windows 10–11?", "windows 10"),
+    ("Можно ли использовать артикул AS-100 без Windows 10?", "windows 10"),
+])
+def test_exact_sku_compatibility_does_not_present_a_different_platform_as_proof(catalog, question, unsupported):
+    result = consult(catalog, question)
+
+    assert (result["path"], result["status"]) == ("C", "unknown")
+    assert f"совместимость с {unsupported}" in result["answer"]
+    assert "Поддерживаемая ОС" not in result["answer"] and "Операционная система —" not in result["answer"]
+    assert not result["offers"] and not result["sources"]
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Поддерживает ли артикул AS-100 Windows 10?", "windows 10"),
+    ("Подойдёт ли артикул VS-100 для Windows Server 2022?", "windows server 2022"),
+])
+def test_exact_sku_compatibility_cites_a_documented_supported_version(catalog, question, expected):
+    result = consult(catalog, question)
+
+    assert (result["path"], result["status"]) == ("C", "answered")
+    assert f"Поддерживаемая ОС — {expected}" in result["answer"]
+    assert result["sources"][0]["revision"] == "test-price-scope"
 
 
 @pytest.mark.parametrize(("question", "expected"), [

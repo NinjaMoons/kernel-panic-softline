@@ -218,11 +218,12 @@ _SELECTED_SCOPE_AMBIGUITY = re.compile(r"\b(?:не|без|только|лишь|
 _SELECTED_PLATFORM_QUESTION = re.compile(r"\b(?:совместим\w*|работа\w*|поддерж\w*|подойд\w*|подход\w*|запуска\w*)\b")
 _SELECTED_PLATFORM_SHORTHAND = re.compile(PLATFORM.pattern + r"\s+(?:и|или|либо)\s+\d{1,2}(?:\.\d{1,2}){0,2}\b")
 _SELECTED_DURATION = re.compile(r"\b" + DURATION_NOUN + r"\b")
-_PRICE_PLATFORM_ALTERNATIVES = re.compile(
+_CATALOG_PLATFORM_TARGET = re.compile(r"\bwindows\s+\d{3,4}\b|" + PLATFORM.pattern)
+_CATALOG_PLATFORM_ALTERNATIVES = re.compile(
     PLATFORM.pattern + r"\s*(?:(?:или|либо|до|(?:и\s+)?(?:новее|выше))\b|[-–—]\s*\d)"
     r"|\b(?:от|начиная\s+с)\s+" + PLATFORM.pattern
 )
-_PRICE_PLATFORM_NEGATION = re.compile(
+_CATALOG_PLATFORM_NEGATION = re.compile(
     r"\b(?:не|без)\s+(?:(?:работа\w*|поддерж\w*|совместим\w*|только|ниже|выше|раньше)\s+)?"
     r"(?:(?:на|для|под|в|с)\s+)?" + PLATFORM.pattern
 )
@@ -732,18 +733,37 @@ def _documented_catalog_platform(offer: Offer, platform: str) -> bool:
     return _supports_platform({"attrs": {label: evidence}}, platform) and _supports_platform(offer, platform)
 
 
-def _catalog_price_scope(offer: Offer, text: str, query: str) -> tuple[str, ...]:
-    """Return the OS constraints for which this price cannot be shown."""
-    if not FACTS[2][1].search(text):
-        return ()
+def _catalog_platform_wording(offer: Offer, text: str, query: str) -> str:
     wording = SKU_REFERENCE.sub(" ", text)
     # A platform name inside the verified product title identifies the product.
     if query and PLATFORM.search(query) and _exact_catalog_title(offer, query):
         wording = wording.replace(query, " ", 1)
-    platforms = tuple(dict.fromkeys(PLATFORM.findall(wording)))
-    if _PRICE_PLATFORM_ALTERNATIVES.search(wording) or _PRICE_PLATFORM_NEGATION.search(wording):
-        return platforms
-    if _SELECTED_PLATFORM_SHORTHAND.search(wording):
+    return wording
+
+
+def _ambiguous_catalog_platform(wording: str) -> bool:
+    return any(pattern.search(wording) for pattern in (
+        _CATALOG_PLATFORM_ALTERNATIVES, _CATALOG_PLATFORM_NEGATION, _SELECTED_PLATFORM_SHORTHAND,
+    ))
+
+
+def _exact_sku_platform_ask(text: str) -> bool:
+    if not requires_exact_item(text) or not SKU_REFERENCE.search(text):
+        return False
+    wording = SKU_REFERENCE.sub(" ", text)
+    return bool(
+        _CATALOG_PLATFORM_TARGET.search(wording)
+        and (_SELECTED_PLATFORM_QUESTION.search(wording) or _ambiguous_catalog_platform(wording))
+    )
+
+
+def _catalog_price_scope(offer: Offer, text: str, query: str) -> tuple[str, ...]:
+    """Return the OS constraints for which this price cannot be shown."""
+    if not FACTS[2][1].search(text):
+        return ()
+    wording = _catalog_platform_wording(offer, text, query)
+    platforms = tuple(dict.fromkeys(_CATALOG_PLATFORM_TARGET.findall(wording)))
+    if _ambiguous_catalog_platform(wording):
         return platforms
     return tuple(platform for platform in platforms if not _documented_catalog_platform(offer, platform))
 
@@ -804,7 +824,12 @@ def _answer_question(
     if blocked := _catalog_price_scope(offer, text, state["query"]):
         return _blocked_catalog_price(state, text, blocked)
     facts = [(key, labels) for key, match, labels in FACTS if match.search(text)]
-    if not facts and PLATFORM.search(text):
+    platform_wording = _catalog_platform_wording(offer, text, state["query"]) if _exact_sku_platform_ask(text) else ""
+    exact_platforms = tuple(dict.fromkeys(_CATALOG_PLATFORM_TARGET.findall(platform_wording)))
+    uncertain_scope = bool(exact_platforms and _ambiguous_catalog_platform(platform_wording))
+    if exact_platforms and not any(key == "platform" for key, _ in facts):
+        facts.append(("platform", FACTS[4][2]))
+    elif not facts and PLATFORM.search(text):
         facts = [("platform", FACTS[4][2])]
     pieces = []
     outside_duration = _outside_catalog_duration(text)
@@ -843,10 +868,14 @@ def _answer_question(
         platform_text = text
         if state["query"] and state["query"] in text:
             platform_text = text.replace(state["query"], " ", 1)
-        platforms = tuple(dict.fromkeys(PLATFORM.findall(platform_text))) if key == "platform" else ()
+        platforms = (exact_platforms or tuple(dict.fromkeys(PLATFORM.findall(platform_text)))) if key == "platform" else ()
         if platforms:
             for platform in platforms:
-                if _supports_platform(offer, platform):
+                supported = (
+                    not uncertain_scope and _documented_catalog_platform(offer, platform)
+                    if exact_platforms else _supports_platform(offer, platform)
+                )
+                if supported:
                     pieces.append(f"Поддерживаемая ОС — {platform}")
                 else:
                     missing.append(f"совместимость с {platform}")
@@ -873,6 +902,8 @@ def _answer_question(
         answer += " В записи каталога нет дополнительных характеристик."
     if blocked_platform:
         state = {**state, "selected_offer_id": None, "candidate_ids": []}
+        if exact_platforms and not pieces:
+            return _result(answer, state, "C", "unknown")
     if outside_duration and not pieces:
         state = {**state, "selected_offer_id": None, "candidate_ids": []}
         return _result(answer, state, "C", "unknown")
@@ -1712,7 +1743,7 @@ def _consult_single(
     exact_field = _exact_catalog_field(text)
     other_fact_question = bool(facts and FACT_QUESTION.search(text) and not domestic_analogue)
     fact_question = bool(exact_field or other_fact_question)
-    compatibility_question = fact_question and FACTS[4][1].search(text)
+    compatibility_question = fact_question and (FACTS[4][1].search(text) or _exact_sku_platform_ask(text))
     previous_id = exact_selection or current["selected_offer_id"]
     context_question = (facts or "подробнее" in text) and not query and not requested_license
     change_subject = re.search(r"\b(?:теперь|другой продукт)\b", text) and query
