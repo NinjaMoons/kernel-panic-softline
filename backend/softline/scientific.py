@@ -4,6 +4,7 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urlsplit
 
 
@@ -42,6 +43,52 @@ _UNVERIFIED_SCALE = re.compile(
 _ENTRY_TIER = re.compile(
     r"\bминимальная\s+покупка\s*:\s*от\s+1(?:\s+до\s+[1-9][0-9]{0,5})?\s+шт\.?(?=\s*(?:[•;]|$))"
 )
+_DURATION_NUMBERS = {
+    "один": 1, "одна": 1, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5,
+    "one": 1, "a": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+}
+_DURATION_NUMBER = r"(?:[1-9][0-9]{0,2}|" + "|".join(_DURATION_NUMBERS) + r")"
+_DURATION_MONTH = r"(?:мес|месяц(?:а|ев)?|months?|mos?)"
+_DURATION_YEAR = r"(?:год(?:а|ов)?|лет|years?|yrs?)"
+_DURATION_COUNTED = re.compile(
+    rf"(?P<count>{_DURATION_NUMBER})\s+(?P<unit>{_DURATION_MONTH}|{_DURATION_YEAR})\b", re.IGNORECASE,
+)
+_DURATION_ADJECTIVE = r"(?:ая|ый|ое|ую|ой|ым|ом)"
+_DURATION_PERPETUAL = rf"(?:бессрочн(?:{_DURATION_ADJECTIVE}|о)|perpetual)"
+_DURATION_HALF = rf"(?:полгода|полугодов{_DURATION_ADJECTIVE}|half\s+(?:a\s+)?year)"
+_DURATION_ANNUAL = rf"(?:годов{_DURATION_ADJECTIVE}|annual|yearly)"
+_DURATION_MONTHLY = rf"(?:месячн{_DURATION_ADJECTIVE}|monthly)"
+_DURATION_VALUE = (
+    rf"(?:{_DURATION_NUMBER}\s+(?:{_DURATION_MONTH}|{_DURATION_YEAR})|{_DURATION_PERPETUAL}|"
+    rf"{_DURATION_HALF}|{_DURATION_ANNUAL}|{_DURATION_MONTHLY}|месяц|год|month|year)"
+)
+_DURATION_FIELD = re.compile(rf"(?P<value>{_DURATION_VALUE})(?:\s+лицензия)?\.?", re.IGNORECASE)
+_DURATION_PHRASE = re.compile(
+    rf"(?<![\w.,-])(?P<lead>(?:(?:сроком\s+)?(?:на|for)\s+|срок(?:\s+действия)?\s*:\s*))?"
+    rf"(?P<value>{_DURATION_VALUE})\b"
+    r"(?P<license>\s+(?:лицензи[яюи]|licen[cs]e)\b)?",
+    re.IGNORECASE,
+)
+_STANDALONE_DURATION = re.compile(
+    rf"(?:(?:теперь|тогда|давайте|лучше|только|пожалуйста|нужна|нужен|хочу|лицензи[яю]|сроком)[\s,]+)*"
+    rf"(?:на\s+|for\s+)?(?P<value>{_DURATION_VALUE})\b"
+    r"(?:[\s,]+(?:лицензи[яю]|licen[cs]e|вариант|пожалуйста))*[.!?]*",
+    re.IGNORECASE,
+)
+_DURATION_NEGATED_BEFORE = re.compile(r"\b(?:не(?:\s+(?:нуж\w*|хочу))?|not|не\s+надо)\s+$", re.IGNORECASE)
+_DURATION_NEGATED_AFTER = re.compile(r"\s+не\s+(?:нуж\w*|подход\w*)\b", re.IGNORECASE)
+_DURATION_APPROXIMATED = re.compile(
+    r"\b(?:до|от|около|примерно|более|менее|больше|меньше)(?:\s+чем)?\s+$", re.IGNORECASE,
+)
+_DURATION_INCOMPLETE = re.compile(
+    rf"\s*(?:[-–—]\s*{_DURATION_NUMBER}|или\s+{_DURATION_NUMBER}\b(?!\s*\w))", re.IGNORECASE,
+)
+_DURATION_JOIN = re.compile(
+    r"\s*[.,;]*\s*(?:или|либо|or|и|and|а|то\s+есть)\s*(?:до\s+|от\s+)?", re.IGNORECASE,
+)
+_DURATION_CONTEXT = re.compile(r"\b(?:лицензи[яюи]|licen[cs]e|срок(?:\s+действия)?)\s*[:=]?\s+$", re.IGNORECASE)
+
+Duration = int | Literal["perpetual"]
 
 
 def _text(value: object) -> str:
@@ -61,6 +108,62 @@ def _buyer(text: str) -> str | None:
     text = _text(text)
     found = [key for key, pattern in _BUYER_TYPES.items() if _stated(pattern, text)]
     return found[0] if len(found) == 1 else None
+
+
+def _duration_value(value: str) -> Duration:
+    if re.fullmatch(_DURATION_PERPETUAL, value):
+        return "perpetual"
+    if re.fullmatch(_DURATION_HALF, value):
+        return 6
+    if match := _DURATION_COUNTED.fullmatch(value):
+        count = int(match["count"]) if match["count"].isdigit() else _DURATION_NUMBERS[match["count"]]
+        return count * 12 if re.fullmatch(_DURATION_YEAR, match["unit"]) else count
+    return 1 if re.fullmatch(rf"(?:{_DURATION_MONTHLY}|месяц|month)", value) else 12
+
+
+def _duration_phrases(text: str):
+    matches = list(_DURATION_PHRASE.finditer(text))
+    for i, match in enumerate(matches):
+        if (
+            match["lead"] or match["license"] or re.fullmatch(_DURATION_PERPETUAL, _text(match["value"]))
+            or _DURATION_CONTEXT.search(text, 0, match.start())
+            or (i > 0 and _DURATION_JOIN.fullmatch(text[matches[i - 1].end():match.start()]))
+            or (i + 1 < len(matches) and _DURATION_JOIN.fullmatch(text[match.end():matches[i + 1].start()]))
+        ):
+            yield match
+
+
+def _duration_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for match in _duration_phrases(text):
+        start, end = match.span()
+        prefix = _DURATION_NEGATED_BEFORE.search(text, 0, start) or _DURATION_APPROXIMATED.search(text, 0, start)
+        if prefix:
+            start = prefix.start()
+        suffix = _DURATION_NEGATED_AFTER.match(text, end)
+        if suffix:
+            end = suffix.end()
+        if spans and _DURATION_JOIN.fullmatch(text[spans[-1][1]:start]):
+            spans[-1] = (spans[-1][0], end)
+        else:
+            spans.append((start, end))
+    return spans
+
+
+def _requested_duration(text: str) -> Duration | None:
+    if match := _STANDALONE_DURATION.fullmatch(text):
+        return _duration_value(_text(match["value"]))
+    choices = set()
+    for match in _duration_phrases(text):
+        if (
+            _DURATION_NEGATED_BEFORE.search(text, 0, match.start())
+            or _DURATION_NEGATED_AFTER.match(text, match.end())
+        ):
+            continue
+        if _DURATION_APPROXIMATED.search(text, 0, match.start()) or _DURATION_INCOMPLETE.match(text, match.end()):
+            return None
+        choices.add(_duration_value(_text(match["value"])))
+    return choices.pop() if len(choices) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -109,6 +212,30 @@ class ScientificPurpose:
 
     def needs_unit_question(self, text: str) -> bool:
         return False
+
+    def requested_duration(self, text: str) -> Duration | None:
+        return _requested_duration(_text(text))
+
+    def needs_duration_question(self, text: str) -> bool:
+        return self.requested_duration(text) is None
+
+    def confirms_duration(self, row: Mapping, text: str) -> bool:
+        requested = self.requested_duration(text)
+        field = _DURATION_FIELD.fullmatch(_text(_attrs(row).get("Срок действия")))
+        return requested is not None and field is not None and _duration_value(field["value"]) == requested
+
+    def replace_duration(self, previous: str, follow_up: str) -> str | None:
+        standalone = _STANDALONE_DURATION.fullmatch(_text(follow_up))
+        if standalone is None:
+            return None
+        duration = _duration_value(standalone["value"])
+        if _STANDALONE_DURATION.fullmatch(_text(previous)):
+            previous = ""
+        else:
+            for start, end in reversed(_duration_spans(previous)):
+                previous = previous[:start] + " " + previous[end:]
+        position = "Бессрочная лицензия." if duration == "perpetual" else f"На {duration} мес."
+        return f"{previous.rstrip(' .,:;')}. {position}" if previous.strip(" .,:;") else position
 
     def confirms_capacity(self, row: Mapping, text: str) -> bool:
         # Without a confirmed scale, put only a documented entry tier under consideration.
