@@ -12,8 +12,9 @@ from backend.agent_core import OllamaStructured
 from backend.model_gateway import GuardedGateway
 
 from .consultation import (
-    BUDGET, COUNT, PLATFORM_REQUIREMENT, SKU_REFERENCE, TURN_CHANGE, consult, requires_exact_item,
+    BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, consult, requires_exact_item,
 )
+from .references import SKU_REFERENCE
 
 
 TOPICS = {

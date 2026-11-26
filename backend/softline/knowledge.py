@@ -2,6 +2,8 @@
 
 import re
 
+from .references import PLATFORM, SKU_REFERENCE
+
 
 _DELIVERY_SOURCE = {
     "offer_id": "store-delivery",
@@ -52,13 +54,23 @@ _DELIVERY_ANSWER = (
     "По правилам Softline Store электронную лицензию отправляют на почту, указанную в заказе. "
     "Срок для конкретной позиции смотрите в её карточке."
 )
+_COMPATIBILITY = re.compile(r"\b(?:работа(?:ет|ют|ть)|совместим\w*|поддержива\w*)\b")
+_WHICH_OS = re.compile(
+    r"\b(?:какая|какие|для какой|на какой)\s+(?:ос\b|операционн\w*\s+систем\w*\b)"
+)
 
 
 def store_policy(message: str) -> dict | None:
     """Respond only to general policy questions. Offer-specific facts belong to the catalog."""
     query = " ".join(message.casefold().replace("ё", "е").split())
     private_order = _ORDER_STATUS.search(query)
-    if not private_order and _SOFTLINE_SUBSCRIPTION.search(query) and _SUBSCRIPTION_STEPS.search(query):
+    product_question = SKU_REFERENCE.search(query) or _WHICH_OS.search(query) or (
+        PLATFORM.search(query) and _COMPATIBILITY.search(query)
+    )
+    if (
+        not private_order and not product_question
+        and _SOFTLINE_SUBSCRIPTION.search(query) and _SUBSCRIPTION_STEPS.search(query)
+    ):
         return {
             "answer": "На платформе «Softline Подписки» активация происходит автоматически после оплаты. "
                       "Проверьте письмо об активации. В нём будут инструкции и, в зависимости от продукта, "
@@ -72,6 +84,8 @@ def store_policy(message: str) -> dict | None:
             "path": "C", "status": "unknown", "offers": [], "sources": [],
             "documentation": [dict(_ORDER_CONTACT)],
         }
+    if product_question:
+        return None
     if (payment := _AFTER_PAYMENT.search(query)) and re.search(rf"\b{_LICENSE_ITEM}\b", query):
         question = " ".join((query[:payment.start()].rstrip(" ,") + " " + query[payment.end():]).split())
         question = question.strip(" ,.!?")

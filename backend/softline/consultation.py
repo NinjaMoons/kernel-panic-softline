@@ -14,6 +14,7 @@ from .knowledge import store_policy
 from .license_facts import license_lifecycle
 from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
+from .references import PLATFORM, SKU_REFERENCE
 from .scientific import (
     SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, confirms_license_duration,
     discover_scientific_purpose, requested_license_duration,
@@ -58,11 +59,6 @@ LICENSE_REQUESTS = {
         r"(?:\s+(?:(?:действующ\w*|текущ\w*|существующ\w*)\s+)?(?:лицензи\w*|подписк\w*))?\b"
     ),
 }
-_OS_VERSION = r"\d{1,2}(?:\.\d{1,2}){0,2}"
-PLATFORM = re.compile(
-    r"\b(?:windows(?:\s+(?:server(?:\s+20\d{2})?|\d{1,2}))?|"
-    rf"(?:astra linux|linux|macos|ubuntu|android|ios)(?:\s+{_OS_VERSION})?)\b"
-)
 PLATFORM_REQUIREMENT = re.compile(
     r"\b(?:для|под|на|только|совместим\w*\s+с|поддержк\w*|поддержива\w*(?:\s+ли)?)"
     r"\s+(?:ос\s+)?(" + PLATFORM.pattern + ")"
@@ -139,10 +135,6 @@ SEPARATE_CAL = re.compile(r"\bотдельн\w*\s+лицензи\w*\s+(?=cal\b)"
 CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
 ADD_ON = re.compile(r"\bactivesync\b|модул\w*\s+расширени")
 EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
-SKU_REFERENCE = re.compile(
-    r"\b(?:артикул(?:ом|у|а)?|sku|код(?:ом|а|у)?\s+(?:товара|позиции))"
-    r"(?:\s*[:№#]\s*|\s+)([\w./+-]{1,128})"
-)
 PROPERTY_ASK = re.compile(
     r"\b(?:как(?:ая|ой|ое|ую|ие|ов\w*)|сколько|как долго|на какой срок|"
     r"подскаж\w*|уточните|назовите|скажите)\b"

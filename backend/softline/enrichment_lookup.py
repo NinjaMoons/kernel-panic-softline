@@ -6,9 +6,10 @@ from threading import Lock
 import unicodedata
 from pathlib import Path
 
-from .consultation import SKU_REFERENCE, _clean
+from .consultation import _clean
 from .enrichment_contract import CatalogScope, HintBatch
 from .enrichment_sources import resolve_anchor
+from .references import SKU_REFERENCE
 
 
 _MAX_BATCH_BYTES = 1024 * 1024
