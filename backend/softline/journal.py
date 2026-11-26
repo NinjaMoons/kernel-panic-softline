@@ -194,7 +194,7 @@ def _public(row):
 class ConsultationJournal:
     """An owner-scoped SQLite journal. No auth or manager routes are mounted here."""
 
-    def __init__(self, path: Path, *, retention_days=7, max_entries=5000, clock=now):
+    def __init__(self, path: Path, *, retention_days=7, max_entries=5000, clock=now, memory_idle_seconds=None):
         if (
             type(retention_days) is not int or not 1 <= retention_days <= 30
             or type(max_entries) is not int or not 1 <= max_entries <= 100_000
@@ -207,6 +207,10 @@ class ConsultationJournal:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=5)) as db:
             db.executescript(_SCHEMA)
+        self.memory = None
+        if memory_idle_seconds is not None:
+            from .session_memory import SessionMemory
+            self.memory = SessionMemory(self, idle_seconds=memory_idle_seconds)
         self.purge()
 
     @contextmanager
@@ -267,6 +271,8 @@ class ConsultationJournal:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """, (event_id, owner_hash, session_id, request_id, timestamp, fingerprint, payload))
             self._purge(db, cutoff)
+            if self.memory is not None:
+                self.memory.enqueue(db, owner_hash, session_id, event_id, timestamp)
         return {"event_id": event_id, "session_id": session_id, "request_id": request_id, "created_at": timestamp, **body}
 
     def events(self, owner, session_id, *, limit=50):
