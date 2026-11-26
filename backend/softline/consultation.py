@@ -994,13 +994,15 @@ def consult(
         if science := discover_scientific_purpose(current["requirements"]):
             if revised := science.replace_duration(current["requirements"], follow_up):
                 return _discover(catalog, revised, _state(None))
-        if (
-            photo_editing.requested(current["requirements"])
-            and not requires_exact_item(follow_up)
-            and not any(pattern.search(follow_up) for pattern, _ in TOPICS)
-            and (revised := photo_editing.replace_constraints(current["requirements"], follow_up))
-        ):
-            return _discover(catalog, revised, _state(None))
+        if photo_editing.requested(current["requirements"]):
+            if change and "теперь" not in change[0]:
+                current = _state(None)
+            elif (
+                not requires_exact_item(follow_up)
+                and not any(pattern.search(follow_up) for pattern, _ in TOPICS)
+                and (revised := photo_editing.replace_constraints(current["requirements"], follow_up))
+            ):
+                return _discover(catalog, revised, _state(None))
         if current["clarification"] == "goal" and file_history.separate_goals(current["requirements"]):
             priority = re.match(r"^(?:давайте\s+)?(?:сначала|только)\s+", follow_up)
             if priority and not file_history.separate_goals(follow_up):
