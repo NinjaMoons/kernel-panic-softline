@@ -29,6 +29,16 @@ PRICE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
 CURRENCY = {"RUR": "RUB", "RUB": "RUB", "USD": "USD", "EUR": "EUR", "CNY": "CNY"}
 UNKNOWN = {"", "-", "нет данных", "не указано", "другое или отсутствует", "unknown", "n/a"}
 STALE = "Каталог или условия изменились. Обновите предпросмотр и подтвердите заново."
+PURCHASE_LABELS = ("Минимальная покупка", "Минимальная партия", "Минимальное количество заказа")
+PURCHASE_DESCRIPTION = re.compile(
+    r"\b(?:" + "|".join(PURCHASE_LABELS) + r")\s*:[ \t]*([^•;\r\n<>]*)",
+    re.IGNORECASE,
+)
+PURCHASE_RANGE = re.compile(
+    r"(?:от\s+|не\s+менее\s+)?([1-9][0-9]{0,5})(?:\s*(?:до\s+|[-–—]\s*)([1-9][0-9]{0,5}))?"
+    r"(?:\s*(?:шт\.?|штук|ед\.?|единиц|лицензи(?:я|и|й)))?",
+    re.IGNORECASE,
+)
 
 
 class Line(BaseModel):
@@ -80,6 +90,25 @@ def _source_url(value):
     return None
 
 
+def _purchase_limits(offer: dict) -> list[dict]:
+    evidence = []
+    for label in PURCHASE_LABELS:
+        if value := _attr(offer, label):
+            evidence.append((f"attrs.{label}", value, value))
+    for match in PURCHASE_DESCRIPTION.finditer(str(offer.get("description") or "")):
+        evidence.append(("description", match[1].strip(), match[0].strip()))
+
+    limits = []
+    for locator, value, excerpt in evidence:
+        parsed = PURCHASE_RANGE.fullmatch(value)
+        minimum = int(parsed[1]) if parsed else None
+        maximum = int(parsed[2]) if parsed and parsed[2] else None
+        if maximum is not None and maximum < minimum:
+            minimum = maximum = None
+        limits.append({"locator": locator, "value": excerpt[:160], "minimum": minimum, "maximum": maximum})
+    return limits
+
+
 def _line(offer: dict, quantity: int) -> dict:
     reported = str(offer.get("price") or "")
     price = Decimal(reported) if PRICE.fullmatch(reported) else None
@@ -87,13 +116,22 @@ def _line(offer: dict, quantity: int) -> dict:
     currency = CURRENCY.get(str(offer.get("currency") or "").strip().upper())
     period = _attr(offer, "Срок действия", "Период лицензии")
     unit = _attr(offer, "Единица измерения", "Единица лицензирования")
-    unresolved = []
-    if price is None:
-        unresolved.append("цена")
-    if not currency:
-        unresolved.append("валюта")
-    if not unit and quantity > 1:
-        unresolved.append("единица для выбранного количества")
+    limits = _purchase_limits(offer)
+    unresolved = list(dict.fromkeys(
+        f"количество по условию каталога «{bound['value']}»"
+        for bound in limits
+        if bound["minimum"] is None or quantity < bound["minimum"]
+        or (bound["maximum"] is not None and quantity > bound["maximum"])
+    ))
+    if unresolved:
+        price = None
+    else:
+        if price is None:
+            unresolved.append("цена")
+        if not currency:
+            unresolved.append("валюта")
+        if not unit and quantity > 1:
+            unresolved.append("единица для выбранного количества")
     line_total = price * quantity if price is not None and not unresolved else None
     return {
         "offer_id": offer["offer_id"], "name": offer["name"],
@@ -105,6 +143,7 @@ def _line(offer: dict, quantity: int) -> dict:
         "price": money(price) if price is not None else None, "currency": currency,
         "amount": money(line_total) if line_total is not None else None,
         "unresolved": unresolved,
+        **({"quantity_limits": limits} if limits else {}),
     }
 
 
