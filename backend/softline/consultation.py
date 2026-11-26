@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -16,7 +16,10 @@ Offer = dict[str, Any]
 
 
 class SearchCatalog(Protocol):
-    def search(self, text: str, *, limit: int = 8, diversify: bool = False) -> list[Offer]: ...
+    def search(
+        self, text: str, *, limit: int = 8, diversify: bool = False,
+        accepts: Callable[[Offer], bool] | None = None,
+    ) -> list[Offer]: ...
 
     def get(self, offer_id: str) -> Offer | None: ...
 
@@ -56,13 +59,14 @@ NOISE = re.compile(
 ANTIVIRUS = re.compile(r"\b(?:антивирус\w*|antivirus|anti-virus)\b")
 PROTECTION = re.compile(r"\b(?:защит\w*|безопасност\w*|security)\b")
 DOCUMENTS = re.compile(r"\b(?:документооборот\w*|сэд|эдо)\b")
+BACKUP = re.compile(r"\b(?:резервн\w*\s+копирован\w*|(?:кибер)?б[эе]кап\w*|backup)\b")
 TOPICS = (
     (re.compile(r"\b(?:почт\w*|email|e-mail|mail)\b"), ("почтовый сервер", "почта", "mail")),
     (re.compile(r"\b(?:файл\w*|file\w*)\b"), ("файл", "file")),
     (ANTIVIRUS, ("антивирус", "antivirus")),
     (PROTECTION, ("защита", "security")),
     (DOCUMENTS, ("документооборот", "ЭДО", "СЭД")),
-    (re.compile(r"\b(?:резервн\w*|бэкап\w*|backup)\b"), ("резервное копирование", "backup")),
+    (BACKUP, ("резервное копирование", "backup")),
     (re.compile(r"\b(?:график\w*|дизайн\w*|изображен\w*|graphics)\b"), ("графика", "редактор изображений")),
     (re.compile(r"\b(?:виртуализаци\w*|virtualization)\b"), ("виртуализация", "virtualization")),
 )
@@ -400,44 +404,44 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     server = MAIL_SERVER.search(normalized)
     canonical = ["почтовый сервер"] if server else []
     broad = tuple(dict.fromkeys([*canonical, query, *(alias for _, entries in topics for alias in entries)]))[:7]
-    rows = {
-        row["offer_id"]: row for term in broad if term
-        for row in catalog.search(term, limit=MAX_CANDIDATES, diversify=True)
-    }
-    selected = []
     domestic = DOMESTIC.search(normalized) is not None
     budget = BUDGET.search(normalized)
     software_only = SOFTWARE_ONLY.search(normalized)
-    seen_families = set()
-    for row in rows.values():
+    direct_purposes = [pattern for pattern in (ANTIVIRUS, DOCUMENTS, BACKUP) if pattern.search(normalized)]
+
+    def eligible(row: Offer) -> bool:
         if software_only:
             kind = _clean(str(_attrs(row).get("Тип продукта", "")))
             category = _clean(str(row.get("category_path") or row.get("category") or ""))
             software = (kind in {"софт", "по", "программное обеспечение", "software"}
                         if kind else "программное обеспечение" in category)
             if not software:
-                continue
+                return False
+        title_or_category = _clean(" ".join((row["name"], row.get("category_path") or row.get("category") or "")))
+        if not all(pattern.search(title_or_category) for pattern in direct_purposes):
+            return False
         evidence_text = _catalog_text(row, with_description=True)
-        if topics and not all(regex.search(evidence_text) for regex, _ in topics):
-            continue
-        title_or_leaf = _clean(" ".join((row["name"], row.get("category") or "")))
-        if any(
-            pattern.search(normalized) and not pattern.search(title_or_leaf)
-            for pattern in (ANTIVIRUS, DOCUMENTS)
-        ):
-            continue
+        if not all(regex.search(evidence_text) or regex.search(title_or_category) for regex, _ in topics):
+            return False
         if server and not MAIL_SERVER.search(_catalog_text(row)):
-            continue
+            return False
         if domestic and not _domestic(row):
-            continue
+            return False
         if platforms:
             supports = any if "или" in normalized else all
             if not supports(_supports_platform(row, platform) for platform in platforms):
-                continue
+                return False
         if count and _too_many_users(row, int(count[1])):
-            continue
-        if budget and not _within_budget(row, budget, count[1] if count else None):
-            continue
+            return False
+        return not budget or _within_budget(row, budget, count[1] if count else None)
+
+    rows = {
+        row["offer_id"]: row for term in broad if term
+        for row in catalog.search(term, limit=MAX_CANDIDATES, diversify=True, accepts=eligible)
+    }
+    selected = []
+    seen_families = set()
+    for row in rows.values():
         family = row.get("group_id") or _words(row["name"])
         if family in seen_families:
             continue
@@ -602,6 +606,8 @@ def consult(
         if topics and not _words(generic_query):
             return _discover(catalog, text, _state(None))
     rows, relaxed = _known(catalog, message, query, limit=32 if exclude_cal else MAX_CANDIDATES)
+    if relaxed and strict_item:
+        rows = []
     if not rows:
         if not strict_item and (DISCOVERY.search(text) or topics):
             return _discover(catalog, text, _state(None))
