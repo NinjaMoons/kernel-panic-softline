@@ -13,6 +13,7 @@ from . import backup_scope, discovery_goals, file_history, license_devices, phot
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
+from .catalog_comparison import ComparisonRequest, compare_catalog_facts, comparison_positions
 from .knowledge import store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, renewal_expiry
 from .purpose import discover_purpose, purpose_conflict
@@ -440,6 +441,48 @@ def _result(
     }
     if links := list(documentation):
         result["documentation"] = links
+    return result
+
+
+def _compare_candidates(catalog: SearchCatalog, state: dict[str, Any], request: ComparisonRequest) -> dict[str, Any]:
+    state.update(clarification="catalog_compare", selected_offer_id=None)
+    if request.price_requested:
+        return _result("Для сравнения цен уточните срок и единицу лицензирования. Цену можно посмотреть в карточке каждой позиции.",
+                       state, "C", "clarify")
+    if request.positions is None:
+        return _result("Укажите номера двух разных позиций из текущей подборки. Можно сравнить тип лицензии, редакцию, версию, срок, ОС и наличие.",
+                       state, "C", "clarify")
+    rows = []
+    sources = []
+    for position in request.positions:
+        offer_id = state["candidate_ids"][position - 1]
+        row = catalog.get(offer_id)
+        if row is None or row.get("offer_id") != offer_id:
+            break
+        view = _view(row)
+        revision = row.get("source_revision") or row.get("revision")
+        if not view["url"] or not view["name"] or not isinstance(revision, str) or not revision.strip():
+            break
+        rows.append(view)
+        sources.append({"offer_id": offer_id, "url": view["url"], "revision": revision})
+    if (len(rows) != 2 or sources[0]["offer_id"] == sources[1]["offer_id"]
+            or sources[0]["revision"] != sources[1]["revision"]):
+        return _result("Не удалось подтвердить обе позиции в одной версии каталога. Обновите подборку и повторите сравнение.",
+                       state, "C", "unknown")
+
+    facts = compare_catalog_facts(*rows, labels=request.labels)
+    fields = [
+        {"label": fact.label, "left": fact.left, "right": fact.right}
+        for fact in facts if request.labels or fact.left is not None or fact.right is not None
+    ]
+    options = [{"position": position, "name": row["name"]} for position, row in zip(request.positions, rows)]
+    has_facts = any(field["left"] is not None or field["right"] is not None for field in fields)
+    title = "Сравнение по данным каталога." if has_facts else "Для этих позиций запрошенные сведения в каталоге не подтверждены."
+    lines = [title, *(f"{option['position']}. {option['name']}" for option in options)]
+    lines.extend(f"{field['label']}: {field['left'] or 'не подтверждено'} / {field['right'] or 'не подтверждено'}."
+                 for field in fields)
+    result = _result("\n".join(lines), state, "C", "answered" if has_facts else "unknown")
+    result.update(sources=sources, comparison={"options": options, "fields": fields})
     return result
 
 
@@ -1665,6 +1708,8 @@ def _consult_single(
     text = _clean(_short(message, 2400))
     if not text:
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
+    if not product_hint and not discovery_hint and (comparison := comparison_positions(text, len(current["candidate_ids"]))):
+        return _compare_candidates(catalog, current, comparison)
     if _unclear_item(text):
         return _result("Уточните один нужный артикул. Пока не выбираю позицию.", _state(None), "A", "unknown")
     if unresolved_price_cap(text):

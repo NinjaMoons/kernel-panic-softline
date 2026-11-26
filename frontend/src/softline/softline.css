@@ -150,6 +150,37 @@
   white-space: pre-wrap;
 }
 
+.sl-comparison {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: .86rem;
+  line-height: 1.4;
+}
+
+.sl-comparison caption {
+  padding-bottom: .4rem;
+  text-align: left;
+  font-weight: 650;
+}
+
+.sl-comparison th,
+.sl-comparison td {
+  padding: .4rem .3rem;
+  border-bottom: 1px solid var(--sl-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.sl-comparison th:first-child {
+  width: 30%;
+}
+
+.sl-comparison th span {
+  display: block;
+  font-weight: 450;
+}
+
 .sl-offers {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));

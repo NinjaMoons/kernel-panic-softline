@@ -37,11 +37,17 @@ type Source = {
   revision?: string | null;
 };
 
+type CatalogComparison = {
+  options: { position: number; name: string }[];
+  fields: { label: string; left: string | null; right: string | null }[];
+};
+
 type Consultation = {
   answer: string;
   state: unknown;
   offers: Offer[];
   actions?: { label: string; message: string }[];
+  comparison?: CatalogComparison;
   sources?: Source[];
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
@@ -188,6 +194,33 @@ function AnswerSources({ sources, offers }: { sources: Source[]; offers: Offer[]
   </details>;
 }
 
+function validComparison(comparison?: CatalogComparison): comparison is CatalogComparison {
+  return Array.isArray(comparison?.options) && comparison.options.length === 2
+    && comparison.options.every(option => Number.isInteger(option?.position) && option.position > 0
+      && typeof option.name === 'string')
+    && comparison.options[0].position !== comparison.options[1].position
+    && Array.isArray(comparison.fields) && comparison.fields.length > 0
+    && comparison.fields.every(field => typeof field?.label === 'string'
+      && (field.left === null || typeof field.left === 'string') && (field.right === null || typeof field.right === 'string'));
+}
+
+function ComparisonTable({ options, fields }: CatalogComparison) {
+  return <table className="sl-comparison">
+    <caption>Сравнение по каталогу</caption>
+    <thead><tr>
+      <th scope="col">Характеристика</th>
+      {options.map(option => <th scope="col" key={option.position}>
+        Вариант {option.position}<span>{option.name}</span>
+      </th>)}
+    </tr></thead>
+    <tbody>{fields.map(({ label, left, right }) => <tr key={label}>
+      <th scope="row">{label}</th>
+      <td>{left ?? 'Не подтверждено'}</td>
+      <td>{right ?? 'Не подтверждено'}</td>
+    </tr>)}</tbody>
+  </table>;
+}
+
 function selectedId(state: unknown) {
   if (state && typeof state === 'object' && 'selected_offer_id' in state
     && typeof state.selected_offer_id === 'string') return state.selected_offer_id;
@@ -200,11 +233,21 @@ function clearSelectedOffer(current: unknown) {
   return { ...record, selected_offer_id: null };
 }
 
+function candidateIds(state: unknown): unknown[] {
+  return state && typeof state === 'object' && 'candidate_ids' in state && Array.isArray(state.candidate_ids)
+    ? state.candidate_ids : [];
+}
+
 function candidatePosition(state: unknown, offerId: string): number | undefined {
-  if (state && typeof state === 'object' && 'candidate_ids' in state && Array.isArray(state.candidate_ids)) {
-    const index = state.candidate_ids.indexOf(offerId);
-    if (index >= 0) return index + 1;
-  }
+  const index = candidateIds(state).indexOf(offerId);
+  return index >= 0 ? index + 1 : undefined;
+}
+
+function hasComparableOffers(turn?: Turn): boolean {
+  if (!turn || turn.restored || turn.response.comparison || turn.response.offers.length !== 2) return false;
+  const [left, right] = turn.response.offers;
+  const ids = candidateIds(turn.response.state);
+  return ids.length === 2 && left.offer_id !== right.offer_id && ids.includes(left.offer_id) && ids.includes(right.offer_id);
 }
 
 export function SoftlineChat() {
@@ -525,6 +568,7 @@ export function SoftlineChat() {
     ? { id: currentSession, epoch: epoch.current } : undefined;
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
   const latestTurn = turns.at(-1);
+  const canCompare = hasComparableOffers(latestTurn) && !busy && !dialogueErased && !draft.trim();
   const questionOfferId = selection && selection.offer_id === explicitSelection
     && candidatePosition(state, selection.offer_id) !== undefined ? selection.offer_id : undefined;
   const showQuote = Boolean(latestTurn?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
@@ -590,9 +634,8 @@ export function SoftlineChat() {
         {turns.map(({ message, response, restored }, index) => <div className="sl-turn" key={index}>
           <p className="sl-user-message">{message}</p>
           <div className="sl-answer">
-            {response.answer
-              ? <p>{response.answer}</p>
-              : <p className="muted">Ответ в журнале не сохранён.</p>}
+            {validComparison(response.comparison) ? <ComparisonTable {...response.comparison} />
+              : response.answer ? <p>{response.answer}</p> : <p className="muted">Ответ в журнале не сохранён.</p>}
             {index === turns.length - 1 && !busy && !dialogueErased && !draft.trim() && actions.length > 0
               && <div className="sl-chat-actions" role="group" aria-label="Уточнения для подбора">
                 {actions.map(({ label, message: reply }) => <button type="button" className="secondary"
@@ -602,7 +645,7 @@ export function SoftlineChat() {
                     void send(reply, 'goal');
                   }}>{label}</button>)}
               </div>}
-            {response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
+            {!response.comparison && response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
               {response.offers.map(offer => {
                 const position = index === turns.length - 1 && !restored && !busy && !dialogueErased
                   ? candidatePosition(response.state, offer.offer_id) : undefined;
@@ -611,7 +654,15 @@ export function SoftlineChat() {
                   onSelect={position === undefined ? undefined : () => choose(offer)} />;
               })}
             </div>}
-            <AnswerSources sources={response.sources ?? []} offers={response.offers} />
+            {index === turns.length - 1 && canCompare && <div className="sl-chat-actions">
+              <button type="button" className="secondary" onClick={() => {
+                if (inFlight.current) return;
+                const message = 'Сравните варианты';
+                setDraft(message);
+                void send(message, 'goal');
+              }}>Сравнить варианты</button>
+            </div>}
+            <AnswerSources sources={response.sources ?? []} offers={response.comparison ? [] : response.offers} />
             {Boolean(response.documentation?.length) && <ul className="sl-sources">
               {response.documentation?.map(reference => {
                 const href = sourceUrl(reference.url);
