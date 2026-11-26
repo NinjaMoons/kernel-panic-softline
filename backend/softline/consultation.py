@@ -1008,6 +1008,13 @@ def consult(
             if priority and not file_history.separate_goals(follow_up):
                 return _discover(catalog, follow_up[priority.end():], _state(None))
         if current["clarification"] == "file_history" and not change and not requires_exact_item(follow_up):
+            if file_history.mentions_handy_copy(follow_up):
+                current.update(candidate_ids=[], selected_offer_id=None)
+                answer, status = file_history.HANDY_RESTORE_STEPS, "answered"
+                if follow_up.endswith("?"):
+                    answer, status = "Наличие копии по переписке не подтверждено. " + answer, "unknown"
+                return _result(answer, current, "B", status,
+                               documentation=file_history.FILE_HISTORY_SOURCES[1:])
             if re.match(r"^(?:на будущее\b|(?:хочу|нужно) настроить\b)", follow_up):
                 return _discover(catalog, "хранить прошлые версии файлов. " + follow_up, _state(None))
             if not _named_spans(follow_up)[0] or re.fullmatch(PLATFORM.pattern + r"[.!?]?", follow_up):

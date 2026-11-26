@@ -18,6 +18,11 @@ _NO_COPY = re.compile(
     r"\b(?:без\s+(?:резервн\w+\s+)?копи\w*|нет\s+(?:готов\w+\s+|резервн\w+\s+)?копи\w*"
     r"|(?:готов\w+\s+|резервн\w+\s+)?копи\w*\s+нет|не\s+делал\w*\s+(?:резервн\w+\s+)?копи\w*)\b"
 )
+_HANDY_COPY = re.compile(
+    r"(?:(?:да,?\s+)?(?:резервная\s+)?копия\s+(?:есть|сохранена|хранится)"
+    r"|(?:резервную\s+)?копию\s+(?:делал[аи]?|сделал[аи]?|сохранил[аи]?))"
+    r"\s+(?:в|через)\s+handy\s+backup"
+)
 _ONE_DEVICE = re.compile(r"\b(?:1|один|одного|одном)\s+(?:пк|компьютер\w*|рабоч\w+\s+мест\w*)\b")
 _EXTRA_SCOPE = re.compile(
     r"\b(?:macos|linux|astra|ubuntu|windows\s+server|сервер\w*|нас|nas|облак\w*|onedrive|s3"
@@ -44,6 +49,11 @@ FILE_HISTORY_CONDITION = (
     "Handy Backup восстанавливает файл на выбранную дату, если до изменения была создана "
     "резервная копия и в настройках сохранялись предыдущие версии."
 )
+HANDY_RESTORE_STEPS = (
+    "При создании задачи восстановления в Handy Backup проверьте список доступных версий. "
+    "Выберите копию за нужную дату, если она есть в списке. Если прошлые версии не сохранялись, "
+    "восстановление на эту дату не подтверждено."
+)
 
 
 def requested(text: str) -> bool:
@@ -52,6 +62,10 @@ def requested(text: str) -> bool:
 
 def separate_goals(text: str) -> bool:
     return bool(_MAIL_PROTECTION.search(text) and _FILE_BACKUP.search(text) and _FILE.search(text) and _SEPARATE_GOALS.search(text))
+
+
+def mentions_handy_copy(text: str) -> bool:
+    return _HANDY_COPY.fullmatch(text.rstrip(" .!?")) is not None
 
 
 def guidance(text: str, has_platform: bool, headcount: bool) -> tuple[str, str] | None:
