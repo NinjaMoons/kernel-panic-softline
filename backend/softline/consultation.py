@@ -468,7 +468,8 @@ def _within_budget(row: Offer, budget: re.Match, count: str | None) -> bool:
 
 def consult(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
-    *, selected_offer_id: str | None = None,
+    *, selected_offer_id: str | None = None, product_hint: str | None = None,
+    discovery_hint: str | None = None,
 ) -> dict[str, Any]:
     """Answer one user turn using server-resolved offer IDs and published catalog fields."""
     current = _state(state)
@@ -477,10 +478,15 @@ def consult(
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
     if not selected_offer_id and (policy := store_policy(text)):
         return {**policy, "state": current}
+    if discovery_hint:
+        discovery_state = current if current["path"] == "B" else _state(None)
+        return _discover(catalog, discovery_hint + ". " + text, discovery_state)
     exact_selection = _short(selected_offer_id, 128)
     if exact_selection and exact_selection not in current["candidate_ids"]:
         return _result("Выберите один из вариантов текущей подборки.", current, "C", "clarify")
     query = _query(text, named_product=True)
+    if product_hint and _clean(product_hint) in text:
+        query = _clean(product_hint)
     count = COUNT.search(text)
     budget = BUDGET.search(text)
     required_platforms = PLATFORM_REQUIREMENT.findall(text)

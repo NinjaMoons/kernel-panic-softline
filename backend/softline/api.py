@@ -15,6 +15,7 @@ from backend.metrics import elapsed_ms
 
 from .consultation import consult
 from .index import Catalog
+from .planning import local_planner
 
 
 class Turn(BaseModel):
@@ -52,6 +53,7 @@ def contest_profile(root: Path):
     hosts = ["127.0.0.1", "localhost", "testserver"]
     hosts.extend(host.strip() for host in os.getenv("IK5_SOFTLINE_HOSTS", "").split(",") if host.strip())
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+    planner = local_planner()
 
     def catalog():
         if not path.is_file():
@@ -76,11 +78,15 @@ def contest_profile(root: Path):
         started = perf_counter()
         measured = TimedCatalog(catalog())
         result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
+        planning = {}
+        if planner is not None:
+            result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
         result["telemetry"] = {
             "mode": "catalog_rules", "retrieval_calls": measured.calls,
             "retrieval_ms": round(measured.ms, 3), "elapsed_ms": elapsed_ms(started),
             "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
             "provider_cost_usd": "0", "infrastructure_cost": None,
+            **planning,
         }
         return result
 
