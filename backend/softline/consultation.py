@@ -149,8 +149,9 @@ PROPERTY_ASK = re.compile(
 )
 OTHER_PROPERTY_SCOPE = re.compile(
     r"\b(?:и|или|либо|но|не|без|ключ\w*|активаци\w*|активир\w*|перенос\w*|перенест\w*|"
-    r"возврат\w*|вернуть|цен\w*|стоимост\w*|достав\w*|оплат\w*|скача\w*|"
-    r"куп\w*|покуп\w*|пользовател\w*|устройств\w*|сервер\w*|редакци\w*|верси\w*)\b"
+    r"возврат\w*|вернуть|цен\w*|стоимост\w*|стоит|бюджет\w*|достав\w*|оплат\w*|скача\w*|"
+    r"куп\w*|покуп\w*|пользовател\w*|устройств\w*|сервер\w*|редакци\w*|верси\w*|"
+    r"гостев\w*|хост\w*|системн\w*\s+требован\w*)\b"
     r"|[!?]\s+\S|;"
 )
 EXACT_CATALOG_FIELDS = (
@@ -158,7 +159,8 @@ EXACT_CATALOG_FIELDS = (
     ("Срок действия", re.compile(
         r"\b(?:срок\w*\s+(?:действ\w*|лицензи\w*|подписк\w*)|"
         r"(?:период\w*|длительност\w*)\s+(?:действ\w*|лицензи\w*|подписк\w*)|"
-        r"(?:как долго|сколько|на какой срок)\b[^.!?;]*\b(?:лицензи\w*|подписк\w*))\b"
+        r"(?:как долго|на (?:какой срок|сколько)|сколько\s+(?:времен\w*|длит\w*|действ\w*))"
+        r"\b[^.!?;]*\b(?:лицензи\w*|подписк\w*))\b"
     )),
 )
 REJECT_ITEM_BEFORE = re.compile(
@@ -490,7 +492,12 @@ def _answer_question(
             offer.get("source_revision") or offer.get("revision")
         ):
             answer = f'{view["name"]}. По записи каталога. {exact_field} — {value.rstrip(".")}.'
-            return _result(answer, {**state, "selected_offer_id": None, "candidate_ids": []}, "C", "answered", [offer])
+            follow_up = {**state, "selected_offer_id": None, "candidate_ids": [view["offer_id"]]}
+            return _result(answer, follow_up, "C", "answered", [offer])
+        return _result(
+            f'{view["name"]}. В записи каталога не подтверждено поле «{exact_field}».',
+            {**state, "selected_offer_id": None, "candidate_ids": []}, "C", "unknown",
+        )
     facts = [(key, labels) for key, match, labels in FACTS if match.search(text)]
     if not facts and PLATFORM.search(text):
         facts = [("platform", FACTS[4][2])]
@@ -540,7 +547,7 @@ def _answer_question(
             pieces.extend(confirmed)
         else:
             missing.append(missing_label)
-    if not facts and not exact_field:
+    if not facts:
         view = _view(offer)
         if view["vendor"]:
             pieces.append(f'Производитель — {view["vendor"]}')
@@ -549,11 +556,6 @@ def _answer_question(
         if view["description"]:
             pieces.append(view["description"])
     name = _view(offer)["name"]
-    if exact_field and not pieces:
-        return _result(
-            f"{name}. В записи каталога не подтверждено поле «{exact_field}».",
-            {**state, "selected_offer_id": None, "candidate_ids": []}, "C", "unknown",
-        )
     answer = f"{name}."
     if pieces:
         answer += " По записи каталога. " + ". ".join(piece.rstrip(".") for piece in pieces) + "."
@@ -1136,7 +1138,8 @@ def consult(
     facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
     exact_field = _exact_catalog_field(text)
-    fact_question = bool(exact_field or (facts and FACT_QUESTION.search(text) and not domestic_analogue))
+    other_fact_question = bool(facts and FACT_QUESTION.search(text) and not domestic_analogue)
+    fact_question = bool(exact_field or other_fact_question)
     compatibility_question = fact_question and FACTS[4][1].search(text)
     previous_id = exact_selection or current["selected_offer_id"]
     context_question = (facts or "подробнее" in text) and not query and not requested_license
@@ -1229,7 +1232,7 @@ def consult(
         if not rows:
             return _result(
                 "Название и артикул указывают на разные позиции. Уточните нужную редакцию или артикул.",
-                _state(None), "C" if fact_question else "A", "unknown",
+                _state(None), "C" if other_fact_question else "A", "unknown",
             )
         if exact_field and len(rows) > 1:
             return _result("Код относится к нескольким позициям. Уточните артикул.", _state(None), "C", "unknown")
