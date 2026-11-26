@@ -31,6 +31,18 @@ _TEAM_SIZE = re.compile(
 )
 _INEXACT = re.compile(r"\b(?:около|примерно|от|до|не\s+менее|не\s+более|не|без)\s+$")
 _RANGE = re.compile(r"(?<!\w)\d+\s*[-–—]\s*\d")
+_OS_TOKEN = (
+    r"windows(?:\s+(?:server(?:\s+20\d{2})?|\d{1,2}))?"
+    r"|(?:astra linux|linux|macos|ubuntu|android|ios)(?:\s+\d{1,2}(?:\.\d{1,2}){0,2})?"
+)
+_OS = re.compile(rf"\b(?:{_OS_TOKEN})\b")
+_OS_CLAUSE = re.compile(rf"(?:\b(?:для|под|на|только|и|или|ос)\s+)*{_OS.pattern}")
+_SIZE_CLAUSE = re.compile(
+    r"(?:\b(?:около|примерно|не\s+менее|не\s+более|от|до|не|без)\s+)?" + _TEAM_SIZE.pattern
+)
+_FOLLOW_UP_FILLER = re.compile(r"\b(?:нужн\w*|пожалуйста|давайте|хоч\w*)\b")
+_FOLLOW_UP_CONNECTOR = re.compile(r"\b(?:а|на|для|под|только|ос|и|или|не|без)\b")
+_RESIDUE_WORD = re.compile(r"[a-zа-яё0-9]+")
 _CATEGORY = "графические редакторы"
 
 SEARCH_TERMS = ("alivecolors business", "paintshop pro 2023 ultimate")
@@ -61,6 +73,23 @@ def unsupported_scope(text: str) -> bool:
 
 def perpetual_only(text: str) -> bool:
     return bool(_PERPETUAL.search(text))
+
+
+def replace_constraints(previous: str, follow_up: str) -> str | None:
+    """Keep the photo request when the new turn only replaces the seat count or OS."""
+    previous = previous.casefold().replace("ё", "е")
+    follow_up = follow_up.casefold().replace("ё", "е")
+    if _NAMED.search(follow_up) or not (_TEAM_SIZE.search(follow_up) or _OS.search(follow_up)):
+        return None
+    residue = _FOLLOW_UP_CONNECTOR.sub(
+        " ", _FOLLOW_UP_FILLER.sub(" ", _OS_CLAUSE.sub(" ", _SIZE_CLAUSE.sub(" ", follow_up))),
+    )
+    if _RESIDUE_WORD.search(residue):
+        return None
+    updated = _SIZE_CLAUSE.sub(" ", previous) if _TEAM_SIZE.search(follow_up) else previous
+    if _OS.search(follow_up):
+        updated = _OS_CLAUSE.sub(" ", updated)
+    return " ".join(f"{updated} {follow_up}".split())
 
 
 def requested_size(text: str) -> tuple[int | None, bool]:
