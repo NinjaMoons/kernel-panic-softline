@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import file_history
+from . import file_history, photo_editing
 from .knowledge import store_policy
 from .license_facts import license_lifecycle
 from .purpose import discover_purpose, purpose_conflict
@@ -343,6 +343,15 @@ def _named_spans(text: str) -> tuple[list[str], bool]:
     return phrases, rejected
 
 
+def _exact_catalog_title(offer: Offer, name: str) -> bool:
+    # Parenthesized license labels can separate an edition from its product name.
+    title = re.sub(
+        r"\(\s*(?:лицензия|license)\s+(standard|professional|pro|enterprise|business|ultimate)\s*\)",
+        r" \1 ", _short(offer.get("name")), flags=re.I,
+    )
+    return title_has_name(offer, name.split()) or title_has_name({**offer, "name": title}, name.split())
+
+
 def _agrees_with_reference(offer: Offer, text: str) -> bool:
     reference = SKU_REFERENCE.search(text)
     if reference and reference[1].rstrip(".") not in {
@@ -350,7 +359,7 @@ def _agrees_with_reference(offer: Offer, text: str) -> bool:
     }:
         return False
     names, _ = _named_spans(SKU_REFERENCE.sub(" ", text))
-    return all(title_has_name(offer, name.split()) for name in names if not PLATFORM.fullmatch(name))
+    return all(_exact_catalog_title(offer, name) for name in names if not PLATFORM.fullmatch(name))
 
 
 def _known(catalog: SearchCatalog, message: str, query: str, *, limit: int = MAX_CANDIDATES) -> tuple[list[Offer], bool]:
@@ -573,6 +582,54 @@ def _discover_file_history(catalog: SearchCatalog, text: str, state: dict[str, A
     )
 
 
+def _discover_photo_editing(catalog: SearchCatalog, text: str, state: dict[str, Any]) -> dict[str, Any]:
+    state["clarification"] = "photo_scope"
+    platforms = set(PLATFORM.findall(text))
+    if not platforms or re.search(r"\b(?:не|без)\s+(?:для\s+)?" + PLATFORM.pattern, text):
+        return _result("На какой ОС вы будете ретушировать снимки и работать с цветом?", state, "B", "clarify")
+    size, ambiguous_size = photo_editing.requested_size(text)
+    if ambiguous_size:
+        return _result("Уточните число рабочих мест для фоторедактора.", state, "B", "clarify")
+    if platforms != {"windows"} or photo_editing.unsupported_scope(text):
+        return _result(
+            "Подходящую редакцию фоторедактора для этих условий пока не удалось подтвердить. "
+            "Уточните ОС или требования к лицензированию.",
+            state, "B", "unknown",
+        )
+    _, license_kind = _license_request(text)
+    budget = BUDGET.search(text)
+    perpetual = photo_editing.perpetual_only(text)
+
+    def eligible(row: Offer) -> bool:
+        family = photo_editing.family(row)
+        if not family or (license_kind and license_lifecycle(row).kind != license_kind):
+            return False
+        if (perpetual or (size is not None and size > 1)) and family != "alivecolors":
+            return False
+        if family == "alivecolors" and not _fits_user_count(row, size or 1):
+            return False
+        return not budget or _within_budget(row, budget, str(size) if size and size > 1 else None)
+
+    selected: dict[str, Offer] = {}
+    for term in photo_editing.SEARCH_TERMS:
+        for row in catalog.search(term, limit=4, accepts=eligible):
+            family = photo_editing.family(row)
+            if family and family not in selected:
+                selected[family] = row
+    if not selected:
+        return _result(
+            "Для этих условий не нашёл подтверждённой коммерческой лицензии на фоторедактор. "
+            "Уточните число рабочих мест, тип лицензии или бюджет.",
+            state, "B", "unknown",
+        )
+    state.update(clarification="", candidate_ids=[row["offer_id"] for row in selected.values()])
+    answer = "Найдены коммерческие варианты для ретуши и коррекции цвета под Windows."
+    if size and size > 1:
+        answer += " Диапазон по числу пользователей подтверждён каталогом. Общее число лицензий и сумму нужно сверить."
+    references = [source for family in selected for source in photo_editing.DOCUMENTATION[family]]
+    return _result(answer, state, "B", "results", selected.values(), documentation=references)
+
+
 def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
     previous = state["requirements"]
     requirements = (previous + " " + message).strip()[-700:]
@@ -584,11 +641,14 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     scientific = discover_scientific_purpose(normalized)
     existing_purpose = discover_purpose(normalized)
     history = file_history.requested(normalized)
-    if purpose_conflict(normalized) or sum(bool(goal) for goal in (scientific, existing_purpose, history)) > 1:
+    photo = photo_editing.requested(normalized)
+    if purpose_conflict(normalized) or sum(bool(goal) for goal in (scientific, existing_purpose, history, photo)) > 1:
         state["clarification"] = "goal"
         return _result("Уточните, какую из задач нужно решить первой.", state, "B", "clarify")
     if history:
         return _discover_file_history(catalog, normalized, state)
+    if photo:
+        return _discover_photo_editing(catalog, normalized, state)
     purpose = scientific or existing_purpose
     if _unclear_count(normalized):
         state["clarification"] = "scope"
@@ -624,10 +684,26 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
                 "По этой ОС или версии системы подходящая позиция для вычислений не подтверждена.",
                 state, "B", "unknown", documentation=SCIENTIFIC_SOURCES,
             )
+        if not scientific.supports_request(normalized):
+            return _result(
+                "Для заданного масштаба или дополнительных функций подходящая лицензия не подтверждена.",
+                state, "B", "unknown", documentation=SCIENTIFIC_SOURCES,
+            )
         if scientific.needs_buyer_question(normalized):
             return _result(
                 f"Для Windows можно рассмотреть {SCIENTIFIC_PRODUCT_NAME}. "
-                "Кто будет покупать лицензию: организация, учебное заведение, госучреждение или частное лицо?",
+                "Кто будет покупать лицензию: коммерческая организация, учебное заведение, госучреждение или частное лицо?",
+                state, "B", "clarify", documentation=SCIENTIFIC_SOURCES,
+            )
+        if scientific.buyer_is_personal(normalized):
+            return _result(
+                "В каталоге пока не удалось подтвердить условия продажи SMath Studio частному лицу.",
+                state, "B", "unknown", documentation=SCIENTIFIC_SOURCES,
+            )
+        if scientific.needs_duration_question(normalized):
+            state["clarification"] = "science_duration"
+            return _result(
+                "На какой срок нужна лицензия SMath Studio? Например, на год или бессрочно.",
                 state, "B", "clarify", documentation=SCIENTIFIC_SOURCES,
             )
     if state["clarification"] != "scope" and count is None and not platforms:
@@ -655,7 +731,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
             or not purpose.confirms_platform_scope(row, normalized)
         ):
             return False
-        if scientific and not scientific.confirms_buyer(row, normalized):
+        if scientific and not (scientific.confirms_buyer(row, normalized) and scientific.confirms_duration(row, normalized)):
             return False
         if (
             purpose and purpose.key == "vm_backup" and VM_HOST_CONTEXT.search(normalized)
@@ -695,12 +771,15 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
 
     rows = {
         row["offer_id"]: row for term in broad if term
-        for row in catalog.search(term, limit=8 if purpose else MAX_CANDIDATES, diversify=True, accepts=eligible)
+        for row in catalog.search(
+            term, limit=8 if purpose else MAX_CANDIDATES, diversify=not scientific, accepts=eligible,
+        )
     }
     selected = []
     seen_families = set()
     for row in rows.values():
-        family = row.get("group_id") or _words(row["name"])
+        family = (_clean(_attrs(row).get("Версия") or row["name"]) if scientific
+                  else row.get("group_id") or _words(row["name"]))
         if family in seen_families:
             continue
         seen_families.add(family)
@@ -711,7 +790,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         if scientific:
             state["clarification"] = "scope"
             return _result(
-                "Для указанных условий подходящая лицензия пока не подтверждена. Уточните тип покупателя или условия.",
+                "Для указанных условий подходящая лицензия пока не подтверждена. Уточните тип покупателя или срок.",
                 state, "B", "unknown", documentation=SCIENTIFIC_SOURCES,
             )
         return _result(
@@ -831,6 +910,9 @@ def consult(
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
+        if science := discover_scientific_purpose(current["requirements"]):
+            if revised := science.replace_duration(current["requirements"], follow_up):
+                return _discover(catalog, revised, _state(None))
         if current["clarification"] == "goal" and file_history.separate_goals(current["requirements"]):
             priority = re.match(r"^(?:давайте\s+)?(?:сначала|только)\s+", follow_up)
             if priority and not file_history.separate_goals(follow_up):
@@ -915,20 +997,24 @@ def consult(
     anchored_rows = []
     name = None
     rejected_name = False
-    if not strict_item:
+    strict_name = strict_item and "именно" in text and not SKU_REFERENCE.search(text)
+    if not strict_item or strict_name:
         names, rejected_name = _named_spans(search_text)
         if len(names) > 1 or (rejected_name and not names):
             return _result("Уточните одно нужное название и редакцию.", _state(None), "A", "unknown")
         if len(names) == 1:
             name = names[0]
-        if name and name != query:
+        if name and (strict_name or name != query):
             anchored_rows = catalog.search(name, limit=32 if requested_license or exclude_cal else MAX_CANDIDATES,
-                                           accepts=lambda row: title_has_name(row, name.split()))
+                                           accepts=lambda row: _exact_catalog_title(row, name) if strict_name else title_has_name(row, name.split()))
             if anchored_rows:
                 query = name
                 remembered_query = query + " без cal" if exclude_cal else query
     if not strict_item and not anchored_rows and not rejected_name:
-        if file_history.requested(text) or file_history.separate_goals(text) or discover_scientific_purpose(text):
+        if (
+            file_history.requested(text) or file_history.separate_goals(text)
+            or photo_editing.requested(text) or discover_scientific_purpose(text)
+        ):
             return _discover(catalog, text, _state(None))
     if not strict_item and not anchored_rows and not rejected_name and not fact_question:
         if discover_purpose(text) or purpose_conflict(text):
@@ -948,7 +1034,7 @@ def consult(
     if requested_license == "ambiguous":
         return _result(LICENSE_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
     lookup_limit = 32 if exclude_cal or requested_license else MAX_CANDIDATES
-    if anchored_rows or rejected_name:
+    if anchored_rows or rejected_name or (strict_name and name):
         rows, relaxed = anchored_rows, False
     else:
         rows, relaxed = _known(catalog, message, query, limit=lookup_limit)

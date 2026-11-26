@@ -27,7 +27,7 @@ _BUYER_TYPES = {
     "academic": re.compile(r"\b(?:вуз\w*|университет\w*|образовательн\w*\s+учрежден\w*|"
                           r"учебн\w*\s+организаци\w*)\b"),
     "public": re.compile(r"\b(?:государственн\w*\s+учрежден\w*|госучрежден\w*)\b"),
-    "personal": re.compile(r"\b(?:физлиц\w*|физическ\w*\s+лиц\w*|"
+    "personal": re.compile(r"\b(?:физлиц\w*|(?:физическ\w*|частн\w*)\s+лиц\w*|"
                           r"личн\w*\s+(?:использован\w*|целей|цели)|ип)\b"),
 }
 _OTHER_PLATFORM_OR_FEATURE = re.compile(
@@ -127,6 +127,7 @@ def _duration_phrases(text: str):
         if (
             match["lead"] or match["license"] or re.fullmatch(_DURATION_PERPETUAL, _text(match["value"]))
             or _DURATION_CONTEXT.search(text, 0, match.start())
+            or _DURATION_APPROXIMATED.search(text, 0, match.start())
             or (i > 0 and _DURATION_JOIN.fullmatch(text[matches[i - 1].end():match.start()]))
             or (i + 1 < len(matches) and _DURATION_JOIN.fullmatch(text[match.end():matches[i + 1].start()]))
         ):
@@ -197,6 +198,9 @@ class ScientificPurpose:
     def needs_buyer_question(self, text: str) -> bool:
         return _buyer(text) is None
 
+    def buyer_is_personal(self, text: str) -> bool:
+        return _buyer(text) == "personal"
+
     def confirms_buyer(self, row: Mapping, text: str) -> bool:
         buyer = _buyer(text)
         attrs = _attrs(row)
@@ -226,16 +230,27 @@ class ScientificPurpose:
 
     def replace_duration(self, previous: str, follow_up: str) -> str | None:
         standalone = _STANDALONE_DURATION.fullmatch(_text(follow_up))
-        if standalone is None:
-            return None
-        duration = _duration_value(standalone["value"])
+        if standalone:
+            duration = _duration_value(standalone["value"])
+            position = "Бессрочная лицензия." if duration == "perpetual" else f"На {duration} мес."
+        else:
+            position = _text(follow_up)
+            spans = _duration_spans(position)
+            remaining = position
+            for start, end in reversed(spans):
+                remaining = remaining[:start] + " " + remaining[end:]
+            if not spans or remaining.strip(" .,:;!?"):
+                return None
         if _STANDALONE_DURATION.fullmatch(_text(previous)):
             previous = ""
         else:
             for start, end in reversed(_duration_spans(previous)):
                 previous = previous[:start] + " " + previous[end:]
-        position = "Бессрочная лицензия." if duration == "perpetual" else f"На {duration} мес."
         return f"{previous.rstrip(' .,:;')}. {position}" if previous.strip(" .,:;") else position
+
+    def supports_request(self, text: str) -> bool:
+        text = _text(text)
+        return not (_OTHER_PLATFORM_OR_FEATURE.search(text) or _UNVERIFIED_SCALE.search(text))
 
     def confirms_capacity(self, row: Mapping, text: str) -> bool:
         # Without a confirmed scale, put only a documented entry tier under consideration.

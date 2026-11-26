@@ -85,7 +85,7 @@ class LocalPlanner:
         if (
             baseline["status"] not in {"clarify", "unknown"}
             or baseline["offers"] or baseline["sources"] or baseline.get("documentation")
-            or baseline["state"]["clarification"] == "file_history"
+            or baseline["state"]["clarification"] in {"file_history", "photo_scope"}
             or (baseline["path"], baseline["status"]) == ("A", "unknown")
         ):
             return baseline, {}
