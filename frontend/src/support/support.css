@@ -14,6 +14,7 @@
 
 .support-detail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .7rem;
   margin-top: 1rem;
   padding-top: 1rem;

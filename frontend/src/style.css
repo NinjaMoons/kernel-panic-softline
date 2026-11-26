@@ -314,7 +314,7 @@ textarea { resize: vertical; }
   .header-inner, main { width: calc(100% - 32px); }
   .header-inner { flex-wrap: wrap; gap: .55rem 1rem; min-width: 0; }
   nav { flex-wrap: wrap; min-width: 0; max-width: 100%; }
-  .client-grid, .manager-grid { grid-template-columns: 1fr; }
+  .client-grid, .manager-grid, .manager-grid .side { grid-template-columns: minmax(0, 1fr); }
   .chat { min-height: 410px; height: 65vh; }
   .manager-grid > aside { grid-row: auto; }
 }
@@ -328,6 +328,8 @@ textarea { resize: vertical; }
   .page-heading { align-items: flex-start; flex-direction: column; gap: .65rem; }
   .page-heading p { font-size: .9rem; }
   .composer, .messages, .panel-heading { padding-left: .8rem; padding-right: .8rem; }
+  .manager-grid .panel-heading { flex-wrap: wrap; }
+  .manager-grid .case-list { overflow-wrap: anywhere; }
   .composer-row { grid-template-columns: 1fr; }
   .composer-row button { justify-self: end; }
   .message { max-width: 93%; }
