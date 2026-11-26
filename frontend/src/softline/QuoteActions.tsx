@@ -275,6 +275,8 @@ export function QuoteManager() {
   const [journalEnabled, setJournalEnabled] = useState(false);
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(false);
   const [draftEvent, setDraftEvent] = useState<string>();
+  const selectedEvent = useRef<{ id: string }>();
+  const journalRefreshSerial = useRef(0);
   const [journal, setJournal] = useState<Array<{
     event_id: string; created_at: string; question: string; answer: string | null; outcome: string;
     sources: Array<{ offer_id: string | null; revision: string | null }>;
@@ -295,11 +297,31 @@ export function QuoteManager() {
 
   useEffect(() => { void refresh(); }, []);
 
+  function selectDraftEvent(eventId: string) {
+    selectedEvent.current = { id: eventId };
+    setDraftEvent(eventId);
+  }
+
   async function refreshJournal() {
     setError('');
+    const serial = ++journalRefreshSerial.current;
     try {
-      setJournal(await api<NonNullable<typeof journal>>('/api/softline/journal/manager/recent'));
+      const recent = await api<NonNullable<typeof journal>>('/api/softline/journal/manager/recent');
+      if (serial !== journalRefreshSerial.current) return;
+      setJournal(recent);
+      const selected = selectedEvent.current;
+      if (!selected || recent.some(event => event.event_id === selected.id)) return;
+      try {
+        await api(`/api/softline/knowledge/manager/context/${encodeURIComponent(selected.id)}`);
+      } catch (problem) {
+        if (serial !== journalRefreshSerial.current || selectedEvent.current !== selected) return;
+        if (problem instanceof ApiError && problem.status === 404) {
+          selectedEvent.current = undefined;
+          setDraftEvent(current => current === selected.id ? undefined : current);
+        }
+      }
     } catch (problem) {
+      if (serial !== journalRefreshSerial.current) return;
       setJournal(null);
       setError(errorText(problem));
     }
@@ -354,7 +376,7 @@ export function QuoteManager() {
         {event.sources.map((source, i) =>
           <p key={i}>Источник {source.offer_id || 'справка'} · {source.revision || 'версия не указана'}</p>)}
         {knowledgeEnabled && event.outcome === 'manager_request' && <button type="button"
-          onClick={() => setDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
+          onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </details>)}
     </section>}
     {authenticated && knowledgeEnabled && <KnowledgeReview eventId={draftEvent} />}
