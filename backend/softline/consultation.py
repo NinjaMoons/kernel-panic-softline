@@ -145,8 +145,18 @@ PROPERTY_ASK = re.compile(
     r"подскаж\w*|уточните|назовите|скажите)\b"
 )
 PROPERTY_DIRECTIVE = re.compile(
-    r"\b(?:отправьте|пришлите|сообщите|напишите|покажите|укажите)"
+    r"\b(?:отправьте|пришлите|сообщите|напишите|покажите|укажите|посмотрите|прочитайте)"
     r"(?:,?\s+пожалуйста,?)?\s+$"
+)
+PROPERTY_INFO_NEED = re.compile(r"\bнуж(?:ен|на|но|ны)\s+(?:перечень|список|значение|сведения\s+о)\s+$")
+PROPERTY_TERM_NEED = re.compile(r"\bнуж(?:ен|на)\s+$")
+PROPERTY_GREETING = re.compile(
+    r"^(?:здравствуйте|приветствую|добр(?:ый\s+(?:день|вечер)|ое\s+утро))"
+    r"(?:\s*[,!.]+\s*|[ \t]*\n\s*)"
+)
+PROPERTY_FIELD_LOOKUP = re.compile(
+    r"\bчто(?:\s+в (?:карточке|каталоге|записи))?\s+(?:указано|записано|написано)"
+    r"(?:\s+в (?:карточке|каталоге|записи))?\s+в\s+(?:поле|атрибуте|графе)\s*[«\"“]?\s*$"
 )
 REFERENCED_EDITION = re.compile(
     r"\b(?:эт(?:а|ой|у)|(?:данн|указанн|выбранн|текущ)(?:ая|ой|ую))\s+"
@@ -162,20 +172,27 @@ OTHER_PROPERTY_SCOPE = re.compile(
     r"|\b(?:на (?:электронную )?почту|по (?:электронной )?почте|(?:на|по) e-?mail"
     r"|в (?:telegram|телеграм\w*|whats\s*app|ватсап\w*|мессенджер\w*))\b"
     r"|\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b"
-    r"|[!?]\s+\S|;"
+    r"|[.!?]\s+\S|;"
 )
+DURATION_NOUN = r"(?:срок\w*|период\w*|длительност\w*|продолжительност\w*)"
 EXACT_CATALOG_FIELDS = (
     ("Операционная система", re.compile(r"\b(?:ос|операционн\w*\s+систем\w*)\b")),
     ("Срок действия", re.compile(
-        r"\b(?:срок\w*\s+(?:действ\w*|лицензи\w*|подписк\w*)|"
-        r"(?:период\w*|длительност\w*)\s+(?:действ\w*|лицензи\w*|подписк\w*)|"
+        r"\b(?:" + DURATION_NOUN + r"\s+(?:(?:самой|этой|данной|указанной)\s+)?"
+        r"(?:действ\w*|лицензи\w*|подписк\w*)|"
         r"(?:как долго|на (?:какой срок|сколько)|сколько\s+(?:времен\w*|длит\w*|действ\w*))"
         r"\b[^.!?;]*\b(?:лицензи\w*|подписк\w*))\b"
     )),
 )
 PROMOTION_DURATION = re.compile(
-    r"\b(?:(?:срок\w*|период\w*|длительност\w*)\s+(?:действ\w*\s+)?|действу\w*\s+)"
+    r"\b(?:" + DURATION_NOUN + r"\s+(?:действ\w*\s+)?|действу\w*\s+)"
     r"(?:акци\w*|скид\w*|промо\w*|купон\w*)\b"
+)
+SUPPORT_DURATION = re.compile(
+    r"\b" + DURATION_NOUN + r"\s+(?:действ\w*\s+)?(?:гаранти\w*|(?:техническ\w*\s+)?поддержк\w*)\b"
+)
+PERSONAL_LICENSE_DURATION = re.compile(
+    r"\b" + DURATION_NOUN + r"\s+(?:действ\w*\s+)?(?:моей|нашей|активированн\w*)\s+(?:лицензи\w*|подписк\w*)\b"
 )
 EXPIRATION_QUESTION = re.compile(
     r"\b(?:дат\w*\s+окончани\w*|когда\s+(?:законч\w*|заканчива\w*|истеч\w*|истека\w*)"
@@ -382,12 +399,17 @@ def requires_exact_item(text: str) -> bool:
 def _outside_catalog_duration(text: str) -> str | None:
     if PROMOTION_DURATION.search(text):
         return "срок акции или скидки"
+    if SUPPORT_DURATION.search(text):
+        return "срок гарантии или поддержки"
+    if PERSONAL_LICENSE_DURATION.search(text):
+        return "срок конкретной лицензии"
     if EXPIRATION_QUESTION.search(text) and LICENSE_DURATION_SUBJECT.search(text):
         return "дата окончания или оставшийся срок лицензии"
     return None
 
 
 def _exact_catalog_field(text: str) -> str | None:
+    text = PROPERTY_GREETING.sub("", text, count=1)
     references = list(SKU_REFERENCE.finditer(text))
     if len(references) != 1 or not requires_exact_item(text):
         return None
@@ -406,7 +428,12 @@ def _exact_catalog_field(text: str) -> str | None:
     if len(fields) != 1:
         return None
     label, match = fields[0]
-    if PROPERTY_ASK.search(wording) or PROPERTY_DIRECTIVE.search(wording[:match.start()]):
+    prefix = wording[:match.start()]
+    if (
+        PROPERTY_ASK.search(wording) or PROPERTY_DIRECTIVE.search(prefix)
+        or PROPERTY_FIELD_LOOKUP.search(prefix) or PROPERTY_INFO_NEED.search(prefix)
+        or (label == "Срок действия" and PROPERTY_TERM_NEED.search(prefix))
+    ):
         return label
     return None
 
