@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from . import backup_scope, discovery_goals, file_history, license_devices, photo_editing
+from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
 from .knowledge import store_policy
@@ -68,12 +69,6 @@ PLATFORM_REQUIREMENT = re.compile(
     r"\b(?:для|под|на|только|совместим\w*\s+с|поддержк\w*|поддержива\w*(?:\s+ли)?)"
     r"\s+(?:ос\s+)?(" + PLATFORM.pattern + ")"
 )
-BUDGET = re.compile(
-    r"(?:не дороже|не более|бюджет(?:ом)?(?: до)?|до)\s+"
-    r"(\d(?:[\d ]{0,11}\d)?(?:[,.]\d{1,2})?)\s*"
-    r"(₽|рубл(?:ь|я|ей)\b|руб\b\.?|р\b\.?|rub\b|rur\b|usd\b|eur\b|доллар\w*\b|евро\b|[$€])"
-)
-EXPLICIT_PRICE_CAP = re.compile(r"\b(?:не дороже|бюджет(?:ом)?(?: до)?)\s+\d")
 _PACKAGE_BUDGET = re.compile(
     r"\b(?:на|за|для)\s+(?:(?:весь|целый)\s+(?:пакет|комплект)|всю\s+лицензию)\b"
 )
@@ -306,6 +301,7 @@ _SHARED_PLATFORM_REPLY = re.compile(
     r"(?:у\s+нас\s+|используем\s+|работаем\s+на\s+|(?:для|под|на)\s+)?"
     r"(" + PLATFORM.pattern + r")[.!?]?"
 )
+_PLATFORM_CORRECTION_PREFIX = re.compile(r"^(?:а\s+)?(?:точнее|уточню)\b[\s,:]+")
 CONSTRAINT_CONNECTORS = re.compile(r"\b(?:а|на|для|под|только|ос|и|или|не|без)\b")
 
 
@@ -813,6 +809,14 @@ def _answer_question(
     message: str, state: dict[str, Any], offer: Offer, *, exact_field: str | None = None,
 ) -> dict[str, Any]:
     text = _clean(message)
+    if budget := BUDGET.search(text):
+        devices, _ = license_devices.requested_devices(text)
+        count = COUNT.search(text)
+        if not _within_budget(offer, budget, str(devices) if devices else count[1] if count else None):
+            follow_up = {**state, "clarification": "price_cap", "requirements": text,
+                         "candidate_ids": [], "selected_offer_id": None}
+            return _result("Цена для выбранной позиции и условий в указанном бюджете не подтверждена.",
+                           follow_up, "C", "unknown")
     term = purchase_term(text)
     if term.ambiguous or (term.duration and not _confirmed_purchase_term(offer, term.duration)):
         follow_up = {**state, "clarification": "purchase_term", "requirements": text,
@@ -1094,6 +1098,9 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[],
                  device_count=None, device_personal=False)
     normalized = _clean(requirements)
+    if unresolved_price_cap(normalized):
+        state["clarification"] = "price_cap"
+        return _result("Укажите один предел цены с валютой.", state, "B", "clarify")
     term = purchase_term(normalized)
     if term.ambiguous:
         state["clarification"] = "purchase_term"
@@ -1434,7 +1441,7 @@ def _within_budget(row: Offer, budget: re.Match, count: str | None) -> bool:
         return False
     try:
         offer_price = Decimal(str(row.get("price")))
-        ceiling = Decimal(budget[1].replace(" ", "").replace(",", "."))
+        ceiling = budget_amount(budget[1])
         return offer_price.is_finite() and 0 < offer_price <= ceiling
     except InvalidOperation:
         return False
@@ -1660,8 +1667,9 @@ def _consult_single(
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
     if _unclear_item(text):
         return _result("Уточните один нужный артикул. Пока не выбираю позицию.", _state(None), "A", "unknown")
-    if EXPLICIT_PRICE_CAP.search(text) and BUDGET.search(text) is None:
-        return _result("Укажите предел цены с валютой.", _state(None), "A", "unknown")
+    if unresolved_price_cap(text):
+        return _result("Укажите один предел цены с валютой.", _state({"clarification": "price_cap"}),
+                       "C" if selected_offer_id else "A", "unknown")
     if not selected_offer_id and (policy := store_policy(text)):
         return {**policy, "state": current}
     if not selected_offer_id and _OWNED_SUPPORT.search(text) and _ALREADY_OWNED.search(text):
@@ -1712,6 +1720,14 @@ def _consult_single(
                 return _discover(catalog, "хранить прошлые версии файлов. " + follow_up, _state(None))
             if not _named_spans(follow_up)[0] or re.fullmatch(PLATFORM.pattern + r"[.!?]?", follow_up):
                 return _discover(catalog, follow_up, current)
+        same_goal = not change or "теперь" in change[0]
+        previous = current["requirements"]
+        if (same_goal and previous and not current["selected_offer_id"]
+                and current["clarification"] not in {"goal", "goal_priority"}
+                and not VM_HOST_CONTEXT.search(previous)):
+            correction = _PLATFORM_CORRECTION_PREFIX.sub("", follow_up, count=1)
+            if platform := _SHARED_PLATFORM_REPLY.fullmatch(correction):
+                follow_up = f"для {platform[1]}"
         explicit_scope = (
             re.match(r"^(?:для|под|на|только|не|без)\b", follow_up)
             or COUNT.search(follow_up) or license_devices.DEVICE_COUNT.search(follow_up) or BUDGET.search(follow_up)
@@ -1720,12 +1736,9 @@ def _consult_single(
         if (change and explicit_scope) or (not change and not current["selected_offer_id"] and (
             explicit_scope or current["clarification"]
         )):
-            previous = current["requirements"]
             if current["clarification"] == "device_unit" and license_devices.requested_devices(follow_up)[0]:
                 previous = _DISCOVERY_USER_CLAUSE.sub(" ", previous)
-            updated = _discovery_update(
-                follow_up, previous, same_goal=not change or "теперь" in change[0],
-            )
+            updated = _discovery_update(follow_up, previous, same_goal=same_goal)
             if updated is not None and current["requirements"]:
                 current["requirements"] = updated
                 return _discover(catalog, follow_up, current)
@@ -1983,8 +1996,14 @@ def _consult_single(
         compatible = any if "или" in text else all
         rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
     if budget:
+        had_candidates = bool(rows)
         quantity_for_budget = count[1] if count else str(devices) if devices else None
         rows = [row for row in rows if _within_budget(row, budget, quantity_for_budget)]
+        if had_candidates and not rows:
+            capped = _state({"query": remembered_query, "requirements": text, "clarification": "price_cap"})
+            return _result("Подтверждённой позиции в указанном бюджете не нашёл. "
+                           "Могу проверить другой артикул или новый предел цены.",
+                           capped, "C" if fact_question else "A", "unknown")
     if term.duration:
         rows = [row for row in rows if _confirmed_purchase_term(row, term.duration)]
         if not rows:
