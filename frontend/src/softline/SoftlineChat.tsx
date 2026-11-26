@@ -181,22 +181,9 @@ export function SoftlineChat() {
   const sessionId = useRef<string>();
   const pendingRequest = useRef<{ id?: string; message: string; offerId?: string }>();
   const epoch = useRef(0);
-  const memoryTicket = useRef(0);
-  const memoryState = useRef<MemoryStatus['state'] | null>(null);
+  const memoryRead = useRef<{ id: string; token: number }>();
   const sessionMemoryEnabledRef = useRef(false);
   sessionMemoryEnabledRef.current = sessionMemoryEnabled;
-
-  function applyMemory(status: MemoryStatus | null) {
-    memoryState.current = status?.state ?? null;
-    setMemory(status);
-  }
-
-  function memoryStillCurrent(id: string, token: number, ticket: number) {
-    return sessionMemoryEnabledRef.current
-      && ticket === memoryTicket.current
-      && token === epoch.current
-      && sessionId.current === id;
-  }
 
   useEffect(() => {
     void api<{ features?: { journal?: boolean; session_memory?: boolean } }>('/api/health')
@@ -249,13 +236,11 @@ export function SoftlineChat() {
   }, [turns, sending, restoring]);
 
   useEffect(() => {
-    if (!sessionMemoryEnabled) return;
+    if (!sessionMemoryEnabled || (memory?.state !== 'pending' && memory?.state !== 'running')) return;
     const onReturn = () => {
       if (document.visibilityState !== 'visible' || inFlight.current) return;
       const id = sessionId.current;
-      const state = memoryState.current;
       if (!isSessionUuid(id)) return;
-      if (state !== 'pending' && state !== 'running') return;
       void refreshMemory(id, epoch.current);
     };
     document.addEventListener('visibilitychange', onReturn);
@@ -264,21 +249,25 @@ export function SoftlineChat() {
       document.removeEventListener('visibilitychange', onReturn);
       window.removeEventListener('focus', onReturn);
     };
-  }, [sessionMemoryEnabled]);
+  }, [sessionMemoryEnabled, memory?.state]);
 
   async function refreshMemory(id: string, token: number) {
     if (!sessionMemoryEnabledRef.current || !isSessionUuid(id)) return;
     if (token !== epoch.current || sessionId.current !== id) return;
-    const ticket = ++memoryTicket.current;
+    if (memoryRead.current?.id === id && memoryRead.current.token === token) return;
+    const request = { id, token };
+    memoryRead.current = request;
     try {
       const status = parseMemoryStatus(
         await api(`/api/softline/journal/sessions/${id}/memory`),
       );
-      if (!memoryStillCurrent(id, token, ticket)) return;
-      applyMemory(status);
+      if (sessionMemoryEnabledRef.current && token === epoch.current && sessionId.current === id) {
+        setMemory(status);
+      }
     } catch {
-      if (!memoryStillCurrent(id, token, ticket)) return;
-      applyMemory(null);
+      // Keep the last known state so a later return can retry a temporary error.
+    } finally {
+      if (memoryRead.current === request) memoryRead.current = undefined;
     }
   }
 
@@ -287,9 +276,8 @@ export function SoftlineChat() {
     const message = draft.trim();
     if (!message || inFlight.current || restoring) return;
     const token = ++epoch.current;
-    memoryTicket.current += 1;
     inFlight.current = true;
-    applyMemory(null);
+    setMemory(null);
     setSending(true);
     setError('');
     try {
@@ -355,12 +343,11 @@ export function SoftlineChat() {
 
   function reset() {
     epoch.current += 1;
-    memoryTicket.current += 1;
     inFlight.current = false;
     sessionId.current = undefined;
     pendingRequest.current = undefined;
     clearStoredSessionId();
-    applyMemory(null);
+    setMemory(null);
     setTurns([]);
     setDraft('');
     setState(undefined);
