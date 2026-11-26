@@ -149,6 +149,9 @@ PROPERTY_DIRECTIVE = re.compile(
     r"(?:,?\s+пожалуйста,?)?\s+$"
 )
 PROPERTY_INFO_NEED = re.compile(r"\bнуж(?:ен|на|но|ны)\s+(?:перечень|список|значение|сведения\s+о)\s+$")
+PROPERTY_SUPPORTED_OS_LIST = re.compile(
+    r"\b(перечень|список)(?:\s*:\s*|\s+)(?:официально\s+)?поддерживаем(?:ые|ых)\s+$"
+)
 PROPERTY_TERM_NEED = re.compile(r"\bнуж(?:ен|на)\s+$")
 PROPERTY_GREETING = re.compile(
     r"^(?:здравствуйте|приветствую|добр(?:ый\s+(?:день|вечер)|ое\s+утро))"
@@ -429,9 +432,10 @@ def _exact_catalog_field(text: str) -> str | None:
         return None
     label, match = fields[0]
     prefix = wording[:match.start()]
+    info_prefix = PROPERTY_SUPPORTED_OS_LIST.sub(r"\1 ", prefix) if label == "Операционная система" else prefix
     if (
         PROPERTY_ASK.search(wording) or PROPERTY_DIRECTIVE.search(prefix)
-        or PROPERTY_FIELD_LOOKUP.search(prefix) or PROPERTY_INFO_NEED.search(prefix)
+        or PROPERTY_FIELD_LOOKUP.search(prefix) or PROPERTY_INFO_NEED.search(info_prefix)
         or (label == "Срок действия" and PROPERTY_TERM_NEED.search(prefix))
     ):
         return label
