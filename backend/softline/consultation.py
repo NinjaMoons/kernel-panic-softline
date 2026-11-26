@@ -598,8 +598,12 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         if software_only:
             kind = _clean(str(_attrs(row).get("Тип продукта", "")))
             category = _clean(str(row.get("category_path") or row.get("category") or ""))
+            remote_software = (
+                purpose is not None and purpose.key == "remote_access"
+                and "программы для удаленного доступа" in {part.strip() for part in category.split("/")}
+            )
             software = (kind in {"софт", "по", "программное обеспечение", "software"}
-                        if kind else "программное обеспечение" in category)
+                        if kind else "программное обеспечение" in category or remote_software)
             if not software:
                 return False
         title_or_category = _clean(" ".join((row["name"], row.get("category_path") or row.get("category") or "")))
