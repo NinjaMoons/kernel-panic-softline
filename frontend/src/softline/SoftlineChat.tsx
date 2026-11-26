@@ -48,6 +48,11 @@ type Consultation = {
 
 type Turn = { message: string; response: Consultation; restored?: boolean };
 const QuoteActions = lazy(() => import('./QuoteActions').then(module => ({ default: module.QuoteActions })));
+const erasedDialogueDetail = 'История диалога удалена. Начните новый диалог.';
+
+function isErasedDialogue(reason: unknown): reason is ApiError {
+  return reason instanceof ApiError && reason.status === 409 && reason.message === erasedDialogueDetail;
+}
 
 const starterPrompts = [
   {
@@ -186,6 +191,7 @@ export function SoftlineChat() {
   const [restoring, setRestoring] = useState(false);
   const [erasing, setErasing] = useState(false);
   const [erased, setErased] = useState(false);
+  const [dialogueErased, setDialogueErased] = useState(false);
   const [eraseArmed, setEraseArmed] = useState(false);
   const [error, setError] = useState('');
   const [journalEnabled, setJournalEnabled] = useState(false);
@@ -291,7 +297,7 @@ export function SoftlineChat() {
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const message = draft.trim();
-    if (!message || inFlight.current || restoring) return;
+    if (!message || inFlight.current || restoring || dialogueErased) return;
     const token = ++epoch.current;
     inFlight.current = true;
     setMemory(null);
@@ -348,6 +354,12 @@ export function SoftlineChat() {
       }
     } catch (reason) {
       if (token !== epoch.current) return;
+      if (isErasedDialogue(reason)) {
+        reset({ keepDraft: true });
+        setError(erasedDialogueDetail);
+        setDialogueErased(true);
+        return;
+      }
       setError(reason instanceof ApiError && reason.status === 503
         ? 'Поиск временно недоступен. Повторите попытку после загрузки каталога.'
         : errorText(reason));
@@ -360,7 +372,8 @@ export function SoftlineChat() {
     }
   }
 
-  function reset() {
+  function reset(options?: { keepDraft?: boolean }) {
+    const keptDraft = options?.keepDraft ? draft : '';
     epoch.current += 1;
     inFlight.current = false;
     sessionId.current = undefined;
@@ -368,7 +381,7 @@ export function SoftlineChat() {
     clearStoredSessionId();
     setMemory(null);
     setTurns([]);
-    setDraft('');
+    setDraft(keptDraft);
     setState(undefined);
     setSelection(null);
     setPendingSelection(undefined);
@@ -376,7 +389,15 @@ export function SoftlineChat() {
     setSending(false);
     setRestoring(false);
     setErased(false);
+    setDialogueErased(false);
     setEraseArmed(false);
+    input.current?.focus();
+  }
+
+  function recoverErasedDialogue() {
+    if (!dialogueErased || inFlight.current || restoring) return;
+    setDialogueErased(false);
+    setError('');
     input.current?.focus();
   }
 
@@ -436,7 +457,7 @@ export function SoftlineChat() {
             </div>
           ) : <button type="button" className="sl-reset secondary" disabled={busy}
             onClick={() => setEraseArmed(true)}>Удалить историю</button>)}
-          {(turns.length > 0 || draft || restoring) && <button type="button" className="sl-reset secondary"
+          {!dialogueErased && (turns.length > 0 || draft || restoring) && <button type="button" className="sl-reset secondary"
             disabled={sending || erasing} onClick={() => { if (!inFlight.current) reset(); }}>Новый диалог</button>}
         </div>
       </header>
@@ -485,6 +506,8 @@ export function SoftlineChat() {
       <form className="sl-composer" onSubmit={send}>
         {selection && <p className="sl-selection">Вопрос о варианте <strong>{selection.name}</strong></p>}
         {error && <p className="error" role="alert">{error}</p>}
+        {dialogueErased && <button type="button" className="sl-reset" disabled={busy}
+          onClick={recoverErasedDialogue}>Начать новый диалог</button>}
         <div className="sl-composer-row">
           <textarea aria-label="Сообщение" ref={input}
             placeholder={selection ? 'Что уточнить о выбранном варианте?' : 'Название продукта или задача…'}
@@ -492,11 +515,11 @@ export function SoftlineChat() {
             onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
-                event.currentTarget.form?.requestSubmit();
+                if (!dialogueErased) event.currentTarget.form?.requestSubmit();
               }
             }}
             maxLength={1000} rows={2} />
-          <button type="submit" disabled={busy || !draft.trim()}>Отправить</button>
+          <button type="submit" disabled={busy || dialogueErased || !draft.trim()}>Отправить</button>
         </div>
       </form>
       {turns.at(-1)?.response.features?.quote && <Suspense fallback={null}>
