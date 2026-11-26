@@ -28,6 +28,7 @@ type Consultation = {
   state: unknown;
   offers: Offer[];
   sources?: Source[];
+  documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
   journal?: { status: 'saved' | 'unavailable' };
   telemetry?: { model?: string; model_applied?: boolean };
@@ -282,6 +283,12 @@ export function SoftlineChat() {
                   ? () => choose(offer) : undefined} />)}
             </div>}
             <AnswerSources sources={response.sources ?? []} offers={response.offers} />
+            {Boolean(response.documentation?.length) && <ul className="sl-sources">
+              {response.documentation?.map(reference => {
+                const href = sourceUrl(reference.url);
+                return href && <li key={href}><a href={href} target="_blank" rel="noreferrer">{reference.title}</a></li>;
+              })}
+            </ul>}
             {response.telemetry?.model_applied && <p className="muted">
               План поиска выбран локальной моделью {response.telemetry.model}. Факты сверены с источниками.
             </p>}

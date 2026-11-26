@@ -9,10 +9,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+from . import file_history
 from .knowledge import store_policy
 from .license_facts import license_lifecycle
 from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
+from .scientific import SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, discover_scientific_purpose
 
 
 Offer = dict[str, Any]
@@ -266,13 +268,14 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def _result(
     answer: str, state: dict[str, Any], path: str, status: str, offers: Iterable[Offer] = (),
+    *, documentation: Iterable[Mapping[str, str]] = (),
 ) -> dict[str, Any]:
     rows = [(_view(row), row.get("source_revision") or row.get("revision")) for row in offers]
     sources = [
         {"offer_id": view["offer_id"], "url": view["url"], "revision": revision}
         for view, revision in rows
     ]
-    return {
+    result = {
         "answer": answer,
         "state": state,
         "offers": [view for view, _ in rows],
@@ -280,6 +283,9 @@ def _result(
         "status": status,
         "path": path,
     }
+    if links := list(documentation):
+        result["documentation"] = links
+    return result
 
 
 def _query(text: str, *, named_product: bool = False) -> str:
@@ -532,15 +538,58 @@ def _license_request(text: str) -> tuple[str, str | None]:
     return EXISTING_LICENSE_CONTEXT.sub(" ", text) if kind else text, kind
 
 
+def _discover_file_history(catalog: SearchCatalog, text: str, state: dict[str, Any]) -> dict[str, Any]:
+    platforms = PLATFORM.findall(text)
+    count = COUNT.search(text)
+    state["clarification"] = "file_history"
+    if re.search(r"\b(?:не|без)\s+(?:для\s+)?" + PLATFORM.pattern, text):
+        return _result("На какой операционной системе нужно хранить версии файлов?", state, "B", "clarify")
+    headcount = count is not None and "мест" not in count[0]
+    if guidance := file_history.guidance(text, bool(platforms), headcount):
+        answer, status = guidance
+        return _result(answer, state, "B", status)
+    _, requested_license = _license_request(text)
+    budget = BUDGET.search(text)
+    rows = catalog.search(
+        "hbs",
+        limit=1,
+        accepts=lambda row: (
+            file_history.matches_standard(row)
+            and all(_supports_platform(row, platform) for platform in platforms)
+            and (not requested_license or license_lifecycle(row).kind == requested_license)
+            and (not budget or _within_budget(row, budget, None))
+        ),
+    )
+    if not rows:
+        return _result(
+            "Не удалось подтвердить подходящую редакцию для этой системы и условий. "
+            "Уточните ОС или условия покупки.",
+            state, "B", "unknown",
+        )
+    state.update(query="handy backup", clarification="", candidate_ids=[rows[0]["offer_id"]])
+    return _result(
+        file_history.FILE_HISTORY_CONDITION + " Для одного компьютера есть позиция Handy Backup Standard.",
+        state, "B", "results", rows, documentation=file_history.FILE_HISTORY_SOURCES,
+    )
+
+
 def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
     previous = state["requirements"]
     requirements = (previous + " " + message).strip()[-700:]
     state.update(path="B", requirements=requirements, selected_offer_id=None, candidate_ids=[])
     normalized = _clean(requirements)
-    if purpose_conflict(normalized):
+    if file_history.separate_goals(normalized):
+        state["clarification"] = "goal"
+        return _result("Что подобрать сначала: защиту почты или резервное копирование файлов?", state, "B", "clarify")
+    scientific = discover_scientific_purpose(normalized)
+    existing_purpose = discover_purpose(normalized)
+    history = file_history.requested(normalized)
+    if purpose_conflict(normalized) or sum(bool(goal) for goal in (scientific, existing_purpose, history)) > 1:
         state["clarification"] = "goal"
         return _result("Уточните, какую из задач нужно решить первой.", state, "B", "clarify")
-    purpose = discover_purpose(normalized)
+    if history:
+        return _discover_file_history(catalog, normalized, state)
+    purpose = scientific or existing_purpose
     if _unclear_count(normalized):
         state["clarification"] = "scope"
         return _result(COUNT_QUESTION, state, "B", "clarify")
@@ -563,6 +612,24 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         state["clarification"] = "scope"
         state["requirements"] = _words(PLATFORM.sub("", normalized))
         return _result("Уточните, какую операционную систему должна поддерживать программа.", state, "B", "clarify")
+    if scientific:
+        state["clarification"] = "scope"
+        if not platforms:
+            return _result(
+                f"Для численных расчётов можно проверить {SCIENTIFIC_PRODUCT_NAME}. На какой ОС будете работать?",
+                state, "B", "clarify", documentation=SCIENTIFIC_SOURCES,
+            )
+        if len(set(platforms)) != 1 or platforms[0] != "windows":
+            return _result(
+                "По этой ОС или версии системы подходящая позиция для вычислений не подтверждена.",
+                state, "B", "unknown", documentation=SCIENTIFIC_SOURCES,
+            )
+        if scientific.needs_buyer_question(normalized):
+            return _result(
+                f"Для Windows можно рассмотреть {SCIENTIFIC_PRODUCT_NAME}. "
+                "Кто будет покупать лицензию: организация, учебное заведение, госучреждение или частное лицо?",
+                state, "B", "clarify", documentation=SCIENTIFIC_SOURCES,
+            )
     if state["clarification"] != "scope" and count is None and not platforms:
         state["clarification"] = "scope"
         return _result("Для какой среды или числа пользователей нужен продукт?", state, "B", "clarify")
@@ -588,6 +655,8 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
             or not purpose.confirms_platform_scope(row, normalized)
         ):
             return False
+        if scientific and not scientific.confirms_buyer(row, normalized):
+            return False
         if (
             purpose and purpose.key == "vm_backup" and VM_HOST_CONTEXT.search(normalized)
             and HOSTED_BACKUP.search(_clean(row["name"])) and not HOSTED_BACKUP.search(normalized)
@@ -603,7 +672,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
                 and "программы для удаленного доступа" in {part.strip() for part in category.split("/")}
             )
             software = (kind in {"софт", "по", "программное обеспечение", "software"}
-                        if kind else "программное обеспечение" in category or remote_software)
+                        if kind else "программное обеспечение" in category or remote_software or bool(scientific))
             if not software:
                 return False
         title_or_category = _clean(" ".join((row["name"], row.get("category_path") or row.get("category") or "")))
@@ -639,6 +708,12 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         if len(selected) == 3:
             break
     if not selected:
+        if scientific:
+            state["clarification"] = "scope"
+            return _result(
+                "Для указанных условий подходящая лицензия пока не подтверждена. Уточните тип покупателя или условия.",
+                state, "B", "unknown", documentation=SCIENTIFIC_SOURCES,
+            )
         return _result(
             "По этим требованиям я не нашёл вариантов с достаточными подтверждениями в каталоге. "
             "Какое из ограничений можно уточнить или изменить?", state, "B", "unknown",
@@ -649,7 +724,11 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         answer += " Число лицензий и применимость к вашему масштабу нужно сверить по условиям выбранной позиции."
     if requested_license:
         answer += f" Тип по каталогу — {LICENSE_LABELS[requested_license]}."
-    return _result(answer, state, "B", "results", selected)
+    if scientific:
+        answer = f"{SCIENTIFIC_PRODUCT_NAME} поддерживает численные вычисления и поиск корней уравнений. " + answer
+    return _result(
+        answer, state, "B", "results", selected, documentation=SCIENTIFIC_SOURCES if scientific else (),
+    )
 
 
 def _domestic(row: Offer) -> bool:
@@ -752,6 +831,15 @@ def consult(
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
+        if current["clarification"] == "goal" and file_history.separate_goals(current["requirements"]):
+            priority = re.match(r"^(?:давайте\s+)?(?:сначала|только)\s+", follow_up)
+            if priority and not file_history.separate_goals(follow_up):
+                return _discover(catalog, follow_up[priority.end():], _state(None))
+        if current["clarification"] == "file_history" and not change and not requires_exact_item(follow_up):
+            if re.match(r"^(?:на будущее\b|(?:хочу|нужно) настроить\b)", follow_up):
+                return _discover(catalog, "хранить прошлые версии файлов. " + follow_up, _state(None))
+            if not _named_spans(follow_up)[0] or re.fullmatch(PLATFORM.pattern + r"[.!?]?", follow_up):
+                return _discover(catalog, follow_up, current)
         explicit_scope = (
             re.match(r"^(?:для|под|на|только|не|без)\b", follow_up)
             or COUNT.search(follow_up) or BUDGET.search(follow_up)
@@ -839,6 +927,9 @@ def consult(
             if anchored_rows:
                 query = name
                 remembered_query = query + " без cal" if exclude_cal else query
+    if not strict_item and not anchored_rows and not rejected_name:
+        if file_history.requested(text) or file_history.separate_goals(text) or discover_scientific_purpose(text):
+            return _discover(catalog, text, _state(None))
     if not strict_item and not anchored_rows and not rejected_name and not fact_question:
         if discover_purpose(text) or purpose_conflict(text):
             return _discover(catalog, text, _state(None))
