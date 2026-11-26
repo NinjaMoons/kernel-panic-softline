@@ -144,16 +144,19 @@ PROPERTY_DIRECTIVE = re.compile(
     r"(?:,?\s+пожалуйста,?)?\s+$"
 )
 REFERENCED_EDITION = re.compile(
-    r"\b(?:эт(?:а|ой|у)|(?:данн|указанн|выбранн)(?:ая|ой|ую))\s+"
+    r"\b(?:эт(?:а|ой|у)|(?:данн|указанн|выбранн|текущ)(?:ая|ой|ую))\s+"
     r"(?:верси(?:я|и|ю|ей)|редакци(?:я|и|ю|ей))\b"
-    r"(?=\s*(?:(?:по|с)\s*)?[.!?]?$|\s+(?:работа(?:ет|ют)|поддержива\w*|совместим\w*|подход\w*)\b)"
+    r"(?=\s*(?:,?\s*(?:по|с)\s*)?[.!?]?$"
+    r"|\s+(?:работа(?:ет|ют)|поддержива\w*|совместим\w*|подход\w*|запуска\w*)\b)"
 )
 OTHER_PROPERTY_SCOPE = re.compile(
     r"\b(?:и|или|либо|но|не|без|ключ\w*|активаци\w*|активир\w*|перенос\w*|перенест\w*|"
     r"возврат\w*|вернуть|цен\w*|стоимост\w*|стоит|бюджет\w*|достав\w*|оплат\w*|скача\w*|"
     r"куп\w*|покуп\w*|пользовател\w*|устройств\w*|сервер\w*|редакци\w*|верси\w*|"
     r"гостев\w*|хост\w*|системн\w*\s+требован\w*)\b"
-    r"|\b(?:на (?:электронную )?почту|по (?:электронной )?почте|(?:на|по) e-?mail|в (?:telegram|телеграм\w*))\b"
+    r"|\b(?:на (?:электронную )?почту|по (?:электронной )?почте|(?:на|по) e-?mail"
+    r"|в (?:telegram|телеграм\w*|whats\s*app|ватсап\w*|мессенджер\w*))\b"
+    r"|\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b"
     r"|[!?]\s+\S|;"
 )
 EXACT_CATALOG_FIELDS = (
@@ -370,9 +373,11 @@ def _exact_catalog_field(text: str) -> str | None:
     if len(references) != 1 or not requires_exact_item(text):
         return None
     reference = references[0]
-    wording = text[:reference.start()] + " " + text[reference.end():]
     # A deictic edition points at the explicitly identified card, even if the
-    # message does not name its version. Keep a separately specified edition.
+    # message does not name its version. Check the prefix too, as the reference
+    # can appear between the edition and the rest of the question.
+    prefix = REFERENCED_EDITION.sub(" ", text[:reference.start()])
+    wording = prefix + " " + text[reference.end():]
     wording = REFERENCED_EDITION.sub(" ", wording)
     if (
         OTHER_PROPERTY_SCOPE.search(wording) or PLATFORM.search(wording) or _outside_catalog_duration(wording)
