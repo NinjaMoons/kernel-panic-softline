@@ -45,7 +45,7 @@ type Consultation = {
   telemetry?: { model?: string; model_applied?: boolean };
 };
 
-type Turn = { message: string; response: Consultation };
+type Turn = { message: string; response: Consultation; restored?: boolean };
 const QuoteActions = lazy(() => import('./QuoteActions').then(module => ({ default: module.QuoteActions })));
 
 const starterPrompts = [
@@ -177,6 +177,7 @@ export function SoftlineChat() {
   const input = useRef<HTMLTextAreaElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const inFlight = useRef(false);
+  const journalReady = useRef(false);
   const sessionId = useRef<string>();
   const pendingRequest = useRef<{ id?: string; message: string; offerId?: string }>();
   const epoch = useRef(0);
@@ -191,7 +192,7 @@ export function SoftlineChat() {
   }, []);
 
   useEffect(() => {
-    if (!journalEnabled) return;
+    if (!journalEnabled || inFlight.current || epoch.current !== 0) return;
     const saved = readStoredSessionId();
     if (!saved) return;
     const token = ++epoch.current;
@@ -199,30 +200,22 @@ export function SoftlineChat() {
     setRestoring(true);
     void (async () => {
       try {
-        await api('/api/softline/journal/bootstrap');
+        await api('/api/softline/journal/bootstrap', undefined, 3000);
         if (token !== epoch.current) return;
-        const events = await api<JournalEvent[]>(`/api/softline/journal/sessions/${saved}`);
+        journalReady.current = true;
+        const events = await api<JournalEvent[]>(`/api/softline/journal/sessions/${saved}`, undefined, 4000);
         if (token !== epoch.current) return;
         const restored = turnsFromJournalEvents(Array.isArray(events) ? events : []);
-        setTurns(restored.map(turn => ({
-          message: turn.message,
-          response: { answer: turn.response.answer, state: undefined, offers: [] },
-        })));
-        // Fresh consult state only — no search/cards/selection/price/KP from history.
+        if (!restored.length) {
+          sessionId.current = undefined;
+          clearStoredSessionId();
+          return;
+        }
+        setTurns(restored.map(turn => ({ ...turn, restored: true })));
         setState(undefined);
         setSelection(null);
         setPendingSelection(undefined);
-        writeStoredSessionId(saved);
-        if (sessionMemoryEnabled) {
-          try {
-            const status = parseMemoryStatus(
-              await api(`/api/softline/journal/sessions/${saved}/memory`),
-            );
-            if (token === epoch.current) setMemory(status);
-          } catch {
-            if (token === epoch.current) setMemory(null);
-          }
-        }
+        void refreshMemory(saved, token);
       } catch {
         if (token !== epoch.current) return;
         // History restore is best-effort; ordinary chat stays usable.
@@ -254,8 +247,9 @@ export function SoftlineChat() {
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const message = draft.trim();
-    if (!message || inFlight.current) return;
-    const token = epoch.current;
+    if (!message || inFlight.current || restoring) return;
+    const token = ++epoch.current;
+    setMemory(null);
     inFlight.current = true;
     setSending(true);
     setError('');
@@ -270,10 +264,13 @@ export function SoftlineChat() {
         if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== pendingSelection) {
           pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId: pendingSelection };
         }
-        try {
-          await api('/api/softline/journal/bootstrap');
-        } catch {
-          // Cookie may already exist from /softline; consult still attempted below.
+        if (!journalReady.current) {
+          try {
+            await api('/api/softline/journal/bootstrap', undefined, 3000);
+            journalReady.current = true;
+          } catch {
+            // The protected page may already have established the cookie.
+          }
         }
         if (token !== epoch.current) return;
       }
@@ -357,7 +354,7 @@ export function SoftlineChat() {
       <header className="sl-chat-header">
         <h2>Чат с консультантом</h2>
         {(turns.length > 0 || draft || restoring) && <button type="button" className="sl-reset secondary"
-          disabled={sending || restoring} onClick={reset}>Новый диалог</button>}
+          disabled={sending} onClick={reset}>Новый диалог</button>}
       </header>
       {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       {memoryLabel && <p className="sl-memory-status" role="status" data-memory-state={memory?.state}>{memoryLabel}</p>}
@@ -418,7 +415,7 @@ export function SoftlineChat() {
         </div>
       </form>
       {selection && turns.at(-1)?.response.features?.quote && <Suspense fallback={null}>
-        <QuoteActions offer={selection} history={turns.map(turn => turn.message).slice(-8)} enabled />
+        <QuoteActions offer={selection} history={turns.filter(turn => !turn.restored).map(turn => turn.message).slice(-8)} enabled />
       </Suspense>}
     </section>
   </main>;

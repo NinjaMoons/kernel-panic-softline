@@ -1039,7 +1039,13 @@ def consult(
         query = _query(license_devices.DEVICE_PURPOSE.sub(" ", search_text), named_product=True)
     budget = BUDGET.search(text)
     required_platforms = PLATFORM_REQUIREMENT.findall(text)
-    request_mail = bool(_MDAEMON.search(text) and not _MDAEMON_OTHER.search(text))
+    mail_name = _MDAEMON.search(text)
+    request_mail = bool(mail_name and not _MDAEMON_OTHER.search(text))
+    if request_mail and (
+        REJECT_ITEM_BEFORE.search(re.sub(r"\bлицензи\w*\s*$", "", text[:mail_name.start()]))
+        or REJECT_ITEM_AFTER.search(text[mail_name.end():])
+    ):
+        return _result("Уточните, какой продукт нужен вместо MDaemon.", _state(None), "A", "clarify")
     follow_mail = bool(current["mail_seats"] and (
         request_mail or (not _named_spans(text)[0] and
                          (requested_license or count or _MAIL_ALLOW_LARGER.search(text) or required_platforms))
