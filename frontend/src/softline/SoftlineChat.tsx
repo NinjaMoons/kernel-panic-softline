@@ -177,14 +177,15 @@ export function SoftlineChat() {
     setSending(true);
     setError('');
     try {
-      sessionId.current ??= crypto.randomUUID?.();
-      if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== pendingSelection) {
-        pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId: pendingSelection };
+      if (journalEnabled) {
+        sessionId.current ??= crypto.randomUUID?.();
+        if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== pendingSelection) {
+          pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId: pendingSelection };
+        }
       }
       const result = await api<Consultation>('/api/softline/consult', {
         message,
-        session_id: sessionId.current,
-        request_id: pendingRequest.current?.id,
+        ...(journalEnabled ? { session_id: sessionId.current, request_id: pendingRequest.current?.id } : {}),
         ...(state !== undefined ? { state } : {}),
         ...(pendingSelection ? { selected_offer_id: pendingSelection } : {}),
       }, 55000);
