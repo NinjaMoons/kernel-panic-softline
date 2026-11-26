@@ -155,6 +155,15 @@ EXACT_CATALOG_FIELDS = (
         r"\b[^.!?;]*\b(?:лицензи\w*|подписк\w*))\b"
     )),
 )
+PROMOTION_DURATION = re.compile(
+    r"\b(?:(?:срок\w*|период\w*|длительност\w*)\s+(?:действ\w*\s+)?|действу\w*\s+)"
+    r"(?:акци\w*|скид\w*|промо\w*|купон\w*)\b"
+)
+EXPIRATION_QUESTION = re.compile(
+    r"\b(?:дат\w*\s+окончани\w*|когда\s+(?:законч\w*|заканчива\w*|истеч\w*|истека\w*)"
+    r"|до (?:какой дат\w*|какого числ\w*)|остаток\s+срок\w*|сколько\b[^.!?;]{0,45}\bостал\w*)\b"
+)
+LICENSE_DURATION_SUBJECT = re.compile(r"\b(?:лицензи\w*|подписк\w*|срок\w*\s+действ\w*)\b")
 REJECT_ITEM_BEFORE = re.compile(
     r"\b(?:без|исключи\w*|не\s+(?:нуж\w*|хоч\w*|берите|предлага\w*))"
     r"(?:\s+(?:этот|этого|именно|товар|позици\w*)){0,3}\s*$"
@@ -338,13 +347,24 @@ def requires_exact_item(text: str) -> bool:
     )
 
 
+def _outside_catalog_duration(text: str) -> str | None:
+    if PROMOTION_DURATION.search(text):
+        return "срок акции или скидки"
+    if EXPIRATION_QUESTION.search(text) and LICENSE_DURATION_SUBJECT.search(text):
+        return "дата окончания или оставшийся срок лицензии"
+    return None
+
+
 def _exact_catalog_field(text: str) -> str | None:
     references = list(SKU_REFERENCE.finditer(text))
     if len(references) != 1 or not requires_exact_item(text):
         return None
     reference = references[0]
     wording = text[:reference.start()] + " " + text[reference.end():]
-    if not PROPERTY_ASK.search(wording) or OTHER_PROPERTY_SCOPE.search(wording) or PLATFORM.search(wording):
+    if (
+        not PROPERTY_ASK.search(wording) or OTHER_PROPERTY_SCOPE.search(wording)
+        or PLATFORM.search(wording) or _outside_catalog_duration(wording)
+    ):
         return None
     fields = [label for label, pattern in EXACT_CATALOG_FIELDS if pattern.search(wording)]
     return fields[0] if len(fields) == 1 else None
@@ -494,7 +514,8 @@ def _answer_question(
     if not facts and PLATFORM.search(text):
         facts = [("platform", FACTS[4][2])]
     pieces = []
-    missing = []
+    outside_duration = _outside_catalog_duration(text)
+    missing = [outside_duration] if outside_duration else []
     blocked_platform = False
     headings = {
         "price": "цена", "availability": "наличие", "platform": "совместимость",
@@ -506,7 +527,7 @@ def _answer_question(
             requested = []
             if LICENSE_SEATS.search(text):
                 requested.append(("число пользователей или рабочих мест", LICENSE_SEATS))
-            if ASK_LICENSE_TERM.search(text):
+            if not outside_duration and ASK_LICENSE_TERM.search(text):
                 requested.append(("срок действия лицензии", LICENSE_TERM))
             if LICENSE_KIND_FIELD.search(text):
                 requested.append(("тип лицензии", LICENSE_KIND_FIELD))
@@ -517,6 +538,8 @@ def _answer_question(
                         pieces.extend(confirmed)
                     else:
                         missing.append(heading)
+                continue
+            if outside_duration:
                 continue
         missing_label = headings[key]
         if key == "domestic" and "реестр" in text:
@@ -539,7 +562,7 @@ def _answer_question(
             pieces.extend(confirmed)
         else:
             missing.append(missing_label)
-    if not facts:
+    if not facts and not outside_duration:
         view = _view(offer)
         if view["vendor"]:
             pieces.append(f'Производитель — {view["vendor"]}')
@@ -557,6 +580,9 @@ def _answer_question(
         answer += " В записи каталога нет дополнительных характеристик."
     if blocked_platform:
         state = {**state, "selected_offer_id": None, "candidate_ids": []}
+    if outside_duration and not pieces:
+        state = {**state, "selected_offer_id": None, "candidate_ids": []}
+        return _result(answer, state, "C", "unknown")
     return _result(answer, state, "C", "answered" if pieces else "unknown", [offer])
 
 
@@ -1127,7 +1153,7 @@ def consult(
     if exclude_cal:
         query = _words(NO_CAL.sub(" ", query))
     remembered_query = query + " без cal" if exclude_cal else query
-    facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
+    facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text) or _outside_catalog_duration(text)
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
     exact_field = _exact_catalog_field(text)
     other_fact_question = bool(facts and FACT_QUESTION.search(text) and not domestic_analogue)
