@@ -9,6 +9,11 @@ _DELIVERY_SOURCE = {
     "revision": "store-policy:2026-11-26",
 }
 _ORDER_CONTACT = {"title": "Softline Store · вопросы по заказам", "url": "https://store.softline.ru/contacts/"}
+_SUBSCRIPTION_SOURCE = {
+    "offer_id": "softline-commercial-subscription",
+    "url": "https://docs.softline.com/ru-ru/subscriptions/commercial",
+    "revision": "subscription-policy:2026-11-26",
+}
 _DIGITAL = re.compile(
     r"(?:как|куда|на какую почту)\b.{0,55}\b(?:доставля\w*|присыла\w*|получ\w*|приход\w*|отправля\w*)"
     r".{0,40}\b(?:электронн\w*\s+(?:лицензи\w*|ключ\w*))",
@@ -34,8 +39,14 @@ _LICENSE_ACTIVATION = re.compile(
 _ORDER_STATUS = re.compile(
     r"\b(?:мо(?:й|я|ю|его|ей)|наш(?:а|у|его|ей)?|сво(?:й|ю|его))\s+(?:заказ\w*|платеж\w*|ключ\w*|лицензи\w*)"
     r"|\b(?:заказ\w*|платеж\w*)\s*(?:(?:№|#|no\.?|номер\w*)\s*\w+|\s+[0-9]{3,})\b"
-    r"|\b(?:я|мы)\s+(?:уже\s+)?оплатил\w*\b"
     r"|\b(?:ключ|код|лицензия)(?:\s+по\s+заказу)?\s+(?:до\s+сих\s+пор\s+)?не\s+(?:приш\w*|поступ\w*)\b"
+)
+_PAID_ORDER = re.compile(r"\b(?:я|мы)\s+(?:уже\s+)?оплатил\w*\b")
+_SOFTLINE_SUBSCRIPTION = re.compile(
+    r"\b(?:softline\s+подписк\w*|коммерческ\w*\s+(?:верси\w*\s+)?подписк\w*\s+softline)\b"
+)
+_SUBSCRIPTION_STEPS = re.compile(
+    r"\bкак\s+(?:(?:теперь|можно|нужно|мне)\s+){0,3}(?:активировать|проходит\s+активация)\b"
 )
 _DELIVERY_ANSWER = (
     "По правилам Softline Store электронную лицензию отправляют на почту, указанную в заказе. "
@@ -46,7 +57,15 @@ _DELIVERY_ANSWER = (
 def store_policy(message: str) -> dict | None:
     """Respond only to general policy questions. Offer-specific facts belong to the catalog."""
     query = " ".join(message.casefold().replace("ё", "е").split())
-    if _ORDER_STATUS.search(query):
+    private_order = _ORDER_STATUS.search(query)
+    if not private_order and _SOFTLINE_SUBSCRIPTION.search(query) and _SUBSCRIPTION_STEPS.search(query):
+        return {
+            "answer": "На платформе «Softline Подписки» активация происходит автоматически после оплаты. "
+                      "Проверьте письмо об активации. В нём будут инструкции и, в зависимости от продукта, "
+                      "данные доступа к порталу производителя или ключи активации.",
+            "path": "C", "status": "answered", "offers": [], "sources": [dict(_SUBSCRIPTION_SOURCE)],
+        }
+    if private_order or _PAID_ORDER.search(query):
         return {
             "answer": "Статус оплаты, доставки ключа или активации по этому заказу не подтверждён. "
                       "По вопросу заказа обратитесь в Softline Store.",
