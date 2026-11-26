@@ -17,8 +17,9 @@ from backend.access import Access
 from backend.metrics import elapsed_ms
 
 from .consultation import _state, consult
+from .discovery_goals import actions as goal_actions
 from .index import Catalog
-from .journal import ConsultationJournal, JournalConflict, JournalSessionErased
+from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact
 from .planning import local_planner
 from .snapshots import SnapshotError, current_snapshot
 
@@ -35,6 +36,21 @@ class Turn(BaseModel):
 class FinishSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
     watermark_event_id: UUID
+
+
+def _continuation_state(raw):
+    state = _state(raw)
+    pending = state.get("deferred_goals", {})
+    text_fields = (state["query"], state["requirements"], *pending.values())
+    if not any(text_fields) or any(_redact(text, len(text)) != text for text in text_fields):
+        return None
+    if state["clarification"] not in {
+        "backup_local", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
+        "mail_license", "mail_tier", "photo_scope", "science_duration", "scope",
+    }:
+        state["clarification"] = ""
+    state.update(candidate_ids=[], selected_offer_id=None)
+    return state
 
 
 class TimedCatalog:
@@ -74,11 +90,14 @@ def contest_profile(root: Path):
     journal_enabled = os.getenv("IK5_SOFTLINE_JOURNAL", "0") == "1"
     knowledge_enabled = os.getenv("IK5_SOFTLINE_KNOWLEDGE", "0") == "1"
     memory_enabled = os.getenv("IK5_SOFTLINE_SESSION_MEMORY", "0") == "1"
+    continuation_enabled = os.getenv("IK5_SOFTLINE_SESSION_CONTINUATION", "0") == "1"
     worker_seconds = int(os.getenv("IK5_SOFTLINE_SESSION_WORKER_SECONDS", "0"))
     if worker_seconds < 0 or (worker_seconds and not memory_enabled):
         raise ValueError("Softline session worker requires session memory and a positive interval or zero to disable")
     if memory_enabled and not journal_enabled:
         raise ValueError("Softline session memory requires the protected journal")
+    if continuation_enabled and not journal_enabled:
+        raise ValueError("Softline session continuation requires the protected journal")
     if knowledge_enabled and not (quote_enabled and journal_enabled):
         raise ValueError("Softline knowledge feedback requires the protected manager screen and journal")
     access = Access("protected", os.getenv("IK5_MANAGER_PASSWORD", "")) if quote_enabled or journal_enabled else None
@@ -146,6 +165,21 @@ def contest_profile(root: Path):
             response.headers["Cache-Control"] = "no-store"
             return journal.events(journal_owner(request), session_id)
 
+        if continuation_enabled:
+            @app.get("/api/softline/journal/sessions/{session_id}/continuation")
+            def session_continuation(session_id: UUID, request: Request, response: Response):
+                response.headers["Cache-Control"] = "no-store"
+                continuation = journal.latest_continuation(journal_owner(request), session_id)
+                if continuation is None or continuation.get("revision") != catalog().manifest()["revision"]:
+                    return None
+                state = _continuation_state(continuation.get("state"))
+                if state is None:
+                    return None
+                result = {"event_id": continuation["event_id"], "state": state}
+                if pending := state.get("deferred_goals"):
+                    result["actions"] = goal_actions(pending, first=state["clarification"] == "goal_priority")
+                return result
+
         @app.delete("/api/softline/journal/sessions/{session_id}")
         def delete_session(session_id: UUID, request: Request, response: Response):
             response.headers["Cache-Control"] = "no-store"
@@ -193,6 +227,8 @@ def contest_profile(root: Path):
             features["session_memory"] = True
         if worker_seconds:
             features["session_memory_worker"] = True
+        if continuation_enabled:
+            features["session_continuation"] = True
         if published_hints is not None:
             hint_lookup = published_hints.get()
             features["question_hints"] = hint_lookup is not None and hint_lookup.catalog_revision == manifest["revision"]
@@ -211,6 +247,7 @@ def contest_profile(root: Path):
             owner = journal_owner(request)
             event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
         try:
+            continuation = None
             result = knowledge.answer(body.message) if knowledge and not body.selected_offer_id else None
             planning = {}
             knowledge_lookup = result is not None
@@ -226,6 +263,11 @@ def contest_profile(root: Path):
                     result, used_hint = enriched, True
                 if planner is not None:
                     result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
+                if continuation_enabled and (state := _continuation_state(result["state"])):
+                    try:
+                        continuation = {"revision": measured.catalog.manifest()["revision"], "state": state}
+                    except (HTTPException, sqlite3.Error):
+                        pass
         except (HTTPException, sqlite3.Error):
             if event_scope is not None:
                 try:
@@ -249,7 +291,7 @@ def contest_profile(root: Path):
         if event_scope is not None:
             try:
                 outcome = "manager_request" if knowledge_lookup and result["status"] == "unknown" else None
-                event = journal.record(*event_scope, body.message, result, outcome=outcome)
+                event = journal.record(*event_scope, body.message, result, outcome=outcome, continuation=continuation)
                 result["journal"] = {"status": "saved", "event_id": event["event_id"]}
             except JournalSessionErased:
                 raise HTTPException(409, "История диалога удалена. Начните новый диалог.")

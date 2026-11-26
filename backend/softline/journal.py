@@ -198,9 +198,11 @@ def _erased_scope(owner_hash, session_id):
 
 
 def _public(row):
+    body = json.loads(row["payload"])
+    body.pop("_continuation", None)
     return {
         "event_id": row["event_id"], "session_id": row["session_id"], "request_id": row["request_id"],
-        "created_at": row["created_at"], **json.loads(row["payload"]),
+        "created_at": row["created_at"], **body,
     }
 
 
@@ -260,11 +262,11 @@ class ConsultationJournal:
         with self._db(write=True) as db:
             return self._purge(db, self._cutoff(self.clock()))
 
-    def record(self, owner, session_id, request_id, question, result=None, *, outcome=None):
+    def record(self, owner, session_id, request_id, question, result=None, *, outcome=None, continuation=None):
         owner_hash, session_id = _scope(owner, session_id)
         request_id = str(UUID(str(request_id)))
         body = _event(question, result, outcome)
-        payload = _json(body)
+        payload = _json({**body, "_continuation": continuation} if continuation is not None else body)
         fingerprint = digest(_json({key: value for key, value in body.items() if key != "telemetry"}))
         timestamp = self.clock()
         cutoff = self._cutoff(timestamp)
@@ -306,6 +308,19 @@ class ConsultationJournal:
                 ORDER BY number DESC LIMIT ?
             """, (owner_hash, session_id, self._cutoff(self.clock()), limit))
             return [_public(row) for row in rows]
+
+    def latest_continuation(self, owner, session_id):
+        owner_hash, session_id = _scope(owner, session_id)
+        with self._db() as db:
+            latest = db.execute("""
+                SELECT event_id, payload FROM softline_journal
+                WHERE owner_hash = ? AND session_id = ? AND created_at >= ?
+                ORDER BY number DESC LIMIT 1
+            """, (owner_hash, session_id, self._cutoff(self.clock()))).fetchone()
+        if latest is None:
+            return None
+        continuation = json.loads(latest["payload"]).get("_continuation")
+        return {**continuation, "event_id": latest["event_id"]} if isinstance(continuation, dict) else None
 
     def erase_session(self, owner, session_id):
         owner_hash, session_id = _scope(owner, session_id)

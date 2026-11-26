@@ -50,6 +50,11 @@ type Consultation = {
 };
 
 type Turn = { message: string; response: Consultation; restored?: boolean };
+type SessionContinuation = {
+  event_id: string;
+  state: Record<string, unknown>;
+  actions?: Consultation['actions'];
+};
 const QuoteActions = lazy(() => import('./QuoteActions').then(module => ({ default: module.QuoteActions })));
 const erasedDialogueDetail = 'История диалога удалена. Начните новый диалог.';
 
@@ -205,6 +210,7 @@ export function SoftlineChat() {
   const [eraseArmed, setEraseArmed] = useState(false);
   const [error, setError] = useState('');
   const [journalEnabled, setJournalEnabled] = useState(false);
+  const [sessionContinuationEnabled, setSessionContinuationEnabled] = useState(false);
   const [sessionMemoryEnabled, setSessionMemoryEnabled] = useState(false);
   const [sessionMemoryWorker, setSessionMemoryWorker] = useState(false);
   const [quoteEnabled, setQuoteEnabled] = useState(false);
@@ -223,12 +229,15 @@ export function SoftlineChat() {
   sessionMemoryEnabledRef.current = sessionMemoryEnabled;
 
   useEffect(() => {
-    void api<{ features?: { journal?: boolean; session_memory?: boolean; session_memory_worker?: boolean; quote?: boolean } }>('/api/health')
+    void api<{ features?: {
+      journal?: boolean; session_continuation?: boolean; session_memory?: boolean; session_memory_worker?: boolean; quote?: boolean;
+    } }>('/api/health')
       .then(health => {
-        setJournalEnabled(health.features?.journal === true);
+        setSessionContinuationEnabled(health.features?.session_continuation === true);
         setSessionMemoryEnabled(health.features?.session_memory === true);
         setSessionMemoryWorker(health.features?.session_memory_worker === true);
         setQuoteEnabled(health.features?.quote === true);
+        setJournalEnabled(health.features?.journal === true);
       })
       .catch(() => {});
   }, []);
@@ -245,7 +254,8 @@ export function SoftlineChat() {
         await api('/api/softline/journal/bootstrap', undefined, 3000);
         if (token !== epoch.current) return;
         journalReady.current = true;
-        const events = await api<JournalEvent[]>(`/api/softline/journal/sessions/${saved}`, undefined, 4000);
+        const sessionPath = `/api/softline/journal/sessions/${saved}`;
+        const events = await api<JournalEvent[]>(sessionPath, undefined, 4000);
         if (token !== epoch.current) return;
         const restored = turnsFromJournalEvents(Array.isArray(events) ? events : []);
         if (!restored.length) {
@@ -253,11 +263,24 @@ export function SoftlineChat() {
           clearStoredSessionId();
           return;
         }
-        setTurns(restored.map(turn => ({ ...turn, restored: true })));
+        const history = restored.map(turn => ({ ...turn, restored: true }));
+        setTurns(history);
         setState(undefined);
         setSelection(null);
         setPendingSelection(undefined);
         void refreshMemory(saved, token);
+        const newest = events[0];
+        if (!sessionContinuationEnabled || typeof newest?.event_id !== 'string'
+          || typeof newest.question !== 'string' || !newest.question.trim()) return;
+        const continuation = await api<SessionContinuation | null>(`${sessionPath}/continuation`, undefined, 4000);
+        if (token !== epoch.current || sessionId.current !== saved || continuation?.event_id !== newest.event_id) return;
+        const context = continuation.state;
+        if (!context || typeof context !== 'object' || Array.isArray(context)) return;
+        setState({ ...context, candidate_ids: [], selected_offer_id: null });
+        if (Array.isArray(continuation.actions)) {
+          const last = history[history.length - 1];
+          setTurns([...history.slice(0, -1), { ...last, response: { ...last.response, actions: continuation.actions } }]);
+        }
       } catch {
         if (token !== epoch.current) return;
         // History restore is best-effort; ordinary chat stays usable.
@@ -265,7 +288,7 @@ export function SoftlineChat() {
         if (token === epoch.current) setRestoring(false);
       }
     })();
-  }, [journalEnabled, sessionMemoryEnabled]);
+  }, [journalEnabled, sessionMemoryEnabled, sessionContinuationEnabled]);
 
   useEffect(() => {
     const log = transcript.current;
@@ -315,11 +338,19 @@ export function SoftlineChat() {
     void send(draft);
   }
 
-  async function send(text: string) {
+  async function send(text: string, origin: 'composer' | 'goal' = 'composer') {
     const message = text.trim();
     if (!message || inFlight.current || restoring || erasing || dialogueErased) return;
+    const goalAction = origin === 'goal';
+    const offerId = goalAction ? undefined : pendingSelection;
+    const requestState = goalAction ? clearSelectedOffer(state) : state;
     const token = ++epoch.current;
     inFlight.current = true;
+    if (goalAction) {
+      setState(requestState);
+      setSelection(null);
+      setPendingSelection(undefined);
+    }
     setMemory(null);
     setSending(true);
     setError('');
@@ -333,8 +364,8 @@ export function SoftlineChat() {
         if (isSessionUuid(sessionId.current)) {
           writeStoredSessionId(sessionId.current);
         }
-        if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== pendingSelection) {
-          pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId: pendingSelection };
+        if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== offerId) {
+          pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId };
         }
         if (!journalReady.current) {
           try {
@@ -351,8 +382,8 @@ export function SoftlineChat() {
         ...(journalEnabled && isSessionUuid(sessionId.current)
           ? { session_id: sessionId.current, request_id: pendingRequest.current?.id }
           : {}),
-        ...(state !== undefined ? { state } : {}),
-        ...(pendingSelection ? { selected_offer_id: pendingSelection } : {}),
+        ...(requestState !== undefined ? { state: requestState } : {}),
+        ...(offerId ? { selected_offer_id: offerId } : {}),
       }, 55000);
       if (token !== epoch.current) return;
       if (!result || typeof result.answer !== 'string' || !Array.isArray(result.offers)) {
@@ -362,7 +393,7 @@ export function SoftlineChat() {
       setState(result.state);
       const id = selectedId(result.state);
       setSelection(result.offers.find(offer => offer.offer_id === id)
-        ?? (selection?.offer_id === id ? selection : null));
+        ?? (!goalAction && selection?.offer_id === id ? selection : null));
       setPendingSelection(undefined);
       pendingRequest.current = undefined;
       setDraft('');
@@ -473,7 +504,7 @@ export function SoftlineChat() {
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
   const latestTurn = turns.at(-1);
   const showQuote = Boolean(latestTurn?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
-  const actions = !latestTurn?.restored && Array.isArray(latestTurn?.response.actions)
+  const actions = Array.isArray(latestTurn?.response.actions)
     ? latestTurn.response.actions.slice(0, 2).filter(action =>
         typeof action?.label === 'string' && action.label.trim()
         && typeof action.message === 'string' && action.message.trim() && action.message.length <= 1000)
@@ -544,7 +575,7 @@ export function SoftlineChat() {
                   key={reply} onClick={() => {
                     if (inFlight.current) return;
                     setDraft(reply);
-                    void send(reply);
+                    void send(reply, 'goal');
                   }}>{label}</button>)}
               </div>}
             {response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
