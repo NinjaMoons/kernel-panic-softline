@@ -28,6 +28,8 @@ FIELDS = {
     "version": "Какая версия?",
     "license": "Какие условия лицензии?",
 }
+EXACT_ITEM = re.compile(r"\b(?:артикул\w*|sku|код товара|код позиции|именно\s+(?:товар|позици\w*|продукт|модел\w*|редакци\w*))\b")
+ALTERNATIVE = re.compile(r"\b(?:аналог\w*|альтернатив\w*|замен\w*)\b")
 PROMPT = (
     "Распознай цель русскоязычного покупателя ПО. Не придумывай товары, характеристики, цены или ID. "
     "Доступные действия: discover (подбор, target — backup, mail_server, antivirus, documents, graphics, virtualization), "
@@ -57,6 +59,8 @@ def _adapt(plan: Plan, message: str, state, selected_offer_id):
     if len(evidence) < 3 or evidence not in text:
         return None
     if plan.action == "discover" and plan.target in TOPICS and not selected_offer_id:
+        if EXACT_ITEM.search(text) and not ALTERNATIVE.search(text):
+            return None
         return ("discover", message, {"discovery_hint": TOPICS[plan.target]})
     if plan.action == "find_product" and not selected_offer_id:
         title = _normalized(plan.target)
