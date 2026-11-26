@@ -12,6 +12,11 @@ from .enrichment_sources import resolve_anchor
 
 
 _MAX_BATCH_BYTES = 1024 * 1024
+_OUTSIDE_PROPERTY = re.compile(
+    r"\b(?:и|или|либо|но|не|без|ключ\w*|активаци\w*|перенос\w*|перенест\w*|"
+    r"возврат\w*|вернуть|цен\w*|стоимост\w*|достав\w*|оплат\w*|скача\w*)\b"
+    r"|[?!]\s+\S",
+)
 _FIELD_QUESTIONS = {
     "/attrs/Срок действия": (
         "Срок действия",
@@ -57,8 +62,13 @@ class QuestionLookup:
             or len(baseline["offers"]) != 1 or len(baseline["sources"]) != 1
         ):
             return None
-        named_sku = SKU_REFERENCE.search(_clean(question))
-        if named_sku is None:
+        normalized = _clean(question)
+        articles = list(SKU_REFERENCE.finditer(normalized))
+        if len(articles) != 1:
+            return None
+        named_sku = articles[0]
+        scope_text = normalized[:named_sku.start()] + " " + normalized[named_sku.end():]
+        if _OUTSIDE_PROPERTY.search(scope_text):
             return None
         references = self._queries.get(_phrase(question), set())
         if len(references) != 1:
@@ -70,7 +80,7 @@ class QuestionLookup:
         if (
             ref.scope.offer_id != offer["offer_id"]
             or (source.get("revision"), source.get("url")) != (ref.revision, ref.url)
-            or not grammar.search(_clean(question))
+            or not grammar.search(scope_text)
         ):
             return None
         canonical = catalog.get(ref.scope.offer_id)
