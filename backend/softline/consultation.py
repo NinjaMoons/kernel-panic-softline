@@ -88,6 +88,10 @@ MISSING_VALUES = {
     "не указано", "не определено", "другое или отсутствует",
 }
 EDITION = re.compile(r"\b(?:standard|std|professional|pro|enterprise|business|edition|редакция)\b")
+NO_CAL = re.compile(r"\bбез\s+cal\b")
+CLIENT_LICENSE = re.compile(r"\bcal\b|клиентск\w+\s+лицензи")
+ADD_ON = re.compile(r"\bactivesync\b|модул\w*\s+расширени")
+SOFTWARE_ONLY = re.compile(r"\b(?:программ[ауы]|программное обеспечение|софт)\b")
 MAIL_SERVER = re.compile(r"\b(?:почтов\w*\s+сервер\w*|сервер\w*\s+(?:электронн\w*\s+)?почт\w*|mail\s+server)\b")
 GENERIC_NEED = re.compile(r"\b(?:сервер\w*|клиент\w*|электронн\w*|систем\w*|"
                           r"редактор\w*|обработк\w*|по|служб\w*|копировани\w*)\b")
@@ -219,7 +223,7 @@ def _catalog_text(row: Mapping[str, Any], *, with_description: bool = False) -> 
     return _clean(" ".join(_plain(row.get(key)) for key in keys) + " " + " ".join(_attrs(row).values()))
 
 
-def _known(catalog: SearchCatalog, message: str, query: str) -> tuple[list[Offer], bool]:
+def _known(catalog: SearchCatalog, message: str, query: str, *, limit: int = MAX_CANDIDATES) -> tuple[list[Offer], bool]:
     direct = _short(message, 128)
     code = re.fullmatch(r"(?:артикул\s+)?([\w./+-]{1,128})", direct, re.I)
     exact = catalog.get(code[1]) if code else None
@@ -227,7 +231,7 @@ def _known(catalog: SearchCatalog, message: str, query: str) -> tuple[list[Offer
         return [exact], False
     if not query:
         return [], False
-    found = catalog.search(query, limit=MAX_CANDIDATES)
+    found = catalog.search(query, limit=limit)
     named_os = PLATFORM.search(query)
     if named_os:
         return [row for row in found if _named_platform_product(row, query)], False
@@ -352,8 +356,16 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     selected = []
     domestic = DOMESTIC.search(normalized) is not None
     budget = BUDGET.search(normalized)
+    software_only = SOFTWARE_ONLY.search(normalized)
     seen_families = set()
     for row in rows.values():
+        if software_only:
+            kind = _clean(str(_attrs(row).get("Тип продукта", "")))
+            category = _clean(str(row.get("category_path") or row.get("category") or ""))
+            software = (kind in {"софт", "по", "программное обеспечение", "software"}
+                        if kind else "программное обеспечение" in category)
+            if not software:
+                continue
         evidence_text = _catalog_text(row, with_description=True)
         if topics and not all(regex.search(evidence_text) for regex, _ in topics):
             continue
@@ -492,6 +504,10 @@ def consult(
     required_platforms = PLATFORM_REQUIREMENT.findall(text)
     if (count or budget) and not query and current["path"] == "A":
         query = current["query"]
+    exclude_cal = bool(NO_CAL.search(text) or NO_CAL.search(query))
+    if exclude_cal:
+        query = _words(NO_CAL.sub(" ", query))
+    remembered_query = query + " без cal" if exclude_cal else query
     facts = any(match.search(text) for _, match, _ in FACTS) or PLATFORM.search(text)
     domestic_analogue = DOMESTIC.search(text) and "аналог" in text
     previous_id = exact_selection or current["selected_offer_id"]
@@ -515,13 +531,13 @@ def consult(
         generic_query = pattern.sub(" ", generic_query)
     if topics and not _words(generic_query):
         return _discover(catalog, text, _state(None))
-    rows, relaxed = _known(catalog, message, query)
+    rows, relaxed = _known(catalog, message, query, limit=32 if exclude_cal else MAX_CANDIDATES)
     if not rows:
         if DISCOVERY.search(text) or topics:
             return _discover(catalog, text, _state(None))
         return _result(
             "Точного варианта в каталоге не найдено. Уточните название, артикул или задачу.",
-            _state({"path": "A", "query": query}), "A", "clarify",
+            _state({"path": "A", "query": remembered_query}), "A", "clarify",
         )
     count_confirmed = False
     if required_platforms and re.search(r"\b(?:не|без)\s+(?:для|под|на)\s+" + PLATFORM.pattern, text):
@@ -541,13 +557,20 @@ def consult(
         rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
     if budget:
         rows = [row for row in rows if _within_budget(row, budget, count[1] if count else None)]
+    if exclude_cal:
+        rows = [row for row in rows if not CLIENT_LICENSE.search(_clean(row["name"]))]
+    if not ADD_ON.search(query):
+        primary = [row for row in rows if not ADD_ON.search(_clean(row["name"]))]
+        if primary:
+            rows = primary
+    rows = rows[:MAX_CANDIDATES]
     if not rows:
         return _result(
             "В каталоге не удалось подтвердить ни одной позиции с указанными ограничениями. "
             "Уточните версию ОС, валюту или порядок расчёта лицензии.",
-            _state({"path": "A", "query": query}), "A", "unknown",
+            _state({"path": "A", "query": remembered_query}), "A", "unknown",
         )
-    current = _state({"path": "A", "query": query, "candidate_ids": [row["offer_id"] for row in rows]})
+    current = _state({"path": "A", "query": remembered_query, "candidate_ids": [row["offer_id"] for row in rows]})
     if relaxed:
         return _result(
             "Запрошенную редакцию подтвердить не удалось. Показываю позиции из найденного семейства. "

@@ -223,7 +223,7 @@ export function QuoteManager() {
       {authenticated ? <>
         <button type="button" className="secondary" onClick={() => void refresh()}>Обновить очередь</button>
         {queue.length === 0 && <p>Заявок пока нет.</p>}
-        {queue.map(item => <details key={item.id}>
+        {queue.map(item => <details key={item.id} data-quote-request-id={item.id}>
           <summary>{item.lines[0]?.name} · требуется уточнение</summary>
           <QuoteDetails snapshot={item} />
           {item.requirements && <p>Запрос клиента — {item.requirements}</p>}
