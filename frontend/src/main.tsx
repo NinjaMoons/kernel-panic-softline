@@ -910,9 +910,13 @@ const manager = window.location.pathname === '/manager';
 const journey = window.location.pathname === '/journey';
 const automation = window.location.pathname === '/automation';
 const SoftlineChat = lazy(() => import('./softline/SoftlineChat').then(module => ({ default: module.SoftlineChat })));
+const QuoteManager = lazy(() => import('./softline/QuoteActions').then(module => ({ default: module.QuoteManager })));
 const competition = window.location.pathname === '/softline';
+const quoteManager = new URLSearchParams(window.location.search).get('manager') === 'quote';
 createRoot(document.getElementById('root')!).render(competition ? (
-  <Suspense fallback={<main role="status">Загружаем консультанта…</main>}><SoftlineChat /></Suspense>
+  <Suspense fallback={<main role="status">Загружаем рабочее место…</main>}>
+    {quoteManager ? <QuoteManager /> : <SoftlineChat />}
+  </Suspense>
 ) : <>
   <Header manager={manager} />
   {automation ? <AutomationCockpit /> : journey ? <JourneyCockpit /> : manager ? <ManagerGate /> : <Client />}

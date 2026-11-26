@@ -54,11 +54,18 @@ def contest_profile(root: Path):
     hosts.extend(host.strip() for host in os.getenv("IK5_SOFTLINE_HOSTS", "").split(",") if host.strip())
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     planner = local_planner()
+    quote_enabled = os.getenv("IK5_SOFTLINE_QUOTE", "0") == "1"
 
     def catalog():
         if not path.is_file():
             raise HTTPException(503, "Каталог ещё не загружен.")
         return Catalog(path)
+
+    if quote_enabled:
+        from backend.access import Access
+        from .quote import mount_quote
+        quote_db = Path(os.getenv("IK5_SOFTLINE_QUOTE_DB") or root / "data" / "softline" / "quote.sqlite3")
+        mount_quote(app, catalog, quote_db, access=Access("protected", os.getenv("IK5_MANAGER_PASSWORD")))
 
     @app.exception_handler(sqlite3.Error)
     async def unavailable(_request, _error):
@@ -67,7 +74,8 @@ def contest_profile(root: Path):
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "profile": "softline", "catalog": catalog().manifest()}
+        return {"status": "ok", "profile": "softline", "catalog": catalog().manifest(),
+                "features": {"quote": quote_enabled, "model": planner is not None}}
 
     @app.get("/api/softline/search")
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
@@ -88,6 +96,7 @@ def contest_profile(root: Path):
             "provider_cost_usd": "0", "infrastructure_cost": None,
             **planning,
         }
+        result["features"] = {"quote": quote_enabled}
         return result
 
     if (dist / "assets").is_dir():

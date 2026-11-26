@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError, errorText } from '../api';
 import './softline.css';
@@ -27,9 +27,12 @@ type Consultation = {
   state: unknown;
   offers: Offer[];
   sources?: Source[];
+  features?: { quote?: boolean };
+  telemetry?: { model?: string; model_applied?: boolean };
 };
 
 type Turn = { message: string; response: Consultation };
+const QuoteActions = lazy(() => import('./QuoteActions').then(module => ({ default: module.QuoteActions })));
 
 const starterPrompts = [
   {
@@ -102,6 +105,7 @@ function OfferCard({ offer, selected, onSelect }: {
       <strong>{String(offer.price)} {offer.currency}</strong>
       <span>Цена в выгрузке</span>
     </p>}
+    {!hasPrice && <p className="muted">Цена требует уточнения</p>}
     {(href || onSelect) && <div className="sl-offer-actions">
       {href && <a href={href} target="_blank" rel="noreferrer">Карточка в каталоге</a>}
       {onSelect && <button type="button" className="secondary" aria-pressed={selected}
@@ -167,7 +171,7 @@ export function SoftlineChat() {
         message,
         ...(state !== undefined ? { state } : {}),
         ...(pendingSelection ? { selected_offer_id: pendingSelection } : {}),
-      }, 45000);
+      }, 55000);
       if (!result || typeof result.answer !== 'string' || !Array.isArray(result.offers)) {
         throw new ApiError(0, 'Не удалось прочитать ответ. Повторите отправку.');
       }
@@ -244,6 +248,9 @@ export function SoftlineChat() {
                 onSelect={index === turns.length - 1 && !sending ? () => choose(offer) : undefined} />)}
             </div>}
             <AnswerSources sources={response.sources ?? []} offers={response.offers} />
+            {response.telemetry?.model_applied && <p className="muted">
+              План поиска выбран локальной моделью {response.telemetry.model}. Факты сверены с источниками.
+            </p>}
           </div>
         </div>)}
         {sending && <p className="sl-wait" role="status">Ищем по каталогу…</p>}
@@ -265,6 +272,9 @@ export function SoftlineChat() {
           <button type="submit" disabled={sending || !draft.trim()}>Отправить</button>
         </div>
       </form>
+      {selection && turns.at(-1)?.response.features?.quote && <Suspense fallback={null}>
+        <QuoteActions offer={selection} history={turns.map(turn => turn.message).slice(-8)} enabled />
+      </Suspense>}
     </section>
   </main>;
 }
