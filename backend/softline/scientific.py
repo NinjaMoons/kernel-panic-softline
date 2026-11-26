@@ -167,6 +167,15 @@ def _requested_duration(text: str) -> Duration | None:
     return choices.pop() if len(choices) == 1 else None
 
 
+def requested_license_duration(text: str) -> Duration | None:
+    return _requested_duration(_text(text))
+
+
+def confirms_license_duration(row: Mapping, requested: Duration | None) -> bool:
+    field = _DURATION_FIELD.fullmatch(_text(_attrs(row).get("Срок действия")))
+    return requested is not None and field is not None and _duration_value(field["value"]) == requested
+
+
 @dataclass(frozen=True)
 class ScientificPurpose:
     key: str = "scientific_calculation"
@@ -218,15 +227,13 @@ class ScientificPurpose:
         return False
 
     def requested_duration(self, text: str) -> Duration | None:
-        return _requested_duration(_text(text))
+        return requested_license_duration(text)
 
     def needs_duration_question(self, text: str) -> bool:
         return self.requested_duration(text) is None
 
     def confirms_duration(self, row: Mapping, text: str) -> bool:
-        requested = self.requested_duration(text)
-        field = _DURATION_FIELD.fullmatch(_text(_attrs(row).get("Срок действия")))
-        return requested is not None and field is not None and _duration_value(field["value"]) == requested
+        return confirms_license_duration(row, self.requested_duration(text))
 
     def replace_duration(self, previous: str, follow_up: str) -> str | None:
         standalone = _STANDALONE_DURATION.fullmatch(_text(follow_up))

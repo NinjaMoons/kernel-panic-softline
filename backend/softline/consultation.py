@@ -9,12 +9,15 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import file_history, photo_editing
+from . import file_history, license_devices, photo_editing
 from .knowledge import store_policy
 from .license_facts import license_lifecycle
 from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
-from .scientific import SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, discover_scientific_purpose
+from .scientific import (
+    SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, confirms_license_duration,
+    discover_scientific_purpose, requested_license_duration,
+)
 
 
 Offer = dict[str, Any]
@@ -34,6 +37,11 @@ COUNT = re.compile(r"\b(\d{1,6})\s*(?:сотрудник\w*|пользовате
 NEGATED_COUNT = re.compile(r"\b(?:не|без)\s+(?:на\s+)?" + COUNT.pattern)
 COUNT_QUESTION = "Уточните, на сколько пользователей или рабочих мест нужна лицензия."
 LICENSE_QUESTION = "Уточните, нужна первичная лицензия или продление действующей."
+_MDAEMON = re.compile(r"\bmdaemon(?:\s+messaging\s+server)?\b")
+_MDAEMON_OTHER = re.compile(r"\b(?:activesync|outlook|connector|securitygateway|antivirus)\b")
+_MAIL_ALLOW_LARGER = re.compile(r"\b(?:подойдет|готов\w*\s+рассмотреть|можно)\s+(?:ближайш\w*\s+)?больш\w+\s+пакет\w*\b")
+_MAIL_DENY_LARGER = re.compile(r"\b(?:не\s+подойдет|не\s+нуж\w*|без)\s+(?:ближайш\w*\s+)?больш\w+\s+пакет\w*\b")
+_MAIL_TERM = re.compile(r"\b(?:срок\w*|на\s+(?:год|полгода|\d+\s+(?:год\w*|мес\w*|лет)))\b")
 LICENSE_LABELS = {"new": "первичная лицензия", "renewal": "продление лицензии"}
 LICENSE_SEARCH_HINTS = {"new": "полная версия", "renewal": "продление"}
 EXISTING_LICENSE_CONTEXT = re.compile(
@@ -257,6 +265,9 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "requirements": _short(raw.get("requirements"), 700),
         "clarification": _short(raw.get("clarification"), 24),
         "license_kind": raw.get("license_kind") if raw.get("license_kind") in ("new", "renewal") else None,
+        "mail_seats": raw["mail_seats"] if type(raw.get("mail_seats")) is int and 1 <= raw["mail_seats"] <= 999999 else None,
+        "device_personal": raw.get("device_personal") is True,
+        "device_count": raw["device_count"] if type(raw.get("device_count")) is int and 1 <= raw["device_count"] <= 999999 else None,
         "candidate_ids": [value for i in ids[:MAX_CANDIDATES] if (value := _short(i, 128))],
         "selected_offer_id": None,
     }
@@ -291,7 +302,7 @@ def _result(
 def _query(text: str, *, named_product: bool = False) -> str:
     text = _clean(text)
     platform_words = PLATFORM_REQUIREMENT if named_product else PLATFORM
-    for pattern in (COUNT, BUDGET, DOMESTIC, platform_words):
+    for pattern in (COUNT, license_devices.DEVICE_COUNT, BUDGET, DOMESTIC, platform_words):
         text = pattern.sub(" ", text)
     if named_product and NO_CAL.search(text):
         text = BASE_LICENSE.sub(" ", text)
@@ -325,7 +336,7 @@ def _named_spans(text: str) -> tuple[list[str], bool]:
     phrases = []
     rejected = False
     # Remove only recognized requirements so a seat count is not read as a title version.
-    text = BUDGET.sub(" ", COUNT.sub(" ", text))
+    text = BUDGET.sub(" ", license_devices.DEVICE_COUNT.sub(" ", COUNT.sub(" ", text)))
     for match in NAMED_SPAN.finditer(text):
         candidate = _words(match[0])
         prefix, suffix = text[:match.start()], text[match.end():]
@@ -891,6 +902,76 @@ def _within_budget(row: Offer, budget: re.Match, count: str | None) -> bool:
         return False
 
 
+def _mail_seat_tier(row: Offer) -> int | None:
+    caps, exact, minima = _user_limits(row)
+    if len(caps) == 1 and caps == minima and (not exact or exact == caps):
+        return min(caps)
+    return None
+
+
+def _select_mdaemon(
+    catalog: SearchCatalog, text: str, seats: int, state: dict[str, Any],
+    requested_license: str | None, *, continue_topic: bool,
+) -> dict[str, Any]:
+    previous = state["requirements"] if continue_topic else ""
+    requirements = (previous + " " + text).strip()[-700:]
+    requested_license = requested_license or (state["license_kind"] if continue_topic else None)
+    updated = _state({"query": "mdaemon messaging server", "mail_seats": seats,
+                      "requirements": requirements, "license_kind": requested_license})
+    if requested_license not in LICENSE_LABELS:
+        updated["clarification"] = "mail_license"
+        return _result(LICENSE_QUESTION, updated, "A", "clarify")
+    if not seats or _unclear_count(text):
+        return _result(COUNT_QUESTION, updated, "A", "clarify")
+
+    platforms = PLATFORM_REQUIREMENT.findall(text) or PLATFORM_REQUIREMENT.findall(previous)
+    term_text = text if _MAIL_TERM.search(text) else previous
+    duration = requested_license_duration(term_text)
+    if _MAIL_TERM.search(term_text) and duration is None:
+        return _result("Уточните срок лицензии MDaemon.", updated, "A", "clarify")
+    if BUDGET.search(requirements):
+        return _result("Уточните бюджет для всей лицензии MDaemon. Сумму по числу пользователей нужно сверить.",
+                       updated, "A", "clarify")
+    if re.search(r"\b(?:не|без)\s+(?:для|под|на)\s+" + PLATFORM.pattern, requirements):
+        return _result("Уточните операционную систему.", updated, "A", "clarify")
+    allow_larger = bool(_MAIL_ALLOW_LARGER.search(requirements) and not _MAIL_DENY_LARGER.search(requirements)
+                        and not DECLINE_ALTERNATIVE.search(requirements))
+
+    def eligible(row: Offer) -> bool:
+        tier = _mail_seat_tier(row)
+        return (
+            row.get("available") is True and "mdaemon messaging server" in _clean(row["name"])
+            and not _MDAEMON_OTHER.search(_clean(row["name"]))
+            and tier is not None and (tier == seats or (allow_larger and tier > seats))
+            and license_lifecycle(row).kind == requested_license
+            and all(_supports_platform(row, platform) for platform in platforms)
+            and (duration is None or confirms_license_duration(row, duration))
+        )
+
+    candidates = catalog.search("mdaemon messaging server", limit=32, accepts=eligible)
+    if not candidates:
+        updated["clarification"] = "mail_tier"
+        text = (
+            f"Пакет MDaemon на {seats} пользователей с выбранными условиями не подтверждён. "
+            "Подойдёт ближайший больший пакет или нужен точный артикул?"
+        )
+        return _result(text, updated, "A", "clarify")
+    tier = min(_mail_seat_tier(row) for row in candidates)
+    rows = [row for row in candidates if _mail_seat_tier(row) == tier][:MAX_CANDIDATES]
+    if tier > seats:
+        return _result(
+            f"Ближайший подтверждённый пакет MDaemon — на {tier} пользователей. "
+            f"Вы запрашивали {seats}. Подтвердите, что нужен пакет на {tier} пользователей.",
+            updated, "A", "clarify", rows,
+        )
+    updated["candidate_ids"] = [row["offer_id"] for row in rows]
+    return _result(
+        f"В каталоге есть MDaemon на {tier} пользователей. Тип лицензии — {LICENSE_LABELS[requested_license]}. "
+        "Выберите нужную позицию.",
+        updated, "A", "results", rows,
+    )
+
+
 def consult(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
@@ -924,7 +1005,7 @@ def consult(
                 return _discover(catalog, follow_up, current)
         explicit_scope = (
             re.match(r"^(?:для|под|на|только|не|без)\b", follow_up)
-            or COUNT.search(follow_up) or BUDGET.search(follow_up)
+            or COUNT.search(follow_up) or license_devices.DEVICE_COUNT.search(follow_up) or BUDGET.search(follow_up)
             or _license_request(follow_up)[1] in LICENSE_LABELS
         )
         if (change and explicit_scope) or (not change and not current["selected_offer_id"] and (
@@ -952,11 +1033,33 @@ def consult(
     if product_hint and _clean(product_hint) in text:
         query = _clean(product_hint)
     count = COUNT.search(text)
+    devices, ambiguous_devices = license_devices.requested_devices(text)
+    private_device_buyer = bool(devices and license_devices.DEVICE_PURPOSE.search(text))
+    if private_device_buyer and not product_hint:
+        query = _query(license_devices.DEVICE_PURPOSE.sub(" ", search_text), named_product=True)
     budget = BUDGET.search(text)
     required_platforms = PLATFORM_REQUIREMENT.findall(text)
-    if (count or budget or requested_license) and not query and current["path"] == "A":
+    request_mail = bool(_MDAEMON.search(text) and not _MDAEMON_OTHER.search(text))
+    follow_mail = bool(current["mail_seats"] and (
+        request_mail or (not _named_spans(text)[0] and
+                         (requested_license or count or _MAIL_ALLOW_LARGER.search(text) or required_platforms))
+    ))
+    if (
+        not selected_offer_id and not requires_exact_item(text) and not devices and not ambiguous_devices
+        and ((request_mail and count) or follow_mail)
+    ):
+        seats = int(count[1]) if count else current["mail_seats"]
+        return _select_mdaemon(catalog, text, seats, current, requested_license, continue_topic=follow_mail)
+    device_platform_update = required_platforms and current["device_count"] and not FACT_QUESTION.search(text)
+    if (count or devices or budget or device_platform_update or requested_license) and not query and current["path"] == "A":
         query = current["query"]
         requested_license = requested_license or current["license_kind"]
+    if not count and not devices and not ambiguous_devices and query in {"", current["query"]}:
+        devices = current["device_count"]
+    if devices and query in {"", current["query"]}:
+        private_device_buyer = private_device_buyer or current["device_personal"]
+    if ambiguous_devices or (devices and count):
+        return _result("Уточните число устройств и единицу лицензирования.", _state({"query": query}), "A", "clarify")
     exclude_cal = bool(NO_CAL.search(text) or NO_CAL.search(query))
     if exclude_cal:
         query = _words(NO_CAL.sub(" ", query))
@@ -981,7 +1084,11 @@ def consult(
             ):
                 return _result(LICENSE_QUESTION, _state({"query": current["query"]}), "C", "unknown")
             if _unclear_count(text) or (count and _too_many_users(selected, int(count[1]))) or (
-                budget and not _within_budget(selected, budget, count[1] if count else None)
+                devices and not license_devices.supports_devices(selected, devices, private_buyer=private_device_buyer)
+            ) or (
+                count and license_devices.requires_device_evidence(selected) and not _fits_user_count(selected, int(count[1]))
+            ) or (
+                budget and not _within_budget(selected, budget, count[1] if count else str(devices) if devices else None)
             ):
                 return _result(
                     "Выбранная позиция не подтверждает ограничения запроса.",
@@ -1034,7 +1141,14 @@ def consult(
     if requested_license == "ambiguous":
         return _result(LICENSE_QUESTION, _state({"path": "A", "query": remembered_query}), "A", "clarify")
     lookup_limit = 32 if exclude_cal or requested_license else MAX_CANDIDATES
-    if anchored_rows or rejected_name or (strict_name and name):
+    if devices and query and not strict_item and not rejected_name:
+        rows = catalog.search(
+            query, limit=lookup_limit,
+            accepts=lambda row: _matches_title(row, query)
+            and license_devices.supports_devices(row, devices, private_buyer=private_device_buyer),
+        )
+        relaxed = False
+    elif anchored_rows or rejected_name or (strict_name and name):
         rows, relaxed = anchored_rows, False
     else:
         rows, relaxed = _known(catalog, message, query, limit=lookup_limit)
@@ -1063,6 +1177,12 @@ def consult(
             query = corrected
             rows = recovery.offers
     if not rows:
+        if devices:
+            return _result(
+                f"Не нашёл подтверждённой позиции на {devices} устройств. Уточните редакцию или число устройств.",
+                _state({"query": remembered_query, "device_count": devices,
+                        "device_personal": private_device_buyer, "license_kind": requested_license}), "A", "unknown",
+            )
         if fact_question and (SKU_REFERENCE.search(text) or name):
             return _result("Не удалось подтвердить позицию по этому названию или артикулу.", _state(None), "C", "unknown")
         if not strict_item and not requested_license and not rejected_name and (DISCOVERY.search(text) or topics):
@@ -1085,12 +1205,16 @@ def consult(
             count_confirmed = True
             rows = fitted[:lookup_limit]
     if count:
-        rows = [row for row in rows if not _too_many_users(row, int(count[1]))]
+        rows = [row for row in rows if not _too_many_users(row, int(count[1]))
+                and (not license_devices.requires_device_evidence(row) or _fits_user_count(row, int(count[1])))]
+    if devices:
+        rows = [row for row in rows if license_devices.supports_devices(row, devices, private_buyer=private_device_buyer)]
     if required_platforms and not compatibility_question:
         compatible = any if "или" in text else all
         rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
     if budget:
-        rows = [row for row in rows if _within_budget(row, budget, count[1] if count else None)]
+        quantity_for_budget = count[1] if count else str(devices) if devices else None
+        rows = [row for row in rows if _within_budget(row, budget, quantity_for_budget)]
     if exclude_cal:
         rows = [row for row in rows if not CLIENT_LICENSE.search(_clean(row["name"]))]
     if requested_license and rows:
@@ -1107,12 +1231,21 @@ def consult(
             rows = primary
     rows = rows[:MAX_CANDIDATES]
     if not rows:
+        if devices:
+            return _result(
+                f"Для {devices} устройств подходящая позиция с указанными условиями не подтверждена. "
+                "Уточните артикул, платформу или допустимую редакцию.",
+                _state({"query": remembered_query, "device_count": devices,
+                        "device_personal": private_device_buyer, "license_kind": requested_license}), "A", "unknown",
+            )
         return _result(
-            "В каталоге не удалось подтвердить ни одной позиции с указанными ограничениями. "
+            ("Для указанного числа пользователей подходящее лицензирование не подтверждено. " if count else
+             "В каталоге не удалось подтвердить ни одной позиции с указанными ограничениями. ") +
             "Уточните версию ОС, валюту или порядок расчёта лицензии.",
             _state({"path": "A", "query": remembered_query}), "A", "unknown",
         )
     current = _state({"path": "A", "query": remembered_query, "license_kind": requested_license,
+                      "device_count": devices, "device_personal": private_device_buyer,
                       "candidate_ids": [row["offer_id"] for row in rows]})
     if corrected:
         current["candidate_ids"] = []
@@ -1132,12 +1265,15 @@ def consult(
             current, "A", "clarify", rows,
         )
     if len(rows) == 1:
-        current["selected_offer_id"] = rows[0]["offer_id"]
+        if not devices:
+            current["selected_offer_id"] = rows[0]["offer_id"]
         if fact_question:
             return _answer_question(text, current, rows[0])
     elif fact_question:
         return _result("В каталоге есть несколько позиций. Выберите артикул для точного ответа.", current, "C", "clarify", rows)
     answer = f"Найдено позиций в каталоге — {len(rows)}."
+    if devices:
+        answer += f" Эти позиции подтверждают лицензирование для {devices} устройств."
     if count:
         answer += f" Эти варианты подтверждают лицензию на {count[1]} пользователей либо больший лимит."
     if requested_license:
