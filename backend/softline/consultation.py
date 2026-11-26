@@ -1045,7 +1045,7 @@ def consult(
         REJECT_ITEM_BEFORE.search(re.sub(r"\bлицензи\w*\s*$", "", text[:mail_name.start()]))
         or REJECT_ITEM_AFTER.search(text[mail_name.end():])
     ):
-        return _result("Уточните, какой продукт нужен вместо MDaemon.", _state(None), "A", "clarify")
+        return _result("Уточните, какой продукт нужен вместо MDaemon.", _state(None), "A", "unknown")
     follow_mail = bool(current["mail_seats"] and (
         request_mail or (not _named_spans(text)[0] and
                          (requested_license or count or _MAIL_ALLOW_LARGER.search(text) or required_platforms))
