@@ -84,7 +84,8 @@ class LocalPlanner:
     def refine(self, catalog, message, state, selected_offer_id, baseline):
         if (
             baseline["status"] not in {"clarify", "unknown"}
-            or baseline["offers"] or baseline["sources"]
+            or baseline["offers"] or baseline["sources"] or baseline.get("documentation")
+            or baseline["state"]["clarification"] == "file_history"
             or (baseline["path"], baseline["status"]) == ("A", "unknown")
         ):
             return baseline, {}
