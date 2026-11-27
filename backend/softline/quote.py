@@ -41,6 +41,11 @@ PURCHASE_RANGE = re.compile(
     r"(?:\s*(?:шт\.?|штук|ед\.?|единиц|лицензи(?:я|и|й)))?",
     re.IGNORECASE,
 )
+# A separate price clause followed only by the edition name, e.g. «версии Office Expert».
+SINGLE_LICENSE_PRICE = re.compile(
+    r",\s*(?i:стоимость 1 лицензии (?:для )?версии) [A-Z][a-z]+(?: [A-Z][a-z]+)?\Z"
+)
+UNIT_FIELDS = ("Единица измерения", "Единица лицензирования")
 
 
 class Line(BaseModel):
@@ -124,8 +129,9 @@ def _line(offer: dict, quantity: int) -> dict:
     price = price if price and price > 0 else None
     currency = CURRENCY.get(str(offer.get("currency") or "").strip().upper())
     period = _attr(offer, "Срок действия", "Период лицензии")
-    unit = _attr(offer, "Единица измерения", "Единица лицензирования")
+    unit = _attr(offer, *UNIT_FIELDS)
     available = _availability(offer)
+    source = _source_url(offer.get("url"))
     limits = _purchase_limits(offer)
     unresolved = list(dict.fromkeys(
         f"количество по условию каталога «{bound['value']}»"
@@ -133,6 +139,13 @@ def _line(offer: dict, quantity: int) -> dict:
         if bound["minimum"] is None or quantity < bound["minimum"]
         or (bound["maximum"] is not None and quantity > bound["maximum"])
     ))
+    if SINGLE_LICENSE_PRICE.search(offer["name"].strip()):
+        structured_units = [_attr(offer, field) for field in UNIT_FIELDS]
+        if any(value and value.casefold() != "лицензия" for value in structured_units):
+            unit = None
+            unresolved.append("противоречивые сведения о единице цены")
+        elif available is True and source:
+            unit = "лицензия"
     if available is False:
         unresolved.append("доступность позиции")
     if unresolved:
@@ -147,7 +160,7 @@ def _line(offer: dict, quantity: int) -> dict:
     line_total = price * quantity if price is not None and not unresolved else None
     return {
         "offer_id": offer["offer_id"], "name": offer["name"],
-        "vendor_code": offer.get("vendor_code"), "url": _source_url(offer.get("url")),
+        "vendor_code": offer.get("vendor_code"), "url": source,
         "family": offer.get("family") or offer.get("group_id"),
         "version": offer.get("version") if _known(offer.get("version")) else None,
         "license_type": _attr(offer, "Тип лицензии", "Модель лицензирования"),

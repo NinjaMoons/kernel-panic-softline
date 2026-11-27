@@ -10,6 +10,7 @@ from backend.softline.quote import PREFIX, Selection, _snapshot, mount_quote
 
 
 RANGE = "Минимальная покупка: от 100 до 149 шт."
+PER_LICENSE = "Программа (лицензии), стоимость 1 лицензии версии Standard"
 
 
 def offer(offer_id, **facts):
@@ -50,6 +51,38 @@ def test_only_in_range_uses_catalog_price(tmp_path, quantity, expected):
         assert snapshot["known_subtotals"] == {"RUB": "1006.00" if quantity == 100 else "1496.49"}
         assert snapshot["status"] == "draft_ready"
         assert snapshot["manager_question"] == []
+
+
+@pytest.mark.parametrize(("name", "attrs", "description", "price", "quantity", "unit", "amount"), [
+    (PER_LICENSE, {}, "Минимальная покупка: от 1 шт.", "3623", 2, "лицензия", "7246.00"),
+    (PER_LICENSE, {}, "Минимальная покупка: от 1 до 1 шт.", "3623", 2, "лицензия", None),
+    (PER_LICENSE, {}, "", None, 2, "лицензия", None),
+    (PER_LICENSE, {"Единица измерения": "лицензия", "Единица лицензирования": "пакет"}, "", "10", 1, None, None),
+    ("Программа, пакет из 5 клиентских лицензий", {}, "", "10", 2, None, None),
+    (PER_LICENSE + " при покупке пакета", {}, "", "10", 2, None, None),
+])
+def test_catalog_name_requires_explicit_unambiguous_price_unit(tmp_path, name, attrs, description, price,
+                                                            quantity, unit, amount):
+    index = tmp_path / "catalog.sqlite3"
+    build_index(index, [offer("SKU", name=name, attrs=attrs, description=description, price=price, available=True,
+                              url="https://store.softline.ru/test/-339685/")], revision="units")
+    snapshot = _snapshot(Catalog(index), Selection(items=[{"offer_id": "SKU", "quantity": quantity}]))
+    line = snapshot["lines"][0]
+    assert (line["unit"], line["amount"]) == (unit, amount)
+    assert snapshot["known_subtotals"] == ({"RUB": amount} if amount else {})
+    assert snapshot["status"] == ("draft_ready" if amount else "needs_manager")
+
+
+def test_price_clause_requires_confirmed_available_source_for_new_unit(tmp_path):
+    index = tmp_path / "catalog.sqlite3"
+    build_index(index, [
+        offer("without-url", name=PER_LICENSE, attrs={}, available=True),
+        offer("unknown-stock", name=PER_LICENSE, attrs={}, url="https://store.softline.ru/test/-339685/"),
+    ], revision="units")
+    snapshot = _snapshot(Catalog(index), Selection(items=[
+        {"offer_id": "without-url", "quantity": 2}, {"offer_id": "unknown-stock", "quantity": 2},
+    ]))
+    assert all(line["unit"] is None and line["amount"] is None for line in snapshot["lines"])
 
 
 def test_structured_minimum_and_seat_capacity_stay_separate(tmp_path):
