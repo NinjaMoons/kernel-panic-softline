@@ -12,6 +12,7 @@ import {
   type JournalEvent,
   type MemoryStatus,
 } from './sessionJournal';
+import { DialogHistory } from './DialogHistory';
 import { SessionFinishControls } from './SessionFinishControls';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
@@ -318,6 +319,7 @@ export function SoftlineChat() {
   const transcript = useRef<HTMLDivElement>(null);
   const inFlight = useRef(false);
   const journalReady = useRef(false);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const sessionId = useRef<string>();
   const pendingRequest = useRef<{ id?: string; message: string; offerId?: string }>();
   const epoch = useRef(0);
@@ -339,54 +341,67 @@ export function SoftlineChat() {
       .catch(() => {});
   }, []);
 
+  async function restoreSession(saved: string, switching: boolean) {
+    let token = ++epoch.current;
+    if (!switching) sessionId.current = saved;
+    setRestoring(true);
+    try {
+      await api('/api/softline/journal/bootstrap', undefined, 3000);
+      if (token !== epoch.current) return;
+      journalReady.current = true;
+      const sessionPath = `/api/softline/journal/sessions/${saved}`;
+      const events = await api<JournalEvent[]>(sessionPath, undefined, 4000);
+      if (token !== epoch.current) return;
+      if (!Array.isArray(events)) throw new Error('Нет данных диалога');
+      const restored = turnsFromJournalEvents(events);
+      if (!restored.length) {
+        if (switching) {
+          setError('Выбранный диалог больше недоступен.');
+          return;
+        }
+        sessionId.current = undefined;
+        clearStoredSessionId();
+        return;
+      }
+      if (switching) {
+        reset();
+        token = epoch.current;
+        sessionId.current = saved;
+        writeStoredSessionId(saved);
+        setRestoring(true);
+      }
+      const history = restored.map(turn => ({ ...turn, restored: true }));
+      setTurns(history);
+      setState(undefined);
+      setSelection(null);
+      setExplicitSelection(undefined);
+      setPendingSelection(undefined);
+      void refreshMemory(saved, token);
+      const newest = events[0];
+      const clientEvent = events.find(event => event.outcome !== 'manager_reply' && event.actor_role !== 'manager') ?? newest;
+      if (!sessionContinuationEnabled || typeof newest?.event_id !== 'string'
+        || typeof clientEvent?.question !== 'string' || !clientEvent.question.trim()) return;
+      const continuation = await api<SessionContinuation | null>(`${sessionPath}/continuation`, undefined, 4000);
+      if (token !== epoch.current || sessionId.current !== saved || continuation?.event_id !== newest.event_id) return;
+      const context = continuation.state;
+      if (!context || typeof context !== 'object' || Array.isArray(context)) return;
+      setState({ ...context, candidate_ids: [], selected_offer_id: null });
+      if (Array.isArray(continuation.actions)) {
+        const last = history[history.length - 1];
+        setTurns([...history.slice(0, -1), { ...last, response: { ...last.response, actions: continuation.actions } }]);
+      }
+    } catch {
+      if (token !== epoch.current) return;
+      if (switching) setError('Не удалось полностью загрузить выбранный диалог.');
+    } finally {
+      if (token === epoch.current) setRestoring(false);
+    }
+  }
+
   useEffect(() => {
     if (!journalEnabled || inFlight.current || epoch.current !== 0) return;
     const saved = readStoredSessionId();
-    if (!saved) return;
-    const token = ++epoch.current;
-    sessionId.current = saved;
-    setRestoring(true);
-    void (async () => {
-      try {
-        await api('/api/softline/journal/bootstrap', undefined, 3000);
-        if (token !== epoch.current) return;
-        journalReady.current = true;
-        const sessionPath = `/api/softline/journal/sessions/${saved}`;
-        const events = await api<JournalEvent[]>(sessionPath, undefined, 4000);
-        if (token !== epoch.current) return;
-        const restored = turnsFromJournalEvents(Array.isArray(events) ? events : []);
-        if (!restored.length) {
-          sessionId.current = undefined;
-          clearStoredSessionId();
-          return;
-        }
-        const history = restored.map(turn => ({ ...turn, restored: true }));
-        setTurns(history);
-        setState(undefined);
-        setSelection(null);
-        setExplicitSelection(undefined);
-        setPendingSelection(undefined);
-        void refreshMemory(saved, token);
-        const newest = events[0];
-        const clientEvent = events.find(event => event.outcome !== 'manager_reply' && event.actor_role !== 'manager') ?? newest;
-        if (!sessionContinuationEnabled || typeof newest?.event_id !== 'string'
-          || typeof clientEvent?.question !== 'string' || !clientEvent.question.trim()) return;
-        const continuation = await api<SessionContinuation | null>(`${sessionPath}/continuation`, undefined, 4000);
-        if (token !== epoch.current || sessionId.current !== saved || continuation?.event_id !== newest.event_id) return;
-        const context = continuation.state;
-        if (!context || typeof context !== 'object' || Array.isArray(context)) return;
-        setState({ ...context, candidate_ids: [], selected_offer_id: null });
-        if (Array.isArray(continuation.actions)) {
-          const last = history[history.length - 1];
-          setTurns([...history.slice(0, -1), { ...last, response: { ...last.response, actions: continuation.actions } }]);
-        }
-      } catch {
-        if (token !== epoch.current) return;
-        // History restore is best-effort; ordinary chat stays usable.
-      } finally {
-        if (token === epoch.current) setRestoring(false);
-      }
-    })();
+    if (saved) void restoreSession(saved, false);
   }, [journalEnabled, sessionMemoryEnabled, sessionContinuationEnabled]);
 
   useEffect(() => {
@@ -538,6 +553,7 @@ export function SoftlineChat() {
         throw new ApiError(0, 'Не удалось прочитать ответ. Повторите отправку.');
       }
       setTurns(previous => [...previous, { message, response: result }]);
+      if (result.journal?.status === 'saved') setHistoryVersion(value => value + 1);
       setState(result.state);
       const id = selectedId(result.state);
       setSelection(result.offers.find(offer => offer.offer_id === id)
@@ -619,6 +635,7 @@ export function SoftlineChat() {
       }
       reset();
       setErased(true);
+      setHistoryVersion(value => value + 1);
     } catch {
       setError('Не удалось подтвердить удаление истории. Повторите попытку.');
     } finally {
@@ -693,6 +710,8 @@ export function SoftlineChat() {
             disabled={sending || erasing} onClick={() => { if (!inFlight.current) reset(); }}>Новый диалог</button>}
         </div>
       </header>
+      {journalEnabled && <DialogHistory activeId={currentSession} disabled={busy || Boolean(draft.trim())}
+        version={historyVersion} onSelect={id => void restoreSession(id, true)} />}
       {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       {erased && <p className="muted" role="status">Сохранённая история удалена.</p>}
       {memoryLabel && <p className="sl-memory-status" role="status" data-memory-state={memory?.state}>{memoryLabel}</p>}
