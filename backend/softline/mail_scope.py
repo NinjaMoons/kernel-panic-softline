@@ -33,6 +33,24 @@ MDAEMON_LOCAL_DOCUMENTATION = (
     {"title": "MDaemon Email Server — локальное развёртывание", "url": "https://mdaemon.com/pages/mdaemon-on-premise-email"},
     {"title": "MDaemon Email Server — системные требования", "url": "https://mdaemon.com/pages/mdaemon-system-requirements"},
 )
+# Server releases named in the linked family-level system requirements.
+MDAEMON_WINDOWS_SERVER_YEARS = frozenset({"2012", "2016", "2019", "2022", "2025"})
+_WINDOWS_SERVER_RELEASE = r"windows\s+server\s+(20\d{2})"
+_WINDOWS_SERVER_REPLY = re.compile(r"(?:(?:для|под|на|у\s+нас|используем)\s+)?" + _WINDOWS_SERVER_RELEASE)
+_WINDOWS_SERVER_HOST = re.compile(
+    r"(\b(?:сво\w*|собственн\w*)\s+сервер\w*(?:\s+(?:с\s+)?ос)?)\s+" + _WINDOWS_SERVER_RELEASE + r"\b"
+)
+_WINDOWS_SERVER_PRODUCT_EDITION = re.compile(r"^\s+(?:standard|datacenter|essentials|foundation)\b")
+_WINDOWS_HOST_EXCLUDED = re.compile(
+    r"\b(?:без|не(?:\s+(?:нужн\w*|используем|под|на|для))?)\s+(?:ос\s+)?windows\b"
+    r"|\bwindows(?:\s+server(?:\s+20\d{2})?)?\s+не\s+(?:подход\w*|нужн\w*)\b"
+)
+_WINDOWS_HOST_MODIFIER = re.compile(r"\bwindows[ -]+(?=сервер\w*\b)")
+_HOST_OS_CLAUSE = re.compile(r"(?:\b(?:под|для|на|ос)\s+)*" + PLATFORM.pattern)
+_LICENSE_TIMING = re.compile(
+    r"\b(?:лицензи\w*|подписк\w*)\s*(?:(?:[–—:-]|на|до|действу\w*\s+до)\s*)?"
+    r"(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{1,4}\s+(?:месяц\w*|мес|год\w*|лет|дн\w*|день))\b"
+)
 _ATTACHMENT = re.compile(r"\b(?:вложени\w*|attachments?)\b")
 _ATTACHMENT_RISK = re.compile(r"\b(?:опасн\w*|вредоносн\w*|заражен\w*|dangerous|malicious|unsafe|malware)\b")
 _ATTACHMENT_CHECK = re.compile(
@@ -176,6 +194,37 @@ def self_hosted_request(text: str) -> bool:
 
 def without_deployment_refinement(text: str) -> str:
     return _OWN_DEPLOYMENT.sub(" ", text).strip(" .,;!?")
+
+
+def windows_server_year(platform: str) -> str | None:
+    match = re.fullmatch(_WINDOWS_SERVER_RELEASE, platform)
+    return match[1] if match else None
+
+
+def without_local_host_version(text: str) -> str:
+    """Treat a version attached to the buyer's own host as a deployment constraint."""
+    return _WINDOWS_SERVER_HOST.sub(
+        lambda match: match[0] if _WINDOWS_SERVER_PRODUCT_EDITION.match(text[match.end():]) else match[1], text,
+    )
+
+
+def windows_host_excluded(text: str) -> bool:
+    return _WINDOWS_HOST_EXCLUDED.search(text) is not None
+
+
+def license_timing_mentioned(text: str) -> bool:
+    return _LICENSE_TIMING.search(text) is not None
+
+
+def refine_windows_server(text: str, previous: str) -> str | None:
+    match = _WINDOWS_SERVER_REPLY.fullmatch(_text(text).rstrip(" .!?"))
+    previous = _text(previous)
+    if (not match or not self_hosted_request(previous) or windows_host_excluded(previous)
+            or any(not platform.startswith("windows") for platform in PLATFORM.findall(previous))):
+        return None
+    # Keep the deployment phrase when replacing the generic “Windows-сервере”.
+    request = _HOST_OS_CLAUSE.sub(" ", _WINDOWS_HOST_MODIFIER.sub("", previous))
+    return f"{_text(request).rstrip(' .!?')}. Под Windows Server {match[1]}."
 
 
 def secondary_line(row: Mapping) -> bool:

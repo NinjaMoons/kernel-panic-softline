@@ -1194,7 +1194,9 @@ def _discover_local_backup(catalog: SearchCatalog, text: str, state: dict[str, A
     )
 
 
-def _mdaemon_local_reference(catalog: SearchCatalog, text: str, state: dict[str, Any], seats: int) -> dict[str, Any] | None:
+def _mdaemon_local_reference(
+    catalog: SearchCatalog, text: str, state: dict[str, Any], seats: int, server_year: str | None,
+) -> dict[str, Any] | None:
     request = mail_scope.without_deployment_refinement(text)
     rows = catalog.search("mdaemon messaging server", limit=2, accepts=lambda row: (
         _MDAEMON.search(_clean(row["name"])) and not _MDAEMON_OTHER.search(_clean(row["name"]))
@@ -1203,11 +1205,25 @@ def _mdaemon_local_reference(catalog: SearchCatalog, text: str, state: dict[str,
     ))
     if len(rows) != 1:
         return None
-    result = _result(
-        f"Вендор подтверждает локальную установку MDaemon Email Server на Windows. В каталоге есть первичная лицензия "
-        f"MDaemon на {seats} пользователей. Для артикула конкретная сборка не указана. Какая версия Windows Server установлена?",
-        state, "B", "clarify", rows, documentation=mail_scope.MDAEMON_LOCAL_DOCUMENTATION,
-    )
+    docs = mail_scope.MDAEMON_LOCAL_DOCUMENTATION
+    if server_year and server_year not in mail_scope.MDAEMON_WINDOWS_SERVER_YEARS:
+        return _result(
+            f"В общих системных требованиях MDaemon Email Server версия Windows Server {server_year} не указана. "
+            "Совместимость каталожной лицензии с этой ОС пока не подтверждена.",
+            state, "B", "unknown", documentation=docs[1:],
+        )
+    catalog_fact = f"В каталоге есть первичная лицензия MDaemon на {seats} пользователей."
+    if server_year:
+        answer = (
+            f"Windows Server {server_year} указан в системных требованиях семейства MDaemon Email Server. "
+            f"{catalog_fact} Для этого артикула конкретная сборка и её совместимость с вашей ОС не подтверждены."
+        )
+    else:
+        answer = (
+            f"Вендор подтверждает локальную установку MDaemon Email Server на Windows. {catalog_fact} "
+            "Для артикула конкретная сборка не указана. Какая версия Windows Server установлена?"
+        )
+    result = _result(answer, state, "B", "unknown" if server_year else "clarify", rows, documentation=docs)
     result["offers"] = []
     return result
 
@@ -1222,6 +1238,8 @@ def _discover_mail_server(catalog: SearchCatalog, text: str, state: dict[str, An
     state.update(query="почтовый сервер", clarification="mail_scope", license_kind=kind if kind in LICENSE_LABELS else None)
     if kind in {"renewal", "ambiguous"}:
         return _result("Уточните действующий почтовый сервер и тип лицензии для продления.", state, "B", "clarify")
+    if mail_scope.windows_host_excluded(text):
+        return _result("Какая допустимая ОС установлена на почтовом сервере?", state, "B", "clarify")
     devices, ambiguous_devices = license_devices.requested_devices(text)
     if devices or ambiguous_devices or _unclear_count(text):
         return _result("Для почтового сервера нужно отдельно уточнить число пользователей или почтовых ящиков.",
@@ -1236,6 +1254,9 @@ def _discover_mail_server(catalog: SearchCatalog, text: str, state: dict[str, An
 
     budget = BUDGET.search(text)
     duration = purchase_term(text).duration
+    if duration is None and mail_scope.license_timing_mentioned(text):
+        return _result("Срок действия нужно подтвердить для конкретного артикула. Какой срок требуется при покупке?",
+                       state, "B", "clarify")
     rows = {}
     for term in ("почтовый сервер", "mail server"):
         for row in catalog.search(term, limit=3, accepts=lambda row: (
@@ -1248,10 +1269,11 @@ def _discover_mail_server(catalog: SearchCatalog, text: str, state: dict[str, An
         )):
             rows.setdefault(row["offer_id"], row)
     if not rows:
-        if (local and platform in {"windows", "windows server"} and state["license_kind"] == "new"
+        server_year = mail_scope.windows_server_year(platform)
+        if (local and (platform in {"windows", "windows server"} or server_year) and state["license_kind"] == "new"
                 and not (budget or duration or DOMESTIC.search(text) or _MDAEMON.search(text)
-                         or _named_spans(text)[0] or requires_exact_item(text))):
-            if reference := _mdaemon_local_reference(catalog, text, state, int(count[1])):
+                         or _named_spans(mail_scope.without_local_host_version(text))[0] or requires_exact_item(text))):
+            if reference := _mdaemon_local_reference(catalog, text, state, int(count[1]), server_year):
                 return reference
         return _result(
             f"В каталоге пока не подтверждён {name} под {label} на {count[1]} пользователей "
@@ -1899,8 +1921,9 @@ def _consult_single(
         if backup_scope.folder_recovery_request(text):
             same_backup = current["path"] == "B" and BACKUP.search(current["requirements"])
             return _discover(catalog, "резервное копирование. " + text, current if same_backup else _state(None))
-    if (not (selected_offer_id or requires_exact_item(text) or _named_spans(text)[0])
-            and mail_scope.self_hosted_request(text)):
+    if (mail_scope.self_hosted_request(text)
+            and not (selected_offer_id or requires_exact_item(text)
+                     or _named_spans(mail_scope.without_local_host_version(text))[0])):
         return _discover(catalog, text, _state(None))
     term_scope = current["clarification"] == "purchase_term" or (current["path"] == "A" and current["candidate_ids"])
     if term_scope and current["requirements"] and not (selected_offer_id or product_hint or discovery_hint):
@@ -1918,6 +1941,10 @@ def _consult_single(
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
         if not change and current["clarification"] == "mail_scope" and current["requirements"]:
+            correction = _PLATFORM_CORRECTION_PREFIX.sub("", follow_up, count=1)
+            if refined := mail_scope.refine_windows_server(correction, current["requirements"]):
+                current["requirements"] = ""
+                return _discover(catalog, refined, current)
             scope_only = mail_scope.without_deployment_refinement(follow_up)
             if scope_only != follow_up.strip(" .,;!?"):
                 previous = current["requirements"]
