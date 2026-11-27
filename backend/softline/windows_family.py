@@ -189,27 +189,48 @@ def _license_types(title: str, attrs: Mapping) -> set[DesktopLicenseType]:
     return labels
 
 
-def windows_desktop_matches(row: Mapping, request: WindowsDesktopRequest) -> bool:
-    """Require an available primary desktop license and independently corroborated type."""
-    if row.get("available") is not True or request.version is None or request.edition is None:
-        return False
+def _desktop_identity(row: Mapping) -> tuple[WindowsDesktopRequest, str, Mapping] | None:
     name, vendor, attrs = row.get("name"), row.get("vendor"), row.get("attrs") or {}
     if not isinstance(name, str) or not isinstance(attrs, Mapping):
-        return False
+        return None
     title = _words(name)
     match = _DESKTOP_TITLE.fullmatch(title)
-    if not match or int(match["version"]) != request.version or _EDITIONS[match["edition"]] != request.edition:
-        return False
+    if not match:
+        return None
     if vendor and (not isinstance(vendor, str) or not _MICROSOFT_VENDOR.fullmatch(_words(vendor))):
-        return False
+        return None
     if not (vendor or match["vendor"]):
-        return False
+        return None
     if _SPECIAL_EDITION.match(match["tail"]) or any(
         isinstance(value, str) and _DESKTOP_ACCESSORY.search(_DESKTOP_KEY.sub(" ", _words(value)))
         for value in (name, attrs.get("Тип лицензии"), attrs.get("Версия"))
     ):
+        return None
+    return WindowsDesktopRequest(int(match["version"]), _EDITIONS[match["edition"]]), title, attrs
+
+
+def _identity_conflicts(attrs: Mapping, identity: WindowsDesktopRequest) -> bool:
+    return any(not _identity_agrees(attrs.get(key), identity) for key in ("Операционная система", "Версия", "Редакция"))
+
+
+def desktop_windows_conflicts(row: Mapping) -> bool:
+    """Detect contradictory identity fields on a primary desktop Windows license."""
+    primary = _desktop_identity(row)
+    if not primary:
         return False
-    if not all(_identity_agrees(attrs.get(key), request) for key in ("Операционная система", "Версия", "Редакция")):
+    identity, _, attrs = primary
+    return _identity_conflicts(attrs, identity)
+
+
+def windows_desktop_matches(row: Mapping, request: WindowsDesktopRequest) -> bool:
+    """Require an available primary desktop license and independently corroborated type."""
+    if row.get("available") is not True or request.version is None or request.edition is None:
+        return False
+    primary = _desktop_identity(row)
+    if not primary:
+        return False
+    identity, title, attrs = primary
+    if identity.version != request.version or identity.edition != request.edition or _identity_conflicts(attrs, identity):
         return False
     labels = _license_types(title, attrs)
     return not {"oem", "retail"} <= labels and (request.license_type is None or request.license_type in labels)

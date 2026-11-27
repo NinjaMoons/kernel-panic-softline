@@ -29,7 +29,7 @@ from .scientific import (
     discover_scientific_purpose, requested_license_duration,
 )
 from .windows_family import (
-    WindowsDesktopRequest, merge_windows_desktop, windows_desktop_matches, windows_desktop_reply,
+    WindowsDesktopRequest, desktop_windows_conflicts, merge_windows_desktop, windows_desktop_matches, windows_desktop_reply,
     windows_desktop_request, windows_family, windows_server_release_reply, windows_use_case,
 )
 
@@ -659,6 +659,20 @@ def _selected_catalog_fact(text: str) -> tuple[str, str | tuple[str, ...]] | Non
     return ("platform", platforms[0]) if platforms else ("field", fields[0])
 
 
+def _conflicting_windows_fact(offer: Offer, state: dict[str, Any]) -> dict[str, Any]:
+    view = _view(offer)
+    fields = [f'«{label}» — {view["attrs"][label]}' for label in ("Операционная система", "Версия", "Редакция")
+              if view["attrs"].get(label)]
+    details = ". ".join([f'Название — {view["name"]}', *fields])
+    answer = "Сведения в записи Windows расходятся. " + details + ". Совместимость и редакцию нужно подтвердить."
+    scope = {**state, "path": "C", "clarification": "selected_catalog_fact", "selected_offer_id": None, "candidate_ids": []}
+    result = _result(answer, scope, "C", "unknown")
+    revision = offer.get("source_revision") or offer.get("revision")
+    if view["url"] and revision:
+        result["sources"] = [{"offer_id": view["offer_id"], "url": view["url"], "revision": revision}]
+    return result
+
+
 def _answer_selected_catalog_fact(
     catalog: SearchCatalog, state: dict[str, Any], offer_id: str,
     question: tuple[str, str | tuple[str, ...]],
@@ -670,6 +684,11 @@ def _answer_selected_catalog_fact(
         return _result("Выбранная позиция больше не подтверждается в каталоге. Уточните артикул.", state, "C", "unknown")
     state["selected_offer_id"] = offer_id
     kind, target = question
+    relevant_identity = kind in {"platform", "price_platform", "different_platform"} or any(
+        label in {"Операционная система", "Версия", "Редакция"} for label in (target if isinstance(target, tuple) else (target,))
+    )
+    if relevant_identity and desktop_windows_conflicts(offer):
+        return _conflicting_windows_fact(offer, state)
     if kind == "clarify":
         return _result("Вы спрашиваете о выбранной позиции или о другой версии? Уточните один параметр.", state, "C", "clarify")
     view = _view(offer)
@@ -833,6 +852,8 @@ def _proven_fields(offer: Mapping[str, Any], field: str, keys: re.Pattern) -> li
 
 
 def _documented_catalog_platform(offer: Offer, platform: str) -> bool:
+    if desktop_windows_conflicts(offer):
+        return False
     attrs = _attrs(offer)
     label = "Операционная система"
     evidence = attrs.get(label)
@@ -917,6 +938,10 @@ def _answer_question(
     message: str, state: dict[str, Any], offer: Offer, *, exact_field: str | None = None,
 ) -> dict[str, Any]:
     text = _clean(message)
+    if (exact_field == "Операционная система" or PLATFORM.search(text) or
+            any(pattern.search(text) for key, pattern, _ in FACTS if key in {"platform", "version"})):
+        if desktop_windows_conflicts(offer):
+            return _conflicting_windows_fact(offer, state)
     if budget := BUDGET.search(text):
         devices, _ = license_devices.requested_devices(text)
         count = COUNT.search(text)
