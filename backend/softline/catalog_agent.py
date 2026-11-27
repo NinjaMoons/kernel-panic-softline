@@ -116,10 +116,15 @@ def requirements(message, previous):
     denied = set()
     for clause in re.findall(r"[^.!?;]+[.!?;]?", message.casefold().replace("ё", "е")):
         text = clause.strip(" .!;")
-        # A question about a card or a comparison does not choose a license.
-        # An explicit request for a commercial proposal can itself be phrased as a question.
+        # A polite order can be phrased as a question; ordinary product questions do not choose a license.
         quote_request = re.search(r"\b(?:кп|коммерческ\w*\s+предложени\w*)(?:\s+(?:на|для)\b|\s*:)", text)
-        if FACT_QUESTION.search(text.rstrip("?")) or (text.endswith("?") and not quote_request):
+        order_request = re.match(
+            r"(?:(?:подскажите|скажите)(?:[, ]+пожалуйста)?[, ]+)?"
+            r"(?:(?:(?:можно|могу|можем|можете)(?:\s+ли)?(?:\s+(?:я|мы|вы))?|не могли бы вы)\s+)?"
+            r"(?:у вас\s+)?(?:заказать|купить|приобрести|оформить|продлить)\b", text)
+        if re.search(r"\bчто\s+(?:это\s+)?такое\b", text) or (
+            not order_request and (FACT_QUESTION.search(text.rstrip("?")) or (text.endswith("?") and not quote_request))
+        ):
             continue
         intent = lifecycle_intent(text)
         if intent.denied_new:
@@ -135,7 +140,7 @@ def requirements(message, previous):
             selected, remaining = "new", ""
         if selected == "renewal" and not _RENEWAL_REQUEST.search(text):
             continue
-        if selected in ("new", "renewal") and (not remaining.strip(" ,.!?") or quote_request or re.search(
+        if selected in ("new", "renewal") and (not remaining.strip(" ,.!?") or quote_request or order_request or re.search(
             r"\b(?:нуж(?:на|ен|но|ны)|хочу|хотим|ищу|требуется|выбира\w*|подбер\w*|купить|"
             r"оформ\w*|только|именно|продли(?:ть|те))\b", text
         )):
