@@ -8,6 +8,11 @@ from .references import PLATFORM, SKU_REFERENCE
 
 DOCUMENTATION = ({"title": "Master PDF Editor — просмотр и редактирование текста PDF",
                   "url": "https://code-industry.net/masterpdfeditor/"},)
+COMMANDER_DOCUMENTATION = (
+    {"title": "PDF Commander Бизнес — настройка, подпись и лицензирование",
+     "url": "https://pdf-editor.su/b2b.php"},
+    {"title": "PDF Commander — системные требования линейки", "url": "https://pdf-editor.su/"},
+)
 _PDF = re.compile(r"\b(?:pdf|пдф)\b")
 _ACROBAT = re.compile(r"\b(?:adobe\s+)?acrobat(?:\s+pro)?\b")
 _REPLACEMENT = re.compile(r"\b(?:замен\w*|альтернатив\w*|аналог\w*|вместо)\b")
@@ -133,3 +138,26 @@ def assess_pdf(catalog, request: PdfRequest) -> PdfAssessment:
     if not rows:
         missing.append("доступная коммерческая лицензия для требуемой платформы")
     return PdfAssessment([] if missing else rows, rows if missing else [], tuple(missing))
+
+
+def commander_reference(catalog, request: PdfRequest) -> dict | None:
+    """Find a referenced Business Windows license without treating family details as SKU proof."""
+    if (request.other_constraints or not (request.domestic or request.offline or request.signing)
+            or set(request.platforms) - {"windows", "windows 10", "windows 11"}):
+        return None
+
+    def eligible(row):
+        attrs = row.get("attrs") or {}
+        offer_id = str(row.get("offer_id") or "")
+        return (
+            row.get("available") is True and row.get("vendor") == "AMS Software"
+            and isinstance(row.get("source_revision"), str) and bool(row["source_revision"].strip())
+            and str(row.get("name", "")).casefold().startswith("ams software pdf commander бизнес (бессрочная лицензия)")
+            and attrs.get("Операционная система") == "Windows" and attrs.get("Конечный пользователь") == "Юрлицо"
+            and attrs.get("Тип организации") == "Коммерческая" and attrs.get("Тип лицензии") == "Полная версия"
+            and offer_id.isascii() and offer_id.isdigit()
+            and row.get("url") == f"https://store.softline.ru/ams-software/-{offer_id}/"
+        )
+
+    rows = catalog.search("pdf commander бизнес бессрочная лицензия", limit=1, accepts=eligible)
+    return rows[0] if rows else None

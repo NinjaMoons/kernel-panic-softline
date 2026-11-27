@@ -1841,6 +1841,26 @@ def _discover_pdf(catalog: SearchCatalog, request: pdf_scope.PdfRequest, require
                        "В карточке указаны условия лицензии, описание возможностей есть у производителя.",
                        scope, "B", "results", assessment.matches, documentation=pdf_scope.DOCUMENTATION)
     answer = "По доступным источникам пока не удалось подтвердить " + ", ".join(assessment.missing) + "."
+    if reference := pdf_scope.commander_reference(catalog, request):
+        evidence = [
+            "В каталоге есть справочная лицензия PDF Commander Бизнес для юридических лиц на Windows.",
+        ]
+        if request.domestic:
+            evidence.append("Производитель указывает запись № 12240 в реестре российского ПО. Запись требует сверки с реестром.")
+        if request.signing:
+            evidence.append("Производитель описывает ЭП по ГОСТ на Windows и совместимость с Рутокен. Для вашего сертификата нужна проверка.")
+        if request.offline:
+            evidence.append("Производитель описывает локальную обработку файлов. Активацию в закрытом контуре нужно согласовать.")
+        if request.platforms in (("windows 10",), ("windows 11",)):
+            evidence.append("Версия Windows есть в требованиях линейки. В карточке этой лицензии указано только Windows.")
+        consent = request.offline and not (request.domestic or request.signing) and bool(assessment.partial)
+        if consent:
+            evidence.append("Допустим ли доступ в интернет для работы и активации?")
+        result = _result(" ".join(evidence), scope, "B", "clarify" if consent else "unknown",
+                         documentation=pdf_scope.COMMANDER_DOCUMENTATION)
+        result["sources"] = [{"offer_id": reference["offer_id"], "url": reference["url"],
+                              "revision": reference["source_revision"]}]
+        return result
     if request.domestic or request.other_constraints or request.purpose == "sign" or not assessment.partial:
         return _result(answer, scope, "B", "unknown")
     row = assessment.partial[0]
