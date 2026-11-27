@@ -3,13 +3,16 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
+from functools import lru_cache
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
+from threading import Lock
 from time import monotonic, sleep
 from xml.parsers.expat import ExpatError
 from zlib import error as CompressionError
@@ -37,6 +40,7 @@ class CatalogSnapshot:
     revision: str
     count: int
     published_at: str
+    index_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,8 +65,51 @@ class RefreshResult:
     xml_bytes: int
 
 
-def _filename(revision: str) -> str:
-    return f"catalog-{revision}.sqlite3"
+def _filename(revision: str, digest: str | None = None) -> str:
+    ending = f"-{digest}" if digest else ""
+    return f"catalog-{revision}{ending}.sqlite3"
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _regular_index(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if not S_ISREG(info.st_mode):
+        raise ValueError("snapshot file is not a regular file")
+    return info
+
+
+def _closed_index(path: Path) -> tuple[int, int, int, int, int]:
+    info = _regular_index(path)
+    if any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-journal")):
+        raise ValueError("snapshot has an unverified SQLite sidecar")
+    return _identity(info)
+
+
+_DIGEST_LOCK = Lock()
+
+
+@lru_cache(maxsize=8)
+def _index_digest(path: Path, identity: tuple[int, int, int, int, int]) -> str:
+    with path.open("rb") as source:
+        opened = _identity(os.fstat(source.fileno()))
+        # On Windows the path and handle can report different meanings for ctime.
+        if opened[:4] != identity[:4]:
+            raise ValueError("snapshot changed before fingerprinting")
+        digest = file_digest(source, "sha256").hexdigest()
+        if _identity(os.fstat(source.fileno())) != opened or _closed_index(path) != identity:
+            raise ValueError("snapshot changed during fingerprinting")
+    return digest
+
+
+def _verify_digest(path: Path, expected: str, identity: tuple[int, int, int, int, int]):
+    # Coalesce the first scan under a concurrent request burst.
+    with _DIGEST_LOCK:
+        digest = _index_digest(path, identity)
+    if digest != expected or _closed_index(path) != identity:
+        raise ValueError("snapshot SHA-256 does not match")
 
 
 def current_snapshot(directory: Path | str) -> CatalogSnapshot | None:
@@ -83,15 +130,24 @@ def current_snapshot(directory: Path | str) -> CatalogSnapshot | None:
         count = data["count"]
         published_at = data["published_at"]
         size = data["index_bytes"]
-        if (type(data["version"]) is not int or data["version"] != 1
+        version = data["version"]
+        if (type(version) is not int or version not in {1, 2}
                 or not isinstance(revision, str) or not REVISION.fullmatch(revision)
                 or type(count) is not int or count < 1 or type(size) is not int or size < 1
                 or not isinstance(published_at, str) or len(published_at) > 100):
             raise ValueError("invalid pointer fields")
-        index = root / _filename(revision)
-        if index.is_symlink() or not index.is_file() or index.stat().st_size != size:
+        digest = data["index_sha256"] if version == 2 else None
+        if version == 2 and (not isinstance(digest, str) or not REVISION.fullmatch(digest)):
+            raise ValueError("invalid index SHA-256")
+        index = root / _filename(revision, digest)
+        if digest:
+            identity = _closed_index(index)
+            if identity[2] != size:
+                raise ValueError("snapshot size changed")
+            _verify_digest(index, digest, identity)
+        elif _regular_index(index).st_size != size:
             raise ValueError("snapshot file missing or changed")
-        return CatalogSnapshot(index, revision, count, published_at)
+        return CatalogSnapshot(index, revision, count, published_at, digest)
     except (TypeError, ValueError, KeyError, OSError) as error:
         raise SnapshotError("Invalid catalog snapshot pointer") from error
 
@@ -197,9 +253,9 @@ def _validate_count(count: int, limits: RefreshLimits, previous_count: int | Non
         raise SnapshotError("Catalog offer count changed outside the allowed range")
 
 
-def _verify_existing(path: Path, revision: str) -> int:
-    if path.is_symlink() or not path.is_file():
-        raise SnapshotError("Existing immutable catalog is not a regular file")
+def _verify_existing(path: Path, revision: str, digest: str) -> int:
+    identity = _closed_index(path)
+    _verify_digest(path, digest, identity)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise SnapshotError("Existing immutable catalog failed SQLite validation")
@@ -208,7 +264,22 @@ def _verify_existing(path: Path, revision: str) -> int:
             raise SnapshotError("Existing immutable catalog revision does not match its filename")
         if db.execute("SELECT COUNT(*) FROM offers").fetchone()[0] != row[1]:
             raise SnapshotError("Existing immutable catalog offer count does not match its manifest")
-        return row[1]
+        count = row[1]
+    if _closed_index(path) != identity:
+        raise SnapshotError("Existing immutable catalog changed during validation")
+    return count
+
+
+def _existing_snapshot(root: Path, revision: str) -> tuple[Path, str] | None:
+    prefix = f"catalog-{revision}-"
+    matches = []
+    for index in root.glob(prefix + "*.sqlite3"):
+        digest = index.stem.removeprefix(prefix)
+        if REVISION.fullmatch(digest):
+            matches.append((index, digest))
+            if len(matches) > 1:
+                raise SnapshotError("Multiple immutable indexes found for the same catalog revision")
+    return next(iter(matches), None)
 
 
 def _replace_pointer(source: Path, target: Path):
@@ -247,18 +318,20 @@ def refresh_catalog(
                     source_bytes = _copy(iter(lambda: stream.read(BLOCK), b""), artifact, limits.max_download_bytes)
             # Hash and parse the same private staged transport. Unchanged feeds stop after hashing.
             revision, xml_bytes = _xml_revision(artifact, limits.max_xml_bytes)
-            if previous and previous.revision == revision:
+            if previous and previous.revision == revision and previous.index_sha256:
                 return RefreshResult(previous, False, source_bytes, xml_bytes)
 
-            index = root / _filename(revision)
-            if index.exists() or index.is_symlink():
-                count = _verify_existing(index, revision)
+            if existing := _existing_snapshot(root, revision):
+                index, digest = existing
+                count = _verify_existing(index, revision, digest)
                 _validate_count(count, limits, previous_count)
             else:
                 candidate = staging / "candidate.sqlite3"
                 with closing(_validated_offers(artifact, limits, previous_count)) as offers:
                     built = build_index(candidate, offers, revision=revision)
                 count = built["count"]
+                digest = _index_digest(candidate, _closed_index(candidate))
+                index = root / _filename(revision, digest)
                 # Never replace an existing snapshot, including snapshots held by readers.
                 os.link(candidate, index)
 
@@ -266,13 +339,14 @@ def refresh_catalog(
             pointer = staging / POINTER
             with pointer.open("x", encoding="utf-8") as stream:
                 json.dump({
-                    "version": 1, "revision": revision, "count": count, "published_at": published_at,
-                    "index_bytes": index.stat().st_size,
+                    "version": 2, "revision": revision, "count": count, "published_at": published_at,
+                    "index_bytes": index.stat().st_size, "index_sha256": digest,
                 }, stream, separators=(",", ":"))
                 stream.flush()
                 os.fsync(stream.fileno())
             _replace_pointer(pointer, root / POINTER)
-            return RefreshResult(CatalogSnapshot(index, revision, count, published_at), True, source_bytes, xml_bytes)
+            return RefreshResult(CatalogSnapshot(index, revision, count, published_at, digest), True,
+                                 source_bytes, xml_bytes)
         except SnapshotError:
             raise
         except httpx.HTTPError as error:

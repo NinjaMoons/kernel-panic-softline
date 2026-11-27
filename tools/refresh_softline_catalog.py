@@ -12,9 +12,9 @@ from backend.softline.snapshots import RefreshLimits, SnapshotError, refresh_cat
 PRUNING = """Schedule this command in the existing OS scheduler. Keep the snapshot directory writable
 only by the refresher and on a local filesystem supporting same-volume hard links
 (for example NTFS). For rollback, restart readers with IK5_SOFTLINE_INDEX set to a
-known-good catalog-<sha256>.sqlite3 and unset IK5_SOFTLINE_SNAPSHOT_DIR. Before
+known-good catalog SQLite file and unset IK5_SOFTLINE_SNAPSHOT_DIR. Before
 pruning, stop readers and scheduled refreshes. Preserve the snapshot named by
-current.json and a verified rollback snapshot. Only remove older catalog-<sha256>.sqlite3
+current.json and a verified rollback snapshot. Only remove older catalog-*.sqlite3
 files after confirming that no configured index references them. Leave refresh.lock in place."""
 
 
@@ -40,6 +40,7 @@ def main(argv=None) -> int:
     print(json.dumps({
         "changed": result.changed, "revision": result.snapshot.revision, "count": result.snapshot.count,
         "published_at": result.snapshot.published_at, "index_file": result.snapshot.path.name,
+        "index_sha256": result.snapshot.index_sha256,
         "source_bytes": result.source_bytes, "xml_bytes": result.xml_bytes,
     }))
     return 0

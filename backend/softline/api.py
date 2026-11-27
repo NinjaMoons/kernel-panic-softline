@@ -237,6 +237,8 @@ def contest_profile(root: Path):
         manifest = open_catalog(snapshot).manifest()
         if snapshot:
             manifest["published_at"] = snapshot.published_at
+            if snapshot.index_sha256:
+                manifest["index_sha256"] = snapshot.index_sha256
         features = {"quote": quote_enabled, "model": planner is not None, "journal": journal_enabled,
                     "knowledge": knowledge_enabled}
         if memory_enabled:
