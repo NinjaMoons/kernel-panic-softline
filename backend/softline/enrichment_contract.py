@@ -29,8 +29,27 @@ class CatalogScope(Contract):
 
 
 class DocumentScope(Contract):
+    """Public or reviewed document fact. Catalog offer fields stay on CatalogScope.
+
+    Older payloads with only kind and topic remain valid. A document fact does not
+    select an offer: offer_id stays empty until a separate check links one.
+    """
+
     kind: Literal["public_document", "reviewed_knowledge"]
     topic: Identifier
+    document_id: Identifier | None = None
+    assertion_id: Identifier | None = None
+    section_id: Identifier | None = None
+    owner: Identifier | None = None
+    platform: ShortText | None = None
+    family: ShortText | None = None
+    edition: ShortText | None = None
+    version: ShortText | None = None
+    program: ShortText | None = None
+    purchase_kind: Literal["commercial", "trial", "unknown"] | None = None
+    offer_id: Identifier | None = None
+    observed_at: Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None
+    applicable_period: ShortText | None = None
 
 
 EvidenceScope = Annotated[CatalogScope | DocumentScope, Field(discriminator="kind")]

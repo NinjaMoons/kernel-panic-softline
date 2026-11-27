@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from .enrichment_contract import CatalogScope, EvidenceRef, SourceAnchor, content_digest
+from .enrichment_contract import CatalogScope, DocumentScope, EvidenceRef, SourceAnchor, content_digest
 
 
 def _pointer(path: tuple[str, ...]) -> str:
@@ -63,8 +63,14 @@ def build_anchor(offer: Mapping | None, locator: str) -> SourceAnchor | None:
 
 
 def resolve_anchor(ref: EvidenceRef, offer: Mapping | None) -> str | None:
-    """Return current content only for the original verified catalog evidence."""
-    if ref.status != "verified" or not isinstance(ref.scope, CatalogScope):
+    """Re-read a verified catalog field or a packaged public excerpt."""
+    if ref.status != "verified":
         return None
-    current = build_anchor(offer, ref.locator)
-    return current.value if current is not None and current.evidence == ref else None
+    if isinstance(ref.scope, CatalogScope):
+        current = build_anchor(offer, ref.locator)
+        return current.value if current is not None and current.evidence == ref else None
+    if isinstance(ref.scope, DocumentScope):
+        from .document_sources import reread_document
+
+        return reread_document(ref)
+    return None

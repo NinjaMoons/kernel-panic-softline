@@ -2,6 +2,7 @@
 
 import re
 
+from .document_intent import subscription_document
 from .references import PLATFORM, SKU_REFERENCE
 
 
@@ -11,11 +12,6 @@ _DELIVERY_SOURCE = {
     "revision": "store-policy:2026-11-26",
 }
 _ORDER_CONTACT = {"title": "Softline Store · вопросы по заказам", "url": "https://store.softline.ru/contacts/"}
-_SUBSCRIPTION_SOURCE = {
-    "offer_id": "softline-commercial-subscription",
-    "url": "https://docs.softline.com/ru-ru/subscriptions/commercial",
-    "revision": "subscription-policy:2026-11-26",
-}
 _DIGITAL = re.compile(
     r"(?:(?:здравствуйте|добр(?:ый (?:день|вечер)|ое утро))[,!. ]+)?"
     r"(?:(?:подскажите|скажите|уточните)(?:,? пожалуйста)?[:, ]+)?"
@@ -49,12 +45,6 @@ _ORDER_STATUS = re.compile(
     r"|\b(?:ключ|код|лицензия)(?:\s+по\s+заказу)?\s+(?:до\s+сих\s+пор\s+)?не\s+(?:приш\w*|поступ\w*)\b"
 )
 _PAID_ORDER = re.compile(r"\b(?:я|мы)\s+(?:уже\s+)?оплатил\w*\b")
-_SOFTLINE_SUBSCRIPTION = re.compile(
-    r"\b(?:softline\s+подписк\w*|коммерческ\w*\s+(?:верси\w*\s+)?подписк\w*\s+softline)\b"
-)
-_SUBSCRIPTION_STEPS = re.compile(
-    r"\bкак\s+(?:(?:теперь|можно|нужно|мне)\s+){0,3}(?:активировать|проходит\s+активация)\b"
-)
 _DELIVERY_ANSWER = (
     "По правилам Softline Store электронную лицензию отправляют на почту, указанную в заказе. "
     "Срок для конкретной позиции смотрите в её карточке."
@@ -72,16 +62,8 @@ def store_policy(message: str) -> dict | None:
     product_question = SKU_REFERENCE.search(query) or _WHICH_OS.search(query) or (
         PLATFORM.search(query) and _COMPATIBILITY.search(query)
     )
-    if (
-        not private_order and not product_question
-        and _SOFTLINE_SUBSCRIPTION.search(query) and _SUBSCRIPTION_STEPS.search(query)
-    ):
-        return {
-            "answer": "На платформе «Softline Подписки» активация происходит автоматически после оплаты. "
-                      "Проверьте письмо об активации. В нём будут инструкции и, в зависимости от продукта, "
-                      "данные доступа к порталу производителя или ключи активации.",
-            "path": "C", "status": "answered", "offers": [], "sources": [dict(_SUBSCRIPTION_SOURCE)],
-        }
+    if not private_order and not product_question and (documented := subscription_document(query)):
+        return documented
     if private_order or _PAID_ORDER.search(query):
         return {
             "answer": "Статус оплаты, доставки ключа или активации по этому заказу не подтверждён. "
