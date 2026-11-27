@@ -261,6 +261,8 @@ def _sources(raw):
 
 
 def _manager_context(result, sources):
+    from .decision import CAPABILITY_LABELS
+
     ids = result.get("manager_offer_ids")
     if not isinstance(ids, list):
         return {}
@@ -283,7 +285,7 @@ def _manager_context(result, sources):
             if isinstance(field, str) and field.startswith("количество по условию каталога «"):
                 label = "количество по условию каталога"
             else:
-                label = _enum(field, known)
+                label = field if isinstance(field, str) and field in CAPABILITY_LABELS else _enum(field, known)
             if label and label not in context[identifier]:
                 context[identifier].append(label)
     return context

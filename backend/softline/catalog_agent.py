@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .agent_clarification import choose_clarification
 from .agent_requirements import patch_requirements
 from .consultation import FACT_QUESTION, _MAIL_SHORT_NEW, _license_request, _result, _state
+from .decision import declared_capability, requested_capability_pair
 from .enrichment_sources import _store_url
 from .journal import JournalConflict, _catalog_card_url, _identifier, _redact, _source_url
 from .license_facts import _RENEWAL_REQUEST, lifecycle_intent
@@ -274,6 +275,65 @@ def _grounded_manager_handoff(evidence, assessments):
     }
 
 
+def _partial_capability_handoff(evidence, message, selected, requested):
+    """Bind a partial answer to one identified offer and its current, exportable evidence."""
+    named = {m[1].rstrip(".").casefold() for m in SKU_REFERENCE.finditer(message.casefold())}
+    named.update(m[0].casefold() for m in _BARE_ORDER_CODE.finditer(message.upper()) if any(c.isalpha() for c in m[0]))
+    if len(named) > 1 or (selected and named and selected.casefold() not in named):
+        return None
+    chosen = next(iter(named), selected)
+    if not evidence.rows and chosen:
+        # The provider may hand off immediately. Exact lookup still enforces the
+        # active manifest, revision and allowed offer scope before a source can be shown.
+        if evidence.search(chosen, True).get("status") != "exact_found":
+            return None
+    matching = [(ref, row) for ref, row in evidence.rows.items()
+                if (not named or row["offer_id"].casefold() in named) and (row["offer_id"] == selected or re.search(
+                    rf"(?<![\w.-]){re.escape(row['offer_id'])}(?![\w-]|\.[\w])", message, re.I))]
+    if len(matching) != 1:
+        return None
+    ref, row = matching[0]
+    sku = row["offer_id"]
+    if not _accepted_handoff_source(row, evidence.revision):
+        return None
+    # An allowed title can prove the function it declares. Missing scope never
+    # becomes a statement that the product does not support the second function.
+    candidates = {"/name": row.get("name"), "/attrs/Тип продукта": (row.get("attrs") or {}).get("Тип продукта")}
+    if any(re.search(r"\b(?:не|без|кроме|отсутств\w*|недоступ\w*|исключ\w*|условн\w*)\b", value, re.I)
+           for value in candidates.values() if isinstance(value, str)):
+        return None
+    declared = {declared_capability(value) for value in candidates.values()}
+    if len(declared.intersection(requested)) != 1:
+        return None
+    field = next((field for field, value in candidates.items() if field in evidence.allowed_fields
+                  and declared_capability(value) in requested), None)
+    if not field:
+        return None
+    observed = evidence.read(ref, field)
+    known = declared_capability(observed.get("value"))
+    if observed.get("status") != "verified" or known not in requested:
+        return None
+    checked = evidence.check(ref)
+    if checked.get("status") != "checked":
+        return None
+    proof = evidence.rendered_fact(ref, field, observed["value"])
+    if not proof:
+        return None
+    missing = next(label for label in requested if label != known)
+    result = _result(f"В карточке {sku} указано «{observed['value']}». Функция «{missing}» "
+                     "не подтверждена. Передаю менеджеру вопрос об этой функции. Ответ появится здесь.",
+                     _state(None), "B", "unknown")
+    coverage = [{"key": "capability", "label": known, "status": "supported", "field": field,
+                 "content_sha256": observed["source"]["content_sha256"]},
+                {"key": "capability", "label": missing, "status": "unknown"}]
+    fields = [*_handoff_question_labels(checked["conditions"]), missing]
+    verdict = "contradicted" if checked["verdict"] == "contradicted" else "unknown"
+    result.update(escalate=True, manager_offer_ids=[sku], manager_question=[{"offer_id": sku, "fields": fields}],
+                  sources=proof["sources"], assessment={**checked, "verdict": verdict,
+                                                         "conditions": [*checked["conditions"], *coverage]})
+    return result
+
+
 _ORDER_NUMBERS = {"один": 1, "одна": 1, "одну": 1, "одно": 1, "два": 2, "две": 2,
                   "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8,
                   "девять": 9, "десять": 10}
@@ -477,7 +537,21 @@ class CatalogAgent:
                         trace["server_checked"] = assessments[answer.ref].get("status") == "checked"
                         if safe := _tool_observation("check", "server_check", assessments[answer.ref]):
                             trace["tool_observations"].append(safe)
-                    result = self._finish(answer, evidence, needs, assessments, drafts, handoff)
+                    requested = requested_capability_pair(message)
+                    partial = (_partial_capability_handoff(evidence, message, data.get("client_selected"), requested)
+                               if requested else None)
+                    if partial:
+                        result = {**partial, "agent_requirements": needs}
+                        trace["server_checked"] = True
+                        if safe := _tool_observation("check", "server_check", partial["assessment"]):
+                            trace["tool_observations"].append(safe)
+                    elif requested and (answer.action in {"recommend", "fact", "draft"} or
+                                        (answer.action == "handoff" and handoff)):
+                        result = _result("Покрытие обеих функций по одной карточке не подтверждено. "
+                                         "Передаю вопрос менеджеру. Ответ появится здесь.", _state(None), "B", "unknown")
+                        result.update(escalate=True, agent_requirements=needs)
+                    else:
+                        result = self._finish(answer, evidence, needs, assessments, drafts, handoff)
                     if result is None:
                         trace["model_status"] = "unverified_plan"
                         break

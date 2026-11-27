@@ -12,6 +12,43 @@ from backend.intent import fold
 _SEATS = re.compile(r"(\d{1,5})\s*(?:пользовател\w*|ящик\w*|мест\w*)")
 _FILES = re.compile(r"файл")
 _MAIL = re.compile(r"почт")
+
+# Closed product vocabulary is shared with the manager journal. A customer's
+# arbitrary text can never become a stored field label.
+_CAPABILITY_ACTIONS = {
+    "защита": r"защит[ауы]", "архивация": r"архиваци[яию]", "шифрование": r"шифровани[еяю]",
+    "сканирование": r"сканировани[еяю]", "резервное копирование": r"резервн(?:ое|ого)\s+копировани[еяю]",
+}
+_CAPABILITY_OBJECTS = ("почты", "файлов", "документов", "журналов", "архивов", "сообщений", "серверов")
+CAPABILITY_LABELS = frozenset(f"{action} {obj}" for action in _CAPABILITY_ACTIONS for obj in _CAPABILITY_OBJECTS)
+_OBJECT = "(?:" + "|".join(_CAPABILITY_OBJECTS) + ")"
+_ACTION = "(?:" + "|".join(_CAPABILITY_ACTIONS.values()) + ")"
+_PAIR = re.compile(rf"\b({_ACTION})\s+(?:и\s+)?({_OBJECT})\s*,?\s+и\s+(?:({_ACTION})\s+)?({_OBJECT})(?=\s*[.!?;]|\s*$)")
+
+
+def requested_capability_pair(message):
+    """Only positively coordinated, unqualified functions, never alternatives or negations."""
+    text = message.casefold().replace("ё", "е")
+    if re.search(r"\b(?:не|ни|нет|без|кроме|вместо|или|либо|только|исключ\w*|отсутств\w*)\b", text):
+        return ()
+    pairs = _PAIR.findall(text)
+    if len(pairs) != 1:
+        return ()
+    first, left, second, right = pairs[0]
+    def label(inflected, obj):
+        action = next(key for key, pattern in _CAPABILITY_ACTIONS.items() if re.fullmatch(pattern, inflected))
+        return f"{action} {obj}"
+    result = (label(first, left), label(second or first, right))
+    return result if result[0] != result[1] else ()
+
+
+def declared_capability(title):
+    """Whole-field catalog declaration, excluding negation, conditions and prose."""
+    if not isinstance(title, str):
+        return None
+    label = re.sub(r"^(?:учебн(?:ая|ое)|демонстрационн(?:ая|ое)|корпоративн(?:ая|ое))\s+", "",
+                   " ".join(title.casefold().split()).rstrip("."))
+    return label if label in CAPABILITY_LABELS else None
 _LABELS = {
     "platform": "платформа",
     "seats": "количество мест",
@@ -44,11 +81,16 @@ def build_decision(message: str, result: dict) -> dict:
     status = result.get("status")
     verdict = {"answered": "supported", "results": "feasible", "clarify": "clarify"}.get(status, "unknown")
     unmet = []
-    if both:
+    assessment = result.get("assessment") or {}
+    coverage = [c for c in (assessment.get("conditions") or []) if isinstance(c, dict)
+                and c.get("key") == "capability" and isinstance(c.get("label"), str)
+                and c["label"] in CAPABILITY_LABELS]
+    if coverage:
+        unmet.extend(f"Не подтверждена функция «{c['label']}»" for c in coverage if c.get("status") == "unknown")
+    elif both:
         unmet.append("защита файлов не доказана почтовым продуктом")
         if verdict == "feasible":
             verdict = "unknown"
-    assessment = result.get("assessment") or {}
     if assessment.get("verdict") in {"contradicted", "unknown"}:
         verdict = assessment["verdict"]
     unknowns = []
