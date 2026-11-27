@@ -1,12 +1,20 @@
 """Explicit local backup needs require evidence of local storage and scope."""
 
 import re
+from collections.abc import Mapping
 
 
 _LOCAL_ONLY = re.compile(
     r"\b(?:без\s+(?:(?:использовани\w*|доступ\w*)\s+(?:к\s+)?)?"
-    r"(?:облак\w*|облачн\w*|saas|cloud)|не\s+(?:в\s+облак\w*|облачн\w*)|no\s+cloud)\b"
+    r"(?:облак\w*|облачн\w*|saas|cloud)|не\s+(?:в\s+облак\w*|облачн\w*)|no\s+cloud|"
+    r"никак\w*\s+обла(?:к|ч)\w*|только\s+локальн\w*|локальн\w*\s+(?:установ\w*|развертывани\w*)|"
+    r"on[ -]?prem(?:ises)?|self[ -]?hosted)\b"
 )
+_FREE = re.compile(
+    r"\b(?:только\s+бесплатн\w*|бесплатн\w*\s+(?:по|программ\w*|лицензи\w*|решени\w*)"
+    r"|без\s+оплат\w*(?!\s+(?:доставк\w*|обновлени\w*|поддержк\w*))|only\s+free(?:ware)?)\b"
+)
+_TIME_SCOPE = re.compile(r"\b(?:\d+\s*(?:мес\w*|год\w*|лет)|на\s+год|бессрочн\w*)\b")
 _FILE_WORKLOAD = re.compile(r"\b(?:файл\w*|папк\w*)\b")
 _FOLDER_COPIES = re.compile(r"\b(?:копи[ийю]|копировани\w*)\s+папок\b")
 _MAIL_OR_NAMED_BACKUP = re.compile(
@@ -42,6 +50,21 @@ LOCAL_STORAGE_SOURCE = {
 
 def excludes_cloud(text: str) -> bool:
     return _LOCAL_ONLY.search(text) is not None
+
+
+def requires_free(text: str) -> bool:
+    return _FREE.search(text) is not None
+
+
+def mentions_duration(text: str) -> bool:
+    return _TIME_SCOPE.search(text) is not None
+
+
+def confirmed_free(row: Mapping) -> bool:
+    attrs = row.get("attrs") or {}
+    kind = str(attrs.get("Тип лицензии") or "").strip().casefold()
+    return (row.get("available") is True and kind in {"бесплатная лицензия", "free license"}
+            and re.fullmatch(r"0(?:[.,]0+)?", str(row.get("price"))) is not None)
 
 
 def cloud_requested(text: str) -> bool:

@@ -11,10 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.agent_core import OllamaStructured
 from backend.model_gateway import GuardedGateway
 
+from .backup_scope import excludes_cloud, requires_free
 from .consultation import (
     BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration, consult, requires_exact_item,
 )
 from .license_devices import requested_devices
+from .photo_editing import perpetual_only
 from .references import SKU_REFERENCE
 
 
@@ -99,6 +101,11 @@ class LocalPlanner:
         ):
             return baseline, {}
         text = _normalized(message)
+        # Generic model-directed discovery has no positive eligibility check for
+        # free licensing, perpetual terms, or on-premises deployment.
+        requirements = _normalized(f"{message}. {baseline['state']['requirements']}")
+        if excludes_cloud(requirements) or perpetual_only(requirements) or requires_free(requirements):
+            return baseline, {}
         if requested_devices(text)[1]:
             return baseline, {}
         if baseline["path"] == "C" and _outside_catalog_duration(text):

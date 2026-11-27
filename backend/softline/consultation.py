@@ -1173,13 +1173,24 @@ def _discover_photo_editing(catalog: SearchCatalog, text: str, state: dict[str, 
     return _result(answer, state, "B", "results", selected.values(), documentation=references)
 
 
-def _discover_local_backup(catalog: SearchCatalog, text: str, state: dict[str, Any], platforms, license_kind):
+def _confirmed_free_backup(row: Offer) -> bool:
+    return bool(backup_scope.confirmed_free(row) and _source_url(row.get("url"))
+                and (row.get("source_revision") or row.get("revision")))
+
+
+def _discover_local_backup(catalog: SearchCatalog, text: str, state: dict[str, Any], platforms, license_kind, duration):
     state.update(query="резервное копирование", clarification="backup_local")
-    if set(platforms) == {"windows"} and backup_scope.single_file_workstation(text):
+    if duration is None and backup_scope.mentions_duration(text):
+        return _result("Указанный срок относится к покупке лицензии или к хранению резервных копий?",
+                       state, "B", "clarify")
+    free_only = backup_scope.requires_free(text)
+    if set(platforms) == {"windows"} and backup_scope.single_file_workstation(text) and backup_scope.file_workload(text):
         budget = BUDGET.search(text)
         rows = catalog.search("HBS", limit=1, accepts=lambda row: (
             file_history.matches_standard(row)
             and _supports_platform(row, "windows")
+            and (not duration or _confirmed_purchase_term(row, duration))
+            and (not free_only or _confirmed_free_backup(row))
             and (not license_kind or license_lifecycle(row).kind == license_kind)
             and (not DOMESTIC.search(text) or _domestic(row))
             and (not budget or _within_budget(row, budget, None))
@@ -1376,7 +1387,7 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     if backup and (backup_scope.excludes_cloud(normalized) or (
         not purpose and not cloud_backup and backup_scope.file_workload(normalized)
     )):
-        return _discover_local_backup(catalog, normalized, state, platforms, requested_license)
+        return _discover_local_backup(catalog, normalized, state, platforms, requested_license, term.duration)
     if scientific:
         state["clarification"] = "scope"
         if not platforms:
@@ -1432,9 +1443,12 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     needs_budget_evidence = False
     software_only = SOFTWARE_ONLY.search(normalized)
     direct_purposes = [pattern for pattern in (ANTIVIRUS, DOCUMENTS, BACKUP) if pattern.search(normalized)]
+    free_backup = bool(backup and backup_scope.requires_free(normalized))
 
     def eligible(row: Offer) -> bool:
         nonlocal needs_budget_evidence
+        if free_backup and (not _confirmed_free_backup(row) or (count and not _fits_user_count(row, int(count[1])))):
+            return False
         if term.duration and not _confirmed_purchase_term(row, term.duration):
             return False
         if devices and (
@@ -1519,6 +1533,9 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         if len(selected) == 3:
             break
     if not selected:
+        if free_backup:
+            return _result("Для заданных условий не подтверждена бесплатная лицензия на резервное копирование. "
+                           "Проверить конкретный артикул?", state, "B", "unknown")
         if larger_packages:
             alternative = min(larger_packages)
             state["clarification"] = "device_scope"
