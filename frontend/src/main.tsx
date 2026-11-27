@@ -379,7 +379,11 @@ function Client() {
       if (op.current === token) {
         sending.current = false;
         setPhase('idle');
-        requestAnimationFrame(() => input.current?.focus());
+        requestAnimationFrame(() => {
+          const active = document.activeElement;
+          if (active?.matches('input, select, textarea') || (active instanceof HTMLElement && active.isContentEditable)) return;
+          input.current?.focus();
+        });
       }
     }
   }
