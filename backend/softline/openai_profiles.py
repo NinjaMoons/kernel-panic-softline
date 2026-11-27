@@ -8,10 +8,11 @@ from .run_budget import BudgetStop
 
 
 DEFAULT_OPENAI_MODEL = "gpt-6.2-astra"
+PILOT_CONSULT_MODEL = "gpt-6.2-sol"
 # Short text only, fixed api.openai.com endpoint. Cover cache writes as well as regular input.
 _STANDARD = {
     DEFAULT_OPENAI_MODEL: Rates(Decimal("20"), Decimal("40")),
-    "gpt-6.2-sol": Rates(Decimal("5"), Decimal("10")),
+    PILOT_CONSULT_MODEL: Rates(Decimal("5"), Decimal("10")),
     "gpt-6-luna": Rates(Decimal("0.25"), Decimal("0.50")),
 }
 

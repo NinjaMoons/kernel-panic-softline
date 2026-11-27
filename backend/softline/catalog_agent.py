@@ -17,7 +17,7 @@ from .enrichment_sources import _store_url
 from .journal import JournalConflict, _catalog_card_url, _identifier, _redact, _source_url
 from .license_facts import _RENEWAL_REQUEST, lifecycle_intent
 from .local_discovery import LocalDiscovery
-from .openai_profiles import DEFAULT_OPENAI_MODEL, openai_rates
+from .openai_profiles import PILOT_CONSULT_MODEL, openai_rates
 from .references import SKU_REFERENCE
 from .responses_runtime import OpenAIResponses, ResponsesError, function_tool
 from .run_budget import BudgetStop, RunBudget
@@ -192,7 +192,7 @@ def catalog_agent_from_env():
         return CatalogAgent(provider, RunBudget(Path(os.environ["IK5_SOFTLINE_RUN_BUDGET_DB"])),
                             GEMINI_RATES[model], policy, provider_name="gemini")
     key = os.getenv("OPENAI_API_KEY")
-    model = os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+    model = os.getenv("OPENAI_MODEL", PILOT_CONSULT_MODEL)
     effort = os.getenv("IK5_SOFTLINE_REASONING", "medium")
     rates = openai_rates(model, effort)
     provider = OpenAIResponses(key, model, effort=effort) if key else None
