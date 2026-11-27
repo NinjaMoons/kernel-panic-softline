@@ -44,7 +44,7 @@ _ACTORS = {"client", "manager"}
 _STATUSES = {"answered", "results", "clarify", "unknown"}
 _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request", "manager_reply"}
 _TELEMETRY = {
-    "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge", "question_hint",
+    "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge", "reviewed_memory", "question_hint",
              "api_agent", "api_degraded", "open_weight_agent", "open_weight_degraded"},
     "model_status": {
         "busy", "cooldown", "timeout", "private_input", "ok", "invalid", "provider_or_schema_error",
@@ -61,7 +61,7 @@ _TELEMETRY = {
     "profile": {"api", "openai", "openai_responses", "local", "ollama", "gemini"},
     "reasoning_effort": {"low", "medium", "high"},
     "reasoning": {"low", "medium", "high"},
-    "budget_reason": {"unknown_rates", "run_budget_exhausted", "preflight_budget_exhausted", "oversize_request",
+    "budget_reason": {"unresolved_usage", "unknown_rates", "run_budget_exhausted", "preflight_budget_exhausted", "oversize_request",
                       "unbounded_request", "invalid_cap", "invalid_phase", "persistent_path_required",
                       "unknown_attempt", "conflicting_usage"},
 }

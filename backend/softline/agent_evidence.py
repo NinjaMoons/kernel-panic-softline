@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from .enrichment_contract import CatalogScope, EvidenceRef, SourceAnchor, content_digest
 from .enrichment_sources import _ALLOWED, _store_url, build_anchor
-from .journal import _redact, _source_url
+from .journal import _catalog_card_url, _redact, _source_url
 from .local_discovery import LocalDiscovery
 from .windows_family import desktop_windows_conflicts
 
@@ -386,3 +386,28 @@ def assess_rules_selection(catalog, result, needs):
         assessment["conditions"].append({"key": "other", "status": "unknown"})
     result["assessment"] = assessment
     result.setdefault("sources", []).extend(evidence.condition_sources(ref, assessment))
+
+
+def cite_rules_fact(catalog, result, message):
+    """Ground a single exact product-field answer even when the model is unavailable."""
+    from .memory_layers import catalog_question_field
+    if (result.get("path"), result.get("status")) != ("C", "answered"):
+        return
+    offers = result.get("offers") or []
+    if len(offers) != 1:
+        return
+    sku = offers[0].get("offer_id")
+    field = catalog_question_field(message, sku)
+    if not field:
+        return
+    row = catalog.get(sku)
+    if not row or not _catalog_card_url(row.get("url"), sku):
+        return
+    anchor = _anchor(row, field)
+    if anchor is None or anchor.evidence.revision != catalog.manifest()["revision"]:
+        return
+    sources = result.get("sources") or []
+    if any(s.get("locator") == field for s in sources):
+        return
+    result["sources"] = [s for s in sources if s.get("locator") or s.get("offer_id") != sku]
+    result["sources"].append({"offer_id": sku, **_observation(anchor)["source"], "value": anchor.value})

@@ -19,7 +19,7 @@ from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
-from .agent_evidence import assess_rules_selection
+from .agent_evidence import assess_rules_selection, cite_rules_fact
 from .catalog_agent import catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
 from .consultation import _state, consult
@@ -153,6 +153,9 @@ def contest_profile(root: Path):
     journal_enabled = os.getenv("IK5_SOFTLINE_JOURNAL", "0") == "1"
     knowledge_enabled = os.getenv("IK5_SOFTLINE_KNOWLEDGE", "0") == "1"
     memory_enabled = os.getenv("IK5_SOFTLINE_SESSION_MEMORY", "0") == "1"
+    reviewed_memory = os.getenv("IK5_SOFTLINE_REVIEWED_MEMORY", "0") == "1"
+    if reviewed_memory and not (knowledge_enabled and memory_enabled):
+        raise ValueError("Reviewed catalog memory requires the knowledge registry and session memory")
     continuation_enabled = os.getenv("IK5_SOFTLINE_SESSION_CONTINUATION", "0") == "1"
     worker_seconds = int(os.getenv("IK5_SOFTLINE_SESSION_WORKER_SECONDS", "0"))
     if worker_seconds < 0 or (worker_seconds and not memory_enabled):
@@ -212,6 +215,9 @@ def contest_profile(root: Path):
 
     if knowledge is not None:
         knowledge.catalog_revision = lambda: catalog().manifest()["revision"]
+        if reviewed_memory:
+            from .reviewed_memory import ReviewedMemory
+            knowledge.reviewed_memory = ReviewedMemory(knowledge, journal, catalog)
 
     if quote_enabled:
         from .quote import mount_quote
@@ -359,7 +365,16 @@ def contest_profile(root: Path):
         measured = None
         result = None
         planning = {}
-        if agent is not None:
+        memory_answer = False
+        if reviewed_memory and selected is None and not (previous or {}).get("agent_requirements"):
+            from .feedback import REVIEW_TTL
+            measured = TimedCatalog(catalog())
+            result = knowledge.reviewed_memory.answer(body.message, measured, REVIEW_TTL)
+            if result:
+                sku = result["sources"][0]["offer_id"]
+                result["state"] = _state({"candidate_ids": [sku], "selected_offer_id": sku})
+                memory_answer = True
+        if agent is not None and result is None:
             measured = TimedCatalog(catalog())
             try:
                 result, planning = agent.run(measured, body.message, previous, selected,
@@ -373,7 +388,7 @@ def contest_profile(root: Path):
                 planning = {"mode": "open_weight_degraded" if local else "api_degraded",
                             "model_status": "failed", "model_applied": False, "model_calls": None,
                             "input_tokens": None, "output_tokens": None, "provider_cost_usd": "0" if local else None}
-        mode = "api_agent" if result is not None else "catalog_rules"
+        mode = "reviewed_memory" if memory_answer else "api_agent" if result is not None else "catalog_rules"
         knowledge_lookup = False
         if result is None:
             needs = agent_requirements(body.message, previous) if agent is not None else {}
@@ -390,6 +405,8 @@ def contest_profile(root: Path):
                     result, mode = enriched, "question_hint"
                 if planner is not None:
                     result, planning = planner.refine(measured, body.message, state, selected, result)
+                if memory_enabled:
+                    cite_rules_fact(measured, result, body.message)
                 if needs:
                     assess_rules_selection(measured, result, needs)
                 previous_decision = state.get("decision") if isinstance(state, dict) else None

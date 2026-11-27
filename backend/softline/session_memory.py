@@ -190,7 +190,7 @@ class SessionMemory:
             """, (job["watermark_event_id"], job["owner_hash"], job["session_id"],
                   self.journal._cutoff(self.journal.clock()), _MAX_TURNS)).fetchall()
 
-    def _finish(self, job, summary, first_at):
+    def _finish(self, job, summary, first_at, events=()):
         with self.journal._db(write=True) as db:
             timestamp = self.journal.clock()
             if summary is not None and first_at >= self.journal._cutoff(timestamp):
@@ -207,6 +207,8 @@ class SessionMemory:
                   _json(summary) if summary is not None else None, first_at,
                   job["owner_hash"], job["session_id"], job["watermark_event_id"],
                   job["lease_token"], timestamp)).rowcount
+            if count and state == "done" and events:
+                harvest_turns(db, events, owner_hash=job["owner_hash"], session_id=job["session_id"])
         return state if count else "discarded"
 
     def drain(self, *, limit=8):
@@ -228,21 +230,13 @@ class SessionMemory:
                     first_at = min(row["created_at"] for row in events)
             except (ValueError, TypeError, AttributeError, sqlite3.Error):
                 pass
-            state = self._finish(job, summary, first_at)
+            try:
+                state = self._finish(job, summary, first_at, events)
+            except (ValueError, TypeError, AttributeError, sqlite3.Error):
+                # Summary and candidates share a transaction; failed extraction
+                # follows the same bounded retry path as failed summarization.
+                state = self._finish(job, None, None)
             stats[state] += 1
-            if state == "done" and events:
-                try:
-                    with self.journal._db(write=True) as db:
-                        live = db.execute("""
-                            SELECT 1 FROM softline_journal
-                            WHERE owner_hash=? AND session_id=? AND event_id=?
-                        """, (job["owner_hash"], job["session_id"], job["watermark_event_id"])).fetchone()
-                        if live is not None:
-                            harvest_turns(
-                                db, events, owner_hash=job["owner_hash"], session_id=job["session_id"],
-                            )
-                except (ValueError, TypeError, AttributeError, sqlite3.Error, json.JSONDecodeError):
-                    pass
         return stats
 
     @asynccontextmanager

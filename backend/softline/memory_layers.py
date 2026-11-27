@@ -1,13 +1,11 @@
-"""Offline clusters for Softline session memory.
-
-Question templates, duplicate merging and cluster writes run after the
-assistant has answered. The live turn does not wait for this pass.
-Lexical rank and a character n-gram stand in for a vector; both feed RRF.
-"""
+"""Extract draft catalog facts from retained session events after a completed turn."""
 
 from collections import defaultdict
 import json
 import re
+
+from .enrichment_contract import content_digest
+from .enrichment_sources import _store_url
 
 
 _TOKEN = re.compile(r"[a-zа-я0-9]{3,}", re.IGNORECASE)
@@ -24,23 +22,6 @@ CREATE TABLE IF NOT EXISTS softline_memory_clusters (
 
 def tokens(text: str) -> set[str]:
     return set(_TOKEN.findall((text or "").casefold().replace("ё", "е")))
-
-
-class DSU:
-    def __init__(self):
-        self.parent: dict[int, int] = {}
-
-    def find(self, item: int) -> int:
-        self.parent.setdefault(item, item)
-        while self.parent[item] != item:
-            self.parent[item] = self.parent[self.parent[item]]
-            item = self.parent[item]
-        return item
-
-    def union(self, left: int, right: int) -> None:
-        root_left, root_right = self.find(left), self.find(right)
-        if root_left != root_right:
-            self.parent[root_right] = root_left
 
 
 def jaccard(left: set[str], right: set[str]) -> float:
@@ -80,125 +61,239 @@ def _ngrams(text: str) -> set[str]:
     return {folded[index:index + 3] for index in range(max(len(folded) - 2, 0))}
 
 
-def _product(payload: dict) -> str | None:
-    ids = payload.get("offer_ids")
-    if isinstance(ids, list):
-        chosen = [item for item in ids if isinstance(item, str) and item.strip()]
-        if len(chosen) == 1:
-            return chosen[0].strip()
-    return None
+# A shared draft is a lookup of one public attribute, never a fit/purchase decision.
+_FIELDS = {
+    "/version": ("Версия", r"верси(?:я|ю|и|ей)|релиз(?:а)?|version|release"),
+    "/attrs/Операционная система": ("Операционная система", r"операционн[а-я]* систем[а-я]*|ос|os|operating systems?"),
+    "/attrs/Срок действия": ("Срок действия", r"срок(?:а)?(?: действия)?|период(?:а)?|как долго|duration"),
+    "/attrs/К-во пользователей": ("Количество пользователей", r"пользовател(?:ь|ей|я)|users?|seats?"),
+    "/attrs/К-во устройств": ("Количество устройств", r"устройств(?:о|а)?|компьютер(?:а|ов)?|devices?|computers?"),
+    "/attrs/Тип лицензии": ("Тип лицензии", r"(?:тип|вид|модель) лицензи[а-я]*|licen[cs]e type"),
+}
+_FIELD_PATTERNS = {key: re.compile(rf"\b(?:{phrase})\b") for key, (_, phrase) in _FIELDS.items()}
+_QUESTION_WORDS = re.compile(
+    r"(?:како[йяеиюмх]|какая|какие|каков[аоы]?|чему|равн[аояы]|что|сколько|подскажите|скажите|уточните|"
+    r"покажите|назовите|указан[аоы]?|приведен[аоы]?|записан[аоы]?|относится|установлен[аоы]?|"
+    r"действует|действительн[аоы]?|длится|составляет|поддерживает|поддерживаются|поддерживаем[а-я]*|"
+    r"рассчитан[аоы]?|предусмотрен[аоы]?|охватывает|допускает|разрешен[аоы]?|включает|распространяется|"
+    r"хочу|нужно|узнать|посмотреть|пожалуйста|здравствуйте|добрый|день|список|перечень|номер|"
+    r"значение|пол[ея]|карточк[а-я]*|каталог[а-я]*|данны[ме]|позици[а-я]*|продукт[а-я]*|лицензи[а-я]*|"
+    r"артикул[а-я]*|товар[а-я]*|данно[йгеоя]*|это[йгому]*|софт|программ[а-я]*|"
+    r"у|по|для|на|в|к|с|из|под|sku|код[уае]?|what|which|is|are|the|of|for|does|it|support|supported|"
+    r"catalog|item|this|product|please|show|me|tell|number|license|how|many|by|in|listed|article)"
+)
+_PUBLIC_VALUES = {
+    "/version": re.compile(r"(?:v|version |версия |windows )?[0-9]{1,4}(?:[._+-][0-9]{1,5}){0,4}(?: (?:pro|home|enterprise|lts|sp[1-9]|x64|x86))?", re.I),
+    "/attrs/Операционная система": re.compile(
+        r"(?:windows|linux|macos|mac os|android|ios|unix|astra|ubuntu|debian|red hat|suse|"
+        r"pro|professional|server|home|enterprise|only|только|x64|x86|lts|[0-9.]+|[ /,;()–-])+", re.I),
+    "/attrs/Срок действия": re.compile(r"(?:[1-9][0-9]{0,2} (?:мес\.?|месяц(?:а|ев)?|год(?:а|ов)?|лет|months?|years?)|бессрочн(?:ая лицензия|о)|perpetual)", re.I),
+    "/attrs/Тип лицензии": re.compile(r"(?:полная версия|новая лицензия|продление|обновление|подписка|бессрочная лицензия|subscription|renewal|perpetual|upgrade)", re.I),
+}
+_COUNT_VALUE = re.compile(r"(?:(?:от |до )?[1-9][0-9]{0,5}(?:\s*(?:до|[-–—])\s*[1-9][0-9]{0,5})?)(?: (?:устройств[ао]?|пользовател(?:я|ей|ь)|seats?|devices?))?", re.I)
+
+
+def catalog_question_field(message, offer_id):
+    """Classify one unqualified, explicitly identified catalog fact. Ignore unknown wording."""
+    if (not isinstance(message, str) or len(message) > 400 or not isinstance(offer_id, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", offer_id)):
+        return None
+    folded = message.casefold().replace("ё", "е")
+    # A literal, complete SKU must occur once. Extra identifiers/edition names stay
+    # in the remainder and fail the wording grammar.
+    sku = re.compile(rf"(?<![\w.-]){re.escape(offer_id.casefold())}(?![\w-]|\.[\w])")
+    if len(list(sku.finditer(folded))) != 1:
+        return None
+    wording = sku.sub(" ", folded)
+    fields = [key for key, pattern in _FIELD_PATTERNS.items() if pattern.search(wording)]
+    if len(fields) != 1 or re.search(r"[?!].*\w|[^a-zа-я\s?!.,:«»\"—–-]", wording):
+        return None
+    field = fields[0]
+    words = re.findall(r"[a-zа-я]+", _FIELD_PATTERNS[field].sub(" ", wording))
+    return field if all(_QUESTION_WORDS.fullmatch(word) for word in words) else None
+
+
+def _schema(db):
+    db.execute(_SCHEMA)
+    if "candidate" not in {row[1] for row in db.execute("PRAGMA table_info(softline_memory_clusters)")}:
+        db.execute("ALTER TABLE softline_memory_clusters ADD COLUMN candidate TEXT")
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS softline_memory_cluster_sources(
+            owner_hash TEXT NOT NULL, session_id TEXT NOT NULL, cluster_id TEXT NOT NULL,
+            event_ids TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(owner_hash,session_id,cluster_id))
+    """)
+    if "event_ids" not in {row[1] for row in db.execute("PRAGMA table_info(softline_memory_cluster_sources)")}:
+        db.execute("ALTER TABLE softline_memory_cluster_sources ADD COLUMN event_ids TEXT NOT NULL DEFAULT '[]'")
+
+
+def _source_candidate(payload):
+    from .journal import _redact
+
+    if (payload.get("path"), payload.get("status"), payload.get("outcome")) != ("C", "answered", "answered"):
+        return None
+    if (payload.get("telemetry") or {}).get("mode") in {"reviewed_memory", "question_hint", "reviewed_knowledge"}:
+        return None
+    sources = payload.get("sources") or []
+    if not sources or any(not isinstance(s, dict) for s in sources):
+        return None
+    sku = sources[0].get("offer_id")
+    if any(s.get("offer_id") != sku for s in sources) or any(s != sku for s in (payload.get("offer_ids") or [])):
+        return None
+    field = catalog_question_field(payload.get("question"), sku)
+    matching = [s for s in sources if s.get("locator") == field]
+    if not field or len(matching) != 1:
+        return None
+    source = matching[0]
+    revision, value, url = source.get("revision"), source.get("value"), source.get("url")
+    if (not isinstance(revision, str) or not re.fullmatch(r"[\w.:-]{1,128}", revision, re.ASCII)
+            or any(s.get("revision") != revision or s.get("url") != url for s in sources)
+            or not _store_url(url) or not isinstance(value, str) or not 0 < len(value) <= 120
+            or _redact(value, 121) != value or source.get("content_sha256") != content_digest(value)):
+        return None
+    grammar = _PUBLIC_VALUES.get(field, _COUNT_VALUE)
+    if not grammar.fullmatch(value):
+        return None
+    if (field.endswith("устройств") and re.search(r"пользовател|seat", value, re.I)
+            or field.endswith("пользователей") and re.search(r"устройств|device", value, re.I)):
+        return None
+    return {k: source[k] for k in ("offer_id", "locator", "value", "revision", "url", "content_sha256")}
+
+
+def _templates(sku, field):
+    label = _FIELDS[field][0] if field else "Сведения о продукте"
+    return [f"Какое значение поля «{label}» у артикула {sku}?", f"Что указано в поле «{label}» для {sku}?"]
+
+
+def _retain_cluster(db, cluster_id, sku, field, source):
+    questions = _templates(sku, field)
+    text = " ".join(questions)
+    db.execute("""
+        INSERT OR IGNORE INTO softline_memory_clusters(cluster_id,product_id,questions,lexical,ngram,candidate)
+        VALUES (?,?,?,?,?,?)
+    """, (cluster_id, sku, json.dumps(questions, ensure_ascii=False), " ".join(sorted(tokens(text))),
+          " ".join(sorted(_ngrams(text))), json.dumps(source, ensure_ascii=False) if source else
+          ('{"demo":true}' if cluster_id.startswith("demo:") else None)))
 
 
 def harvest_turns(db, events, *, owner_hash=None, session_id=None) -> int:
-    """Cluster questions that name the same product. The caller owns the transaction."""
-    db.execute(_SCHEMA)
-    facts = []
-    for row in events:
-        raw = row["payload"]
-        payload = raw if isinstance(raw, dict) else json.loads(raw)
-        question = payload.get("question")
-        if not isinstance(question, str) or not question.strip():
-            continue
-        bag = tokens(question)
-        if not bag:
-            continue
-        facts.append((question.strip(), _product(payload), bag))
-    if not facts:
+    """Retain public-field drafts and private links to the retained examples. No chat text is copied."""
+    _schema(db)
+    scoped = bool(owner_hash and session_id)
+    if not scoped and db.execute("SELECT 1 FROM sqlite_master WHERE name='softline_journal'").fetchone():
         return 0
-    groups = DSU()
-    for index in range(len(facts)):
-        groups.find(index)
-    for left in range(len(facts)):
-        for right in range(left + 1, len(facts)):
-            product = facts[left][1]
-            if product and product == facts[right][1] and jaccard(facts[left][2], facts[right][2]) >= 0.34:
-                groups.union(left, right)
-    written = 0
-    buckets: dict[int, list] = defaultdict(list)
-    for index, fact in enumerate(facts):
-        buckets[groups.find(index)].append(fact)
-    for members in buckets.values():
-        product = next((item[1] for item in members if item[1]), None)
-        questions = list(dict.fromkeys(item[0] for item in members))
-        lexical = " ".join(sorted(set().union(*(item[2] for item in members))))
-        if owner_hash and session_id:
-            cluster_id = f"session:{owner_hash[:16]}:{session_id}:{product or 'topic'}:{lexical[:40]}"
+    groups = {}
+    for row in events:
+        payload = row["payload"]
+        payload = payload if isinstance(payload, dict) else json.loads(payload)
+        if not isinstance(payload, dict) or not isinstance(payload.get("question"), str):
+            continue
+        if (payload.get("telemetry") or {}).get("mode") == "reviewed_memory":
+            continue
+        source = _source_candidate(payload) if scoped else None
+        if source:
+            sku, field = source["offer_id"], source["locator"]
+            identity = [sku, field, source["revision"], source["content_sha256"], source["url"]]
+            cluster_id = content_digest(json.dumps(identity, ensure_ascii=False, separators=(",", ":")))
         else:
-            cluster_id = f"{product or 'topic'}:{lexical[:80]}"
-        db.execute("""
-            INSERT INTO softline_memory_clusters
-                (cluster_id, product_id, questions, lexical, ngram)
-            VALUES (?,?,?,?,?)
-            ON CONFLICT(cluster_id) DO UPDATE SET
-                questions=excluded.questions,
-                lexical=excluded.lexical,
-                ngram=excluded.ngram
-        """, (
-            cluster_id, product, json.dumps(questions, ensure_ascii=False),
-            lexical, " ".join(sorted(_ngrams(" ".join(questions)))),
-        ))
-        if owner_hash and session_id:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS softline_memory_cluster_sources (
-                    owner_hash TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    cluster_id TEXT NOT NULL,
-                    PRIMARY KEY (owner_hash, session_id, cluster_id)
-                )
-            """)
-            db.execute(
-                "INSERT OR IGNORE INTO softline_memory_cluster_sources VALUES (?,?,?)",
-                (owner_hash, session_id, cluster_id),
-            )
-        written += 1
-    return written
+            ids = payload.get("offer_ids") or []
+            if len(ids) != 1 or not isinstance(ids[0], str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", ids[0]):
+                continue
+            sku = ids[0]
+            field = catalog_question_field(payload["question"], sku)
+            if scoped and not field:
+                continue
+            if not scoped:
+                field = next((k for k, p in _FIELD_PATTERNS.items() if p.search(payload["question"].casefold())), None)
+            identity = [owner_hash, session_id, sku, field]
+            cluster_id = ("session:" if scoped else "demo:") + content_digest(json.dumps(identity, ensure_ascii=False))
+        if cluster_id not in groups:
+            _retain_cluster(db, cluster_id, sku, field, source)
+            groups[cluster_id] = set()
+        if scoped:
+            groups[cluster_id].add(row["event_id"])
+    if scoped:
+        # Replace this owner's bounded snapshot, preserving all other owners' links.
+        db.execute("DELETE FROM softline_memory_cluster_sources WHERE owner_hash=? AND session_id=? AND event_ids<>'[]'",
+                   (owner_hash, session_id))
+        db.executemany("""
+            INSERT INTO softline_memory_cluster_sources(owner_hash,session_id,cluster_id,event_ids)
+            VALUES (?,?,?,?)
+        """, [(owner_hash, session_id, cluster_id, json.dumps(sorted(event_ids))) for cluster_id, event_ids in groups.items()])
+        drop_orphaned_clusters(db)
+    return len(groups)
 
 
 def drop_orphaned_clusters(db) -> int:
-    """Remove personal clusters whose session no longer has a journal row."""
-    exists = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='softline_memory_cluster_sources'"
-    ).fetchone()
-    if exists is None:
+    """Erase derived facts when their last journal provenance is gone."""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(softline_memory_cluster_sources)")}
+    if not columns:
         return 0
-    doomed = [
-        row["cluster_id"] for row in db.execute("""
-            SELECT s.cluster_id FROM softline_memory_cluster_sources s
-            WHERE NOT EXISTS (
-                SELECT 1 FROM softline_journal j
-                WHERE j.owner_hash=s.owner_hash AND j.session_id=s.session_id
-            )
-        """)
-    ]
-    if not doomed:
-        return 0
-    db.execute("""
-        DELETE FROM softline_memory_cluster_sources
-        WHERE NOT EXISTS (
-            SELECT 1 FROM softline_journal j
-            WHERE j.owner_hash=softline_memory_cluster_sources.owner_hash
-              AND j.session_id=softline_memory_cluster_sources.session_id
-        )
+    # Legacy provenance linked a session only; new provenance links exact events.
+    retained = "AND (s.event_ids='[]' OR j.event_id IN (SELECT value FROM json_each(s.event_ids)))" if "event_ids" in columns else ""
+    db.execute(f"""
+        DELETE FROM softline_memory_cluster_sources AS s
+        WHERE NOT EXISTS (SELECT 1 FROM softline_journal j
+                          WHERE j.owner_hash=s.owner_hash AND j.session_id=s.session_id {retained})
     """)
-    removed = 0
-    for cluster_id in doomed:
-        still = db.execute(
-            "SELECT 1 FROM softline_memory_cluster_sources WHERE cluster_id=?", (cluster_id,),
-        ).fetchone()
-        if still is None:
-            removed += db.execute(
-                "DELETE FROM softline_memory_clusters WHERE cluster_id=?", (cluster_id,),
-            ).rowcount
-    return removed
+    return db.execute("""
+        DELETE FROM softline_memory_clusters AS c WHERE (cluster_id LIKE 'session:%' OR length(cluster_id)=64)
+          AND NOT EXISTS (SELECT 1 FROM softline_memory_cluster_sources s WHERE s.cluster_id=c.cluster_id)
+    """).rowcount
+
+
+def list_draft_candidates(db, *, limit=50, cluster_id=None, cutoff=None, exclude=()):
+    """Manager-only candidates with exact retained origins. No effect on customer retrieval."""
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("Candidate page size must be between 1 and 200")
+    if cluster_id is not None and (not isinstance(cluster_id, str) or not re.fullmatch(r"[0-9a-f]{64}", cluster_id)):
+        return []
+    if "candidate" not in {row[1] for row in db.execute("PRAGMA table_info(softline_memory_clusters)")}:
+        return []
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='softline_session_memory'").fetchone():
+        return []
+    rows = db.execute("""
+        WITH retained AS (
+          SELECT c.cluster_id, c.candidate, c.questions, COUNT(*) AS frequency, COUNT(DISTINCT s.rowid) AS sessions,
+                 MIN(j.created_at) AS first_seen, MAX(j.created_at) AS last_seen,
+                 MIN(j.event_id) AS origin, SUM(julianday(j.created_at) >= julianday('now','-7 days')) AS recent,
+                 SUM(julianday(j.created_at) BETWEEN julianday('now','-14 days') AND julianday('now','-7 days')) AS previous
+          FROM softline_memory_clusters c JOIN softline_memory_cluster_sources s USING(cluster_id)
+          JOIN softline_session_memory m ON m.owner_hash=s.owner_hash AND m.session_id=s.session_id AND m.state='done'
+          JOIN json_each(s.event_ids) e JOIN softline_journal j ON j.event_id=e.value
+            AND j.owner_hash=s.owner_hash AND j.session_id=s.session_id
+          WHERE json_extract(c.candidate,'$.offer_id') IS NOT NULL AND (? IS NULL OR j.created_at>=?)
+          GROUP BY c.cluster_id
+        )
+        SELECT r.*, EXISTS (
+            SELECT 1 FROM retained other WHERE other.cluster_id<>r.cluster_id
+              AND json_extract(other.candidate,'$.offer_id')=json_extract(r.candidate,'$.offer_id')
+              AND json_extract(other.candidate,'$.locator')=json_extract(r.candidate,'$.locator')
+              AND json_extract(other.candidate,'$.revision')=json_extract(r.candidate,'$.revision')
+        ) AS conflict FROM retained r WHERE (? IS NULL OR cluster_id=?)
+          AND r.cluster_id NOT IN (SELECT value FROM json_each(?))
+        ORDER BY frequency DESC, last_seen DESC, cluster_id LIMIT ?
+    """, (cutoff, cutoff, cluster_id, cluster_id, json.dumps(exclude), limit))
+    result = []
+    for row in rows:
+        source = json.loads(row["candidate"])
+        result.append({
+            "cluster_id": row["cluster_id"], "intent": "catalog_field", "topic": source["locator"],
+            "question": json.loads(row["questions"])[0], "candidate_answer": source["value"], "source": source,
+            "frequency": row["frequency"], "session_count": row["sessions"], "first_seen": row["first_seen"],
+            "last_seen": row["last_seen"], "trend": {"last_7_days": row["recent"], "previous_7_days": row["previous"]},
+            "origin_event_id": row["origin"], "scope": "catalog_offer", "missing_facts": [],
+            "conflicts": ["conflicting_source"] if row["conflict"] else [],
+        })
+    return result
 
 
 def search_clusters(db, query: str, limit: int = 3) -> list[dict]:
-    exists = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='softline_memory_clusters'"
-    ).fetchone()
-    if exists is None or limit <= 0:
+    if limit <= 0 or "candidate" not in {row[1] for row in db.execute("PRAGMA table_info(softline_memory_clusters)")}:
         return []
-    rows = db.execute("SELECT cluster_id, product_id, questions, lexical, ngram FROM softline_memory_clusters").fetchall()
+    rows = db.execute("""
+        SELECT cluster_id, product_id, questions, lexical, ngram FROM softline_memory_clusters
+        WHERE json_extract(candidate,'$.demo')=1
+    """).fetchall()
     query_tokens = tokens(query)
     query_ngrams = _ngrams(query)
     lexical = []

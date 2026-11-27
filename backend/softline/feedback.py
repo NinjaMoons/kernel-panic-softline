@@ -92,10 +92,12 @@ class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["publish", "reject", "revoke"]
     expected_active_revision: Revision | None
+    question: str | None = Field(default=None, min_length=4, max_length=200)
 
 
 class FeedbackKnowledge:
     def __init__(self, path: Path, catalog_revision=None):
+        self.reviewed_memory = None
         self.store = Store(path, Dataset("softline-feedback-v1", {}, []), "protected")
         self.catalog_revision = catalog_revision or (lambda: None)
         self.store.initialize()
@@ -149,24 +151,32 @@ class FeedbackKnowledge:
         return {**published, "source_url": topic.source_url}
 
     def entries(self):
+        pending = self.reviewed_memory.pending() if self.reviewed_memory else []
         with self.store.transaction() as db:
             candidates = rows(db, """
                 SELECT s.*, o.source_url FROM intel_sources s
                 JOIN softline_feedback_origins o USING(revision)
                 WHERE s.kind='kb' ORDER BY s.last_seen DESC, s.revision LIMIT 40
             """)
-            return [
+            return pending + [
                 {**stage_view(db, item, self.store.dataset), "source_url": item["source_url"]}
                 for item in candidates
             ]
 
     def decide(self, revision: str, decision: Decision):
+        if self.reviewed_memory:
+            candidate = self.reviewed_memory.decide_candidate(revision, decision)
+            if candidate is not None:
+                return candidate
+        if decision.question is not None:
+            raise ValueError("Изменить формулировку можно у ожидающего проверки кандидата.")
         with self.store.transaction(write=True) as db:
             entry = db.execute("""
                 SELECT s.source_id FROM intel_sources s JOIN softline_feedback_origins o USING(revision)
                 WHERE s.kind='kb' AND s.revision=?
             """, (revision,)).fetchone()
-            if entry is None or entry["source_id"] not in _TOPICS:
+            if entry is None or (entry["source_id"] not in _TOPICS and
+                                 not (self.reviewed_memory and entry["source_id"].startswith("sl-field-"))):
                 return None
             source_id = entry["source_id"]
             if decision.action == "revoke":
@@ -247,6 +257,8 @@ def feedback_router(knowledge, journal, access):
             result = knowledge.decide(revision, body)
         except StaleReview as error:
             raise HTTPException(409, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
         if result is None:
             raise HTTPException(404, "Версия знания не найдена.")
         return result
