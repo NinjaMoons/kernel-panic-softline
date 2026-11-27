@@ -341,6 +341,8 @@ def contest_profile(root: Path):
             features["provider_configured"] = getattr(agent, "provider", None) is not None
         if memory_enabled:
             features["session_memory"] = True
+        if reviewed_memory:
+            features["reviewed_memory"] = True
         if worker_seconds:
             features["session_memory_worker"] = True
         if continuation_enabled:
