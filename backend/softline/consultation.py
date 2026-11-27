@@ -959,6 +959,14 @@ def _answer_question(
                        "Уточните срок или артикул.", follow_up, "C", "clarify" if term.ambiguous else "unknown")
     if entitlements := _catalog_entitlement_questions(text):
         return _unconfirmed_catalog_entitlements(state, entitlements)
+    if exact_field is None:
+        from .memory_layers import catalog_question_field
+        locator = catalog_question_field(message, offer.get("offer_id"))
+        if locator == "/attrs/К-во устройств":
+            exact_field = "К-во устройств"
+        elif locator == "/attrs/К-во пользователей" and "К-во пользователей" in _attrs(offer):
+            # Cards may also use other seat-capacity labels supported by the license renderer below.
+            exact_field = "К-во пользователей"
     if exact_field:
         view = _view(offer)
         if (value := view["attrs"].get(exact_field)) and view["url"] and (
