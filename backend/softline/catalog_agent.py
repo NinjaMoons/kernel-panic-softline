@@ -18,6 +18,7 @@ from .journal import JournalConflict, _catalog_card_url, _identifier, _redact, _
 from .license_facts import _RENEWAL_REQUEST, lifecycle_intent
 from .local_discovery import LocalDiscovery
 from .openai_profiles import DEFAULT_OPENAI_MODEL, openai_rates
+from .references import SKU_REFERENCE
 from .responses_runtime import OpenAIResponses, ResponsesError, function_tool
 from .run_budget import BudgetStop, RunBudget
 from .tool_call_repair import normalize_tool_call
@@ -273,10 +274,86 @@ def _grounded_manager_handoff(evidence, assessments):
     }
 
 
-def _draft(catalog, row):
+_ORDER_NUMBERS = {"один": 1, "одна": 1, "одну": 1, "одно": 1, "два": 2, "две": 2,
+                  "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8,
+                  "девять": 9, "десять": 10}
+_ORDER_UNIT = (r"экземпляр(?:а|ов|ы)?|штук(?:а|и|у)?|шт|единиц(?:а|ы|у)?|копи(?:я|ю|и|й)|лицензи(?:я|ю|и|й)|"
+               r"комплект(?:а|ов|ы)?|пакет(?:а|ов|ы)?|набор(?:а|ов|ы)?|упаков(?:ка|ки|ку|ок)")
+_ORDER_COUNT = re.compile(r"\b(?P<n>[0-9]+|" + "|".join(_ORDER_NUMBERS) + r")\s*(?P<unit>" + _ORDER_UNIT + r")\b", re.I)
+_PACKAGE = re.compile(r"(комплект|пакет|набор|упаков)", re.I)
+_NONEXACT_COUNT = re.compile(r"\b(?:или|либо|примерно|около|минимум|максимум|более|менее|больше|меньше|свыше|"
+                             r"несколько|пару|пара|от|до|по|не|еще|\w*дцать|\w*десят|сорок|сто|\w*сот|тысяч\w*)"
+                             r"\s*$|[-−–—/+×]\s*$|\d[.,]$|\d\s+$", re.I)
+_REQUEST_QUOTE = re.compile(r"\bкп\b|коммерческ\w*\s+предлож", re.I)
+_REPEAT_QUOTE = re.compile(r"\b(?:повтори(?:те)?|повторно|прежн\w*|тот же)\b", re.I)
+_BARE_ORDER_CODE = re.compile(r"(?<![\w-])[A-Z0-9]+(?:[-_][A-Z0-9]+)+(?![\w-])")
+
+
+def _purchase_quantity(message, needs, row, previous):
+    """Bind only an explicit order count. A seat, device, duration or model number is not a count."""
+    text = message.replace("ё", "е").casefold()
+    matches = list(_ORDER_COUNT.finditer(text))
+    if len(matches) > 1 or re.search(r"\b(?:набор|комплект|упаковк|пакет)\w*\s+(?:из|по)\b", text):
+        return None
+    if matches:
+        match = matches[0]
+        if (_NONEXACT_COUNT.search(text[:match.start()]) or
+                re.match(r"\s*(?:или|либо|[-–—+/×])\s*(?:\d|\w+\s+(?:" + _ORDER_UNIT + r")\b)"
+                         r"|\s*(?:плюс|и еще)\b", text[match.end():])):
+            return None
+        value = match["n"]
+        return (int(value) if value.isascii() and value.isdecimal() else _ORDER_NUMBERS[value], match["unit"])
+    # Digits inside a verified catalog identifier never denote an order count. Any
+    # remaining number with no recognized unit needs clarification, including on replay.
+    unbound = text
+    for key in ("offer_id", "vendor_code"):
+        if identifier := row.get(key):
+            unbound = re.sub(r"(?<!\w)" + re.escape(str(identifier).casefold()) + r"(?!\w)", " ", unbound)
+    if re.search(r"\d", unbound):
+        return None
+    if _REPEAT_QUOTE.search(text):
+        old = (previous or {}).get("quote_calculation") or {}
+        lines = old.get("lines", [])
+        if old.get("status") == "draft_ready" and len(lines) == 1 and lines[0].get("offer_id") == row["offer_id"]:
+            return lines[0].get("quantity"), lines[0].get("unit")
+        return None
+    if (any(k in needs for k in ("seats", "devices")) or re.search(
+            r"\b(?:количеств\w*|штук\w*|шт|экземпляр\w*|копий|лицензий|комплектов|"
+            r"пакетов|наборов|упаковок|несколько|пару|пара)\b", text)):
+        return None
+    return 1, None
+
+
+def _draft(catalog, row, message, needs, previous):
+    from .agent_evidence import _exact_offer
+    from .commercial import commercial_policy
     from .quote import Selection, _snapshot
-    selection = Selection(items=[{"offer_id": row["offer_id"], "quantity": 1}])
+    # Only bind a stated quantity to the item the buyer actually named.
+    codes = {m[1].rstrip(".").casefold() for m in SKU_REFERENCE.finditer(message.casefold())}
+    codes.update(m[0].casefold() for m in _BARE_ORDER_CODE.finditer(message) if any(ch.isalpha() for ch in m[0]))
+    if len(codes) > 3 or any((confirmed := _exact_offer(catalog, code)) is None
+                             or confirmed["offer_id"] != row["offer_id"] for code in codes):
+        return {"status": "selection_required"}
+    quantity = _purchase_quantity(message, needs, row, previous)
+    conditions = commercial_policy(message)
+    unclear = {"status": "quantity_required", "resume": not (conditions.percent or conditions.reason) and len(message) <= 1000}
+    if _REPEAT_QUOTE.search(message) and any(line.get("discount_percent") for line in
+            ((previous or {}).get("quote_calculation") or {}).get("lines", [])):
+        return {"status": "quantity_required", "resume": False}
+    if quantity is None or len(message) > 1000:
+        return unclear
+    count, requested_unit = quantity
+    try:
+        selection = Selection(items=[{"offer_id": row["offer_id"], "quantity": count}], requirements=message)
+    except ValidationError:
+        return unclear
     snapshot = _snapshot(catalog, selection)
+    priced_unit = snapshot["lines"][0]["unit"]
+    if requested_unit and (priced_unit or snapshot["status"] == "draft_ready"):
+        wanted = _PACKAGE.match(requested_unit)
+        priced = _PACKAGE.match(priced_unit or "")
+        if (wanted.group(1).casefold() if wanted else None) != (priced.group(1).casefold() if priced else None):
+            return unclear
     return {"status": snapshot["status"], "total": snapshot.get("total"),
             "known_subtotals": snapshot["known_subtotals"], "lines": snapshot["lines"],
             "manager_question": snapshot["manager_question"]}
@@ -313,6 +390,11 @@ class CatalogAgent:
         evidence = EvidenceTools(catalog, revision=revision, allowed_fields=frozenset(self.policy.fields),
                                  requirements=needs, allowed_offer_ids=self.policy.offer_ids)
         data = {"message": message, "requirements": needs, "allowed_fields": self.policy.fields}
+        pending_quote = (previous or {}).get("pending_quote_offer_id")
+        if pending_quote in self.policy.offer_ids and _ORDER_COUNT.fullmatch(message.strip(" .!?")):
+            data["pending_quote_offer_id"] = pending_quote
+        else:
+            pending_quote = None
         previous_ids = ((previous or {}).get("state") or {}).get("candidate_ids", [])
         if selected_offer_id and selected_offer_id in previous_ids and selected_offer_id in self.policy.offer_ids:
             data["client_selected"] = selected_offer_id
@@ -435,12 +517,12 @@ class CatalogAgent:
                         observation = {"status": "prepared", "reason": args["reason"]}
                     else:
                         ref = args["ref"]
-                        if (quote_enabled and re.search(r"\bкп\b|коммерческ\w*\s+предлож", message, re.I)
+                        if (quote_enabled and (_REQUEST_QUOTE.search(message) or ref == "catalog:" + (pending_quote or ""))
                                 and assessments.get(ref, {}).get("verdict") == "supported" and ref in evidence.rows):
-                            drafts[ref] = _draft(catalog, evidence.rows[ref])
+                            drafts[ref] = _draft(catalog, evidence.rows[ref], message, needs, previous)
                             # No prices, confirmation tokens, or private snapshots cross the boundary here.
-                            observation = {"status": "needs_manager" if drafts[ref]["status"] == "needs_manager"
-                                           else "preview_prepared"}
+                            observation = {"status": {"needs_manager": "needs_manager", "draft_ready": "preview_prepared",
+                                                      "quantity_required": "unconfirmed", "selection_required": "unconfirmed"}[drafts[ref]["status"]]}
                         else:
                             observation = {"status": "unconfirmed"}
                     safe = _tool_observation(name, "dispatch", observation, args.get("field"))
@@ -463,7 +545,21 @@ class CatalogAgent:
     def _finish(answer, evidence, needs, assessments, drafts, handoff):
         state = _state(None)
         pending = any(draft["status"] == "needs_manager" for draft in drafts.values())
-        if pending or (answer.action == "handoff" and handoff):
+        uncertain = [ref for ref, draft in drafts.items() if draft["status"] == "quantity_required"]
+        if len(drafts) > 1 or any(draft["status"] == "selection_required" for draft in drafts.values()):
+            result = _result("Какой именно артикул добавить в КП и сколько единиц этой позиции нужно?",
+                             state, "A", "clarify")
+        elif uncertain:
+            row = evidence.rows[uncertain[0]]
+            state.update(candidate_ids=[row["offer_id"]], selected_offer_id=row["offer_id"])
+            resume = len(uncertain) == 1 and drafts[uncertain[0]]["resume"]
+            prompt = ("Сколько единиц этой позиции нужно добавить в КП? Укажите точное количество "
+                      "приобретаемых экземпляров или комплектов." if resume else
+                      "Уточните в одном запросе на КП артикул, количество приобретаемых единиц и коммерческие условия.")
+            result = _result(prompt, state, "A", "clarify", [row])
+            if resume:
+                result["pending_quote_offer_id"] = row["offer_id"]
+        elif pending or (answer.action == "handoff" and handoff):
             text = ("Для расчёта КП менеджеру нужно подтвердить цену или условия лицензии. "
                     "Ответ появится в этом диалоге." if pending else
                     "Передаю вопрос нашему менеджеру. Ответ появится в этом диалоге.")
@@ -473,7 +569,7 @@ class CatalogAgent:
                 selected = [evidence.rows[ref] for ref, draft in drafts.items()
                             if draft["status"] == "needs_manager" and ref in evidence.rows]
                 result["manager_offer_ids"] = [row["offer_id"] for row in selected]
-                result["manager_question"] = [item for draft in drafts.values() for item in draft["manager_question"]]
+                result["manager_question"] = [item for draft in drafts.values() for item in draft.get("manager_question", [])]
                 result["sources"] = [{"offer_id": row["offer_id"], "url": row["url"], "revision": row["source_revision"]}
                                      for row in selected]
             elif grounded := _grounded_manager_handoff(evidence, assessments):
@@ -497,7 +593,8 @@ class CatalogAgent:
                 return None
             row = evidence.rows[answer.ref]
             state.update(candidate_ids=[row["offer_id"]], selected_offer_id=row["offer_id"])
-            result = _result("Расчёт подготовлен для одной позиции. Проверьте количество и условия в черновике КП.",
+            quantity = drafts[answer.ref]["lines"][0]["quantity"]
+            result = _result(f"Черновик КП подготовлен. Количество единиц — {quantity}. Проверьте условия перед подтверждением.",
                              state, "A", "results", [row])
             result["quote_calculation"] = drafts[answer.ref]
         elif answer.action in {"fact", "recommend"} and answer.ref in assessments:
