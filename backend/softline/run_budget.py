@@ -1,8 +1,10 @@
 """Durable shared upper-bound ledger for text-only development API calls."""
 from contextlib import closing
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import json
 from pathlib import Path
+import re
 import sqlite3
 from uuid import uuid4
 
@@ -20,6 +22,24 @@ _FRAME_ALLOWANCE = 256
 # The OS releases this lock on process death, even if no cleanup code ran.
 # An active sender can coexist with other workers; an abandoned receipt cannot.
 _SEND_LOCKS: dict[Path, sqlite3.Connection] = {}
+_RECEIPT_COLUMNS = ("provider", "model", "started_utc", "finished_utc", "provider_request_id")
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _receipt_id(provider, value):
+    # Only an adapter's x-request-id / x-goog-request-id header belongs here.
+    # Never store an error body, response content, authorization value or URL.
+    if (not isinstance(value, str) or len(value) > 180 or "://" in value
+            or value.lower().startswith(("sk-", "aiza", "ghp_", "github_pat_", "eyj"))):
+        return None
+    if provider == "openai":
+        return value if re.fullmatch(r"[A-Za-z0-9_.:-]+", value) else None
+    if provider == "gemini":
+        return value if re.fullmatch(r"[A-Za-z0-9_:.+=/-]+", value) else None
+    return None
 
 
 class BudgetStop(ValueError):
@@ -93,7 +113,7 @@ class RunBudget:
     """Use one file for the entire run, across retries, workers and providers.
 
     An interrupted process leaves its original charge in place. The ledger
-    contains generated attempt IDs and numeric billing data, never model bodies.
+    contains billing data and provider correlation metadata, never model bodies.
     """
 
     def __init__(self, path: Path | str, *, total_usd=Decimal("5"), preflight_usd=Decimal("1")):
@@ -113,7 +133,12 @@ class RunBudget:
             db.execute("""CREATE TABLE IF NOT EXISTS model_run_attempts (
                 id TEXT PRIMARY KEY, preflight INTEGER NOT NULL, input_rate TEXT NOT NULL,
                 output_rate TEXT NOT NULL, charge INTEGER NOT NULL, status TEXT NOT NULL,
-                prompt_tokens INTEGER, completion_tokens INTEGER, estimate TEXT)""")
+                prompt_tokens INTEGER, completion_tokens INTEGER, estimate TEXT, provider TEXT,
+                model TEXT, started_utc TEXT, finished_utc TEXT, provider_request_id TEXT)""")
+            existing = {row[1] for row in db.execute("PRAGMA table_info(model_run_attempts)")}
+            for column in _RECEIPT_COLUMNS:
+                if column not in existing:
+                    db.execute(f"ALTER TABLE model_run_attempts ADD COLUMN {column} TEXT")
 
     def _connect(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -146,7 +171,8 @@ class RunBudget:
             except OSError:
                 pass
 
-    def reserve(self, payload: dict, *, max_output_tokens: int, rates: Rates | None, preflight: bool = False) -> str:
+    def reserve(self, payload: dict, *, max_output_tokens: int, rates: Rates | None, preflight: bool = False,
+                provider: str | None = None, model: str | None = None) -> str:
         if not isinstance(rates, Rates) or not all(
             isinstance(rate, Decimal) and rate.is_finite() and 0 < rate <= 1_000_000_000
             for rate in (rates.input_usd, rates.output_usd)
@@ -156,6 +182,10 @@ class RunBudget:
             raise BudgetStop("invalid_phase")
         charge = _charge(rates, Usage(_input_bound(payload, max_output_tokens), max_output_tokens))
         attempt = uuid4().hex
+        provider = provider if provider in ("openai", "gemini") else None
+        if (not provider or not isinstance(model, str)
+                or not re.fullmatch(r"(?:gpt-[0-9]|o[0-9]|gemini-[0-9])[A-Za-z0-9.-]{0,90}", model)):
+            model = None
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             total, phase_cap = db.execute("SELECT total, preflight FROM model_run_caps WHERE id=1").fetchone()
@@ -175,34 +205,44 @@ class RunBudget:
             _SEND_LOCKS[self._lock_path(attempt)] = witness
             try:
                 witness.execute("BEGIN EXCLUSIVE")
-                db.execute("""INSERT INTO model_run_attempts(id, preflight, input_rate, output_rate, charge, status)
-                    VALUES(?, ?, ?, ?, ?, 'in_flight')""", (attempt, int(preflight), str(rates.input_usd),
-                                                           str(rates.output_usd), charge))
+                db.execute("""INSERT INTO model_run_attempts(
+                    id, preflight, input_rate, output_rate, charge, status, provider, model, started_utc)
+                    VALUES(?, ?, ?, ?, ?, 'in_flight', ?, ?, ?)""",
+                    (attempt, int(preflight), str(rates.input_usd), str(rates.output_usd), charge,
+                     provider, model, _now_utc()))
                 db.commit()
             except BaseException:
                 self._end_send(attempt)
                 raise
         return attempt
 
-    def settle(self, attempt_id: str, usage: Usage | None) -> Decimal | None:
+    def settle(self, attempt_id: str, usage: Usage | None, *, request_id: str | None = None) -> Decimal | None:
         """Unknown usage keeps its reservation. Replaying the same receipt is safe."""
         try:
-            return self._settle(attempt_id, usage)
+            return self._settle(attempt_id, usage, request_id)
         finally:
             # If a settlement write fails, the durable in-flight row becomes
             # orphaned. Subsequent admissions stop until it can be reconciled.
             self._end_send(attempt_id)
 
-    def _settle(self, attempt_id: str, usage: Usage | None) -> Decimal | None:
+    def _settle(self, attempt_id: str, usage: Usage | None, request_id: str | None) -> Decimal | None:
         valid = isinstance(usage, Usage) and all(type(v) is int and 0 <= v < 2**63 for v in (
             usage.prompt_tokens, usage.completion_tokens))
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("""SELECT charge, status, input_rate, output_rate, prompt_tokens,
-                completion_tokens, estimate FROM model_run_attempts WHERE id=?""", (attempt_id,)).fetchone()
+                completion_tokens, estimate, provider, started_utc, provider_request_id
+                FROM model_run_attempts WHERE id=?""", (attempt_id,)).fetchone()
             if row is None:
                 raise BudgetStop("unknown_attempt")
-            held, status, input_rate, output_rate, tokens_in, tokens_out, estimate = row
+            held, status, input_rate, output_rate, tokens_in, tokens_out, estimate, provider, started, previous_id = row
+            safe_id = _receipt_id(provider, request_id)
+            if previous_id and safe_id and previous_id != safe_id:
+                raise BudgetStop("conflicting_usage")
+            if started is not None:
+                db.execute("""UPDATE model_run_attempts SET finished_utc=COALESCE(finished_utc, ?),
+                    provider_request_id=COALESCE(provider_request_id, ?) WHERE id=?""",
+                    (_now_utc(), safe_id, attempt_id))
             if status in ("settled", "over_bound"):
                 if valid and (tokens_in, tokens_out) != (usage.prompt_tokens, usage.completion_tokens):
                     raise BudgetStop("conflicting_usage")
@@ -219,6 +259,21 @@ class RunBudget:
                 min(actual, _MAX_TOTAL * _NANOS + 1), "settled" if actual <= held else "over_bound",
                 usage.prompt_tokens, usage.completion_tokens, str(cost), attempt_id))
             return cost
+
+    @staticmethod
+    def read_receipts(path: Path | str, *, limit: int = 50) -> list[dict]:
+        """Read the latest private reconciliation rows; never create/migrate the file or change a hold."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid_receipt_limit")
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            existing = {r["name"] for r in db.execute("PRAGMA table_info(model_run_attempts)")}
+            fields = ", ".join(k if k in existing else f"NULL AS {k}" for k in _RECEIPT_COLUMNS)
+            rows = db.execute(f"""SELECT id AS attempt_id, status, preflight, input_rate, output_rate,
+                charge AS accounted_nano_usd, prompt_tokens, completion_tokens, estimate AS estimated_usd,
+                {fields} FROM model_run_attempts ORDER BY rowid DESC LIMIT ?""", (limit,))
+            return [dict(row) for row in rows]
 
     def totals(self) -> dict:
         with closing(self._connect()) as db:

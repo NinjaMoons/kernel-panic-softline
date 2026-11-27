@@ -201,12 +201,13 @@ class CatalogAgent:
                     break
                 body = self.provider.build_request(PROMPT, inputs, TOOLS, text_format=FORMAT)
                 attempt = None if local else self.budget.reserve(
-                    body, max_output_tokens=self.provider.max_output_tokens, rates=self.rates)
+                    body, max_output_tokens=self.provider.max_output_tokens, rates=self.rates,
+                    provider=self.provider_name, model=getattr(self.provider, "model", None))
                 trace["model_calls"] += 1
                 try:
                     turn = self.provider.step(body)
                 except ResponsesError as exc:
-                    estimate = Decimal(0) if local else self.budget.settle(attempt, exc.usage)
+                    estimate = Decimal(0) if local else self.budget.settle(attempt, exc.usage, request_id=exc.request_id)
                     if exc.usage is None or trace["input_tokens"] is None:
                         trace.update(input_tokens=None, output_tokens=None)
                     else:
@@ -222,7 +223,7 @@ class CatalogAgent:
                     if not local:
                         self.budget.settle(attempt, None)
                     raise
-                cost = Decimal(0) if local else self.budget.settle(attempt, turn.usage)
+                cost = Decimal(0) if local else self.budget.settle(attempt, turn.usage, request_id=turn.request_id)
                 trace["provider_cost_usd"] = (str(Decimal(trace["provider_cost_usd"]) + cost)
                                               if cost is not None and trace["provider_cost_usd"] is not None else None)
                 if turn.usage and trace["input_tokens"] is not None:
