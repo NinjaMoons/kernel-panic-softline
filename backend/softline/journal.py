@@ -69,13 +69,14 @@ _TELEMETRY = {
                       "unknown_attempt", "conflicting_usage", "duplicate_operation", "operation_key_required",
                       "r617_openai_only"},
 }
-_API_TOOLS = {"search", "read", "check", "draft", "handoff"}
+_API_TOOLS = {"search", "read", "check", "draft", "handoff", "support_help"}
 _TOOL_STATUSES = {
     "search": {"invalid_query", "restricted", "search_failed", "exact_not_found_in_snapshot",
                "ambiguous", "exact_found", "results", "no_relevant_results"},
     "read": {"verified", "unknown", "restricted"},
     "check": {"checked", "unverified"},
     "handoff": {"prepared"},
+    "support_help": {"verified", "needs_manager", "existing_case", "unverified"},
     "draft": {"needs_manager", "preview_prepared", "unconfirmed"},
 }
 _TOOL_FIELDS = set(_CATALOG_LOCATORS) | {"/price", "/currency", "/available", "/offer_id", "/vendor_code"}
@@ -194,7 +195,7 @@ def _tool_observation(name, stage, outcome, field=None):
     if stage == "validation" and status == "invalid_arguments":
         return {"name": _enum(name, _API_TOOLS) or "unknown", "stage": stage, "status": status}
     if (not _enum(name, _API_TOOLS) or not _enum(stage, {"dispatch", "server_check"})
-            or (stage == "server_check" and name != "check") or not _enum(status, _TOOL_STATUSES[name])):
+            or (stage == "server_check" and name not in {"check", "support_help"}) or not _enum(status, _TOOL_STATUSES[name])):
         return None
     item = {"name": name, "stage": stage, "status": status}
     if name == "read" and _enum(field, _TOOL_FIELDS):
@@ -237,6 +238,8 @@ def _approved_telemetry(raw):
 
 
 def _sources(raw):
+    from .document_sources import CORPUS as DOCUMENTS, REVISION as DOCUMENT_REVISION
+
     if not isinstance(raw, list):
         return []
     sources = []
@@ -245,10 +248,17 @@ def _sources(raw):
             continue
         offer_id, revision = _identifier(source.get("offer_id")), _identifier(source.get("revision"))
         url = _source_url(source.get("url"))
+        document = (source.get("offer_id") is None and url and url == source.get("url")
+                    and source.get("revision") == DOCUMENT_REVISION
+                    and any(row["url"] == url and row["locator"] == source.get("locator") for row in DOCUMENTS))
+        if document:
+            revision = DOCUMENT_REVISION
         if url is None and offer_id and revision:
             url = _catalog_card_url(source.get("url"), offer_id)
         if url or revision:
             item = {"offer_id": offer_id, "url": url, "revision": revision}
+            if document:
+                item["locator"] = source["locator"]
             locator, value = source.get("locator"), source.get("value")
             if (item["offer_id"] and revision and url and url.startswith("https://store.softline.ru/")
                     and url == source.get("url") and isinstance(locator, str)
@@ -293,6 +303,9 @@ def _manager_context(result, sources):
 
 def _event(question, result, outcome):
     result = result if isinstance(result, Mapping) else {}
+    if isinstance(question, str) and result.get("support_topic") in {"activation", "access", "subscription"}:
+        question = re.sub(r"(?<![A-Z0-9-])[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}(?![A-Z0-9-])", "[license key]",
+                          question, flags=re.I | re.ASCII)
     telemetry = _approved_telemetry(result.get("telemetry"))
     status = _enum(result.get("status"), _STATUSES)
     if outcome is None:

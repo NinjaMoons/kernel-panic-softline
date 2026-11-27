@@ -18,7 +18,7 @@ from pydantic import BaseModel, ValidationError
 MAX_BYTES = 16_384
 MAX_DEPTH = 24
 MAX_ERRORS = 4
-READ_ONLY = frozenset({"search", "read", "check"})
+READ_ONLY = frozenset({"search", "read", "check", "support_help"})
 WRITE = frozenset({"draft", "handoff"})
 _WHITESPACE = " \t\r\n"
 _FENCE = re.compile(r"\A\x60{3}(?:json)?[ \t]*\r?\n(.*?)\r?\n\x60{3}\Z", re.DOTALL)

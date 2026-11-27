@@ -162,11 +162,21 @@ class RequestClaims:
                                   ON j.event_id=c.event_id WHERE c.owner_hash=? AND c.session_id=?
                                   AND c.status='completed' ORDER BY j.number DESC LIMIT 1""",
                                   (owner_hash, session_id)).fetchone()
+            last = json.loads(previous["response"]) if previous else None
+            if last and last.get("support_topic"):
+                receipt = last.get("journal") or {}
+                candidate = last.get("support_case_id") or (receipt.get("event_id") if receipt.get("manager_request") else None)
+                if candidate and db.execute("""
+                    SELECT 1 FROM softline_journal j LEFT JOIN softline_manager_cases c ON c.case_id=j.event_id
+                    WHERE j.event_id=? AND j.owner_hash=? AND j.session_id=? AND j.created_at>=?
+                      AND json_extract(j.payload,'$.outcome')='manager_request' AND c.reply_request_id IS NULL
+                    """, (candidate, owner_hash, session_id, cutoff)).fetchone():
+                    last["_open_support_case"] = candidate
             token = str(uuid4())
             db.execute("""INSERT INTO softline_request_claims
                        (owner_hash,session_id,request_id,fingerprint,token,created_at,base_event_id,status)
                        VALUES (?,?,?,?,?,?,?,'pending')""", (*key, fingerprint, token, now, base))
-            return TurnClaim(*key, token, base, previous_result=json.loads(previous["response"]) if previous else None)
+            return TurnClaim(*key, token, base, previous_result=last)
 
     def _current_claim(self, db, claim):
         now = self.journal.clock()

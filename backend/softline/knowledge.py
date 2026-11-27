@@ -1,6 +1,7 @@
 """Scoped, source-linked Store policy answers verified on 26 November 2026."""
 
 import re
+from typing import NamedTuple
 
 from .document_intent import subscription_document
 from .references import PLATFORM, SKU_REFERENCE
@@ -92,3 +93,90 @@ def store_policy(message: str) -> dict | None:
         "answer": answer, "path": "C", "status": "answered",
         "offers": [], "sources": [dict(_DELIVERY_SOURCE)],
     }
+
+
+_POST_PURCHASE = re.compile(r"\b(?:куплен\w*|купил\w*|приобрет\w*|оплат\w*|оплачен\w*|заказ\w*|после покупки)\b")
+_ACCESS_ITEM = re.compile(r"\b(?:ключ\w*|код\w*\s+активации|лицензионн\w*\s+код\w*|дистрибутив\w*|установщик\w*|установочн\w*\s+файл\w*)\b")
+_ACTIVATION = re.compile(r"активац|активир|принимает\s+(?:этот\s+)?ключ|ключ\w*\s+(?:отклон|недействител)")
+_FAILURE = re.compile(r"не\s+(?:активир|срабат|сработ|принима|уда|могу|получа)|ошибк|отклон|недействител|сбой")
+_GET_ACCESS = re.compile(r"где|куда|откуда|в\s+как(?:ом|ой)\s+(?:разделе|вкладке)|как\s+получ|скача|загруз|найти|взять|получить|не\s+приш")
+_ASK_HUMAN = re.compile(r"\b(?:подключ\w*|переда\w*|передай\w*|позов\w*|свяж\w*|соедин\w*|нужен)\s+"
+                        r"(?:(?:этот\s+)?вопрос\s+|меня\s+|с\s+)?(?:менеджер|оператор|специалист|человек)")
+_FAILED_ADVICE = re.compile(r"(?:инструкци\w*|совет\w*|рекомендаци\w*)\s+не\s+помог")
+_PRIVATE_ACCESS = re.compile(r"\b(?:пароль|логин|серийн\w*\s+номер)\b|\b[A-Z0-9]{3,}(?:-[A-Z0-9]{3,}){2,}\b", re.I)
+_FOLLOW_ONLY = re.compile(r"(?:инструкци\w*\s+не\s+помог\w*[,!. ]*)?"
+                          r"(?:(?:пожалуйста[, ]+)?(?:подключ\w*|позов\w*|вызов\w*)\s+(?:менеджера|оператора|специалиста)"
+                          r"(?:[, ]+пожалуйста)?)?[.!? ]*")
+_NO_MANAGER = re.compile(r"без\s+(?:менеджера|оператора)|не\s+(?:(?:надо|нужно)\s+)?(?:подключ\w*|зов\w*|переда\w*)\s+(?:менеджер|оператор)")
+
+
+class SupportIntent(NamedTuple):
+    subject: str
+    manager: bool
+    private: bool
+    repeat: bool
+    decline: bool
+
+
+def support_intent(message, previous=None):
+    """A narrow post-purchase lane; catalog purchases and general technical questions stay in their lanes."""
+    from .document_intent import classify_document_intent
+    from .feedback import _help_topic
+    from .journal import _redact
+
+    text = " ".join(message.casefold().replace("ё", "е").split())
+    prior = (previous or {}).get("support_topic")
+    decline = bool(_NO_MANAGER.search(text))
+    human = bool(_ASK_HUMAN.search(text) and not decline)
+    document = classify_document_intent(text)
+    if (document.platform_mentioned and document.reason != "unsupported_subject"
+            and (document.subject or document.reason in {"private_state", "failed_flow", "access_recovery"}
+                 or _ACCESS_ITEM.search(text) or _ACTIVATION.search(text) or re.search("письм|почт|доступ", text))):
+        topic = "subscription"
+    elif (help_topic := _help_topic(message)) and help_topic.source_id == "softline-portal-keys":
+        topic = "access"
+    elif _ACTIVATION.search(text) and _FAILURE.search(text) and (_ACCESS_ITEM.search(text) or _POST_PURCHASE.search(text)):
+        topic = "activation"
+    elif (_ACCESS_ITEM.search(text) or re.search(r"электронн\w*\s+лицензи", text)) and _GET_ACCESS.search(text) and (
+        _POST_PURCHASE.search(text) or re.search(r"личн\w*\s+кабинет|\bлк\b", text)
+    ):
+        topic = "access"
+    elif prior in {"activation", "access", "subscription"} and (human or _FAILED_ADVICE.search(text)):
+        topic = prior
+    else:
+        return None
+    private = bool(_ORDER_STATUS.search(text) or _PRIVATE_ACCESS.search(message) or _redact(message, len(message)) != message)
+    return SupportIntent(topic, human or bool(prior == topic and _FAILED_ADVICE.search(text)), private,
+                         prior == topic and bool(_FOLLOW_ONLY.fullmatch(text)), decline)
+
+
+def support_answer(message, intent, previous, reviewed_lookup):
+    from .document_intent import subscription_document
+
+    topic = intent.subject
+    result = None
+    if not intent.manager and not intent.private:
+        if topic == "subscription":
+            result = subscription_document(message)
+        elif topic == "access":
+            result = reviewed_lookup(message) if reviewed_lookup else None
+            if result is None:
+                result = store_policy(message)
+    labels = {"activation": "ошибку активации", "access": "получение ключа или установочного файла",
+              "subscription": "доступ к подписке"}
+    if not result or result["status"] != "answered":
+        result = dict(result or {}, status="unknown", path="C", offers=[])
+        result.setdefault("sources", [])
+        # A pending pointer is attached only by the owner's current SQLite claim.
+        existing = (previous or {}).get("_open_support_case") if intent.repeat else None
+        if intent.decline:
+            result["answer"] = f"По доступной справке не удалось подтвердить {labels[topic]}. Назовите продукт и опишите затруднение без ключа и пароля."
+        elif existing:
+            result.update(answer="Обращение по этому вопросу уже у менеджера. Дополнение сохранено в этом диалоге.",
+                          support_case_id=existing)
+        else:
+            note = (result.get("answer", "") + " ") if result.get("sources") else ""
+            result.update(answer=note + f"Передаю менеджеру вопрос про {labels[topic]}. Ответ появится здесь. "
+                          "Для проверки достаточно названия продукта и описания затруднения. Ключ и пароль присылать не нужно.",
+                          escalate=True)
+    return {**result, "support_topic": topic}
