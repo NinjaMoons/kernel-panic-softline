@@ -216,6 +216,11 @@ class CatalogAgent:
                                  provider_cost_usd=str(Decimal(known) + estimate)
                                  if known is not None and estimate is not None else None)
                     break
+                except BaseException:
+                    # An unexpected error after admission may follow a paid send.
+                    if not local:
+                        self.budget.settle(attempt, None)
+                    raise
                 cost = Decimal(0) if local else self.budget.settle(attempt, turn.usage)
                 trace["provider_cost_usd"] = (str(Decimal(trace["provider_cost_usd"]) + cost)
                                               if cost is not None and trace["provider_cost_usd"] is not None else None)
@@ -225,6 +230,8 @@ class CatalogAgent:
                 else:
                     trace.update(input_tokens=None, output_tokens=None)
                 trace.update(provider_request_id=turn.request_id, provider_response_id=turn.response_id)
+                if not local and cost is None:
+                    raise BudgetStop("unresolved_usage")
                 if turn.status != "completed":
                     trace["model_status"] = "incomplete"
                     break

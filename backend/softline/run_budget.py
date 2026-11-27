@@ -16,6 +16,11 @@ _MAX_PREFLIGHT = 1
 _MAX_BODY_BYTES = 256 * 1024
 _FRAME_ALLOWANCE = 256
 
+# Each outstanding send owns an exclusive SQLite lock on an empty sidecar.
+# The OS releases this lock on process death, even if no cleanup code ran.
+# An active sender can coexist with other workers; an abandoned receipt cannot.
+_SEND_LOCKS: dict[Path, sqlite3.Connection] = {}
+
 
 class BudgetStop(ValueError):
     """Stable code safe for logging. Do not include model request data."""
@@ -113,6 +118,34 @@ class RunBudget:
     def _connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
+    def _lock_path(self, attempt: str) -> Path:
+        return self.path.with_name(f"{self.path.name}.{attempt}.inflight")
+
+    def _sender_alive(self, attempt: str) -> bool:
+        if len(attempt) != 32 or any(c not in "0123456789abcdef" for c in attempt):
+            return False
+        # mode=rw never manufactures a missing witness during recovery.
+        uri = self._lock_path(attempt).as_uri() + "?mode=rw"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=0)) as witness:
+                witness.execute("BEGIN EXCLUSIVE")
+        except sqlite3.Error as error:
+            return getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY
+        return False
+
+    def _end_send(self, attempt: str):
+        if not isinstance(attempt, str) or len(attempt) != 32 or not all(c in "0123456789abcdef" for c in attempt):
+            return
+        path = self._lock_path(attempt)
+        witness = _SEND_LOCKS.pop(path, None)
+        if witness is not None:
+            witness.close()
+            # Only remove the just-closed witness created by this process.
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def reserve(self, payload: dict, *, max_output_tokens: int, rates: Rates | None, preflight: bool = False) -> str:
         if not isinstance(rates, Rates) or not all(
             isinstance(rate, Decimal) and rate.is_finite() and 0 < rate <= 1_000_000_000
@@ -128,17 +161,39 @@ class RunBudget:
             total, phase_cap = db.execute("SELECT total, preflight FROM model_run_caps WHERE id=1").fetchone()
             used, phase_used, over = db.execute("""SELECT COALESCE(SUM(charge),0),
                 COALESCE(SUM(preflight * charge),0), MAX(status='over_bound') FROM model_run_attempts""").fetchone()
+            pending = db.execute("""SELECT id, status FROM model_run_attempts
+                                  WHERE status NOT IN ('settled','over_bound')""")
+            for other_id, status in pending:
+                # Legacy 'held' rows have no proof their sender is still active.
+                if status != "in_flight" or not self._sender_alive(other_id):
+                    raise BudgetStop("unresolved_usage")
             if over or used + charge > total:
                 raise BudgetStop("run_budget_exhausted")
             if preflight and phase_used + charge > phase_cap:
                 raise BudgetStop("preflight_budget_exhausted")
-            db.execute("""INSERT INTO model_run_attempts(id, preflight, input_rate, output_rate, charge, status)
-                VALUES(?, ?, ?, ?, ?, 'held')""", (attempt, int(preflight), str(rates.input_usd),
-                                                    str(rates.output_usd), charge))
+            witness = sqlite3.connect(self._lock_path(attempt), timeout=0, check_same_thread=False)
+            _SEND_LOCKS[self._lock_path(attempt)] = witness
+            try:
+                witness.execute("BEGIN EXCLUSIVE")
+                db.execute("""INSERT INTO model_run_attempts(id, preflight, input_rate, output_rate, charge, status)
+                    VALUES(?, ?, ?, ?, ?, 'in_flight')""", (attempt, int(preflight), str(rates.input_usd),
+                                                           str(rates.output_usd), charge))
+                db.commit()
+            except BaseException:
+                self._end_send(attempt)
+                raise
         return attempt
 
     def settle(self, attempt_id: str, usage: Usage | None) -> Decimal | None:
         """Unknown usage keeps its reservation. Replaying the same receipt is safe."""
+        try:
+            return self._settle(attempt_id, usage)
+        finally:
+            # If a settlement write fails, the durable in-flight row becomes
+            # orphaned. Subsequent admissions stop until it can be reconciled.
+            self._end_send(attempt_id)
+
+    def _settle(self, attempt_id: str, usage: Usage | None) -> Decimal | None:
         valid = isinstance(usage, Usage) and all(type(v) is int and 0 <= v < 2**63 for v in (
             usage.prompt_tokens, usage.completion_tokens))
         with closing(self._connect()) as db, db:
@@ -153,6 +208,7 @@ class RunBudget:
                     raise BudgetStop("conflicting_usage")
                 return Decimal(estimate)
             if not valid:
+                db.execute("UPDATE model_run_attempts SET status='usage_unknown' WHERE id=?", (attempt_id,))
                 return None
             actual = _charge(Rates(Decimal(input_rate), Decimal(output_rate)), usage)
             cost = Decimal(actual) / _NANOS
@@ -175,5 +231,5 @@ class RunBudget:
                 if phase:
                     phase_total += cost
                 attempts += 1
-                held += status == "held"
+                held += status not in ("settled", "over_bound")
         return {"total_usd": total, "preflight_usd": phase_total, "attempts": attempts, "held_attempts": held}
