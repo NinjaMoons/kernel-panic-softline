@@ -21,6 +21,7 @@ from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact
 from .mail_scope import mail_attachment_reply
+from .pdf_scope import pdf_request
 from .planning import local_planner
 from .snapshots import SnapshotError, current_snapshot
 from .windows_family import windows_desktop_request
@@ -49,7 +50,7 @@ def _continuation_state(raw):
     if state["clarification"] not in {
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
         "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "cal_scope", "purchase_term", "price_cap",
-        "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "windows_desktop", "office_family",
+        "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "windows_desktop", "office_family", "pdf_scope",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
@@ -62,6 +63,12 @@ def _clarification_actions(state):
         return goal_actions(pending, first=state["clarification"] == "goal_priority")
     if state["clarification"] == "mail_attachment" and (attachment := mail_attachment_reply(state["requirements"])):
         return attachment.actions
+    if state["clarification"] == "pdf_scope" and (pdf := pdf_request(state["requirements"])):
+        if not (pdf.domestic or pdf.signing or pdf.other_constraints):
+            if pdf.platforms == ("windows",):
+                return [{"label": version, "message": version} for version in ("Windows 10", "Windows 11")]
+            if pdf.offline and pdf.platforms:
+                return [{"label": "Интернет допустим", "message": "Интернет допустим."}]
     if state.get("device_count") and state.get("clarification") == "device_budget":
         labels = "На весь пакет", "На одно устройство"
     elif state.get("cal_year") and state.get("clarification") == "cal_scope":

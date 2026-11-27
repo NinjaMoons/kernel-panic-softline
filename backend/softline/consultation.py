@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import backup_scope, discovery_goals, file_history, license_devices, mail_scope, photo_editing
+from . import backup_scope, discovery_goals, file_history, license_devices, mail_scope, pdf_scope, photo_editing
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
@@ -1826,6 +1826,32 @@ def _select_windows_cal(catalog: SearchCatalog, text: str, year: int, scope: str
     return _result(answer, state, "A", "unknown", rows)
 
 
+def _discover_pdf(catalog: SearchCatalog, request: pdf_scope.PdfRequest, requirements: str) -> dict[str, Any]:
+    scope = _state({"path": "B", "requirements": requirements, "clarification": "pdf_scope"})
+    if not (request.domestic or request.signing or request.other_constraints):
+        if request.platforms == ("windows",):
+            return _result("Какая версия Windows установлена на рабочих местах?", scope, "B", "clarify")
+        if not request.platforms:
+            return _result("На какой операционной системе нужно работать с PDF?", scope, "B", "clarify")
+    assessment = pdf_scope.assess_pdf(catalog, request)
+    if assessment.matches:
+        scope["candidate_ids"] = [row["offer_id"] for row in assessment.matches]
+        task = "редактирования текста" if request.purpose == "edit" else "просмотра"
+        return _result(f"В каталоге есть коммерческая лицензия для {task} PDF. "
+                       "В карточке указаны условия лицензии, описание возможностей есть у производителя.",
+                       scope, "B", "results", assessment.matches, documentation=pdf_scope.DOCUMENTATION)
+    answer = "По доступным источникам пока не удалось подтвердить " + ", ".join(assessment.missing) + "."
+    if request.domestic or request.other_constraints or request.purpose == "sign" or not assessment.partial:
+        return _result(answer, scope, "B", "unknown")
+    row = assessment.partial[0]
+    body = _result(answer + " Добавил справочную позицию для работы с PDF. "
+                   + ("Допустим ли доступ в интернет для работы и активации?" if request.offline and not request.signing
+                      else "Уточните тип подписи или сертификат."),
+                   scope, "B", "clarify", documentation=pdf_scope.DOCUMENTATION)
+    body["sources"] = [{"offer_id": row["offer_id"], "url": row["url"], "revision": row["source_revision"]}]
+    return body
+
+
 def _select_windows_desktop(catalog: SearchCatalog, request: WindowsDesktopRequest) -> dict[str, Any]:
     scope = _state({"query": request.canonical.casefold(), "requirements": request.canonical,
                     "clarification": "windows_desktop"})
@@ -1941,6 +1967,11 @@ def _consult_single(
             state, "A", "unknown",
         )
     if not (product_hint or discovery_hint or selected_offer_id or requires_exact_item(text)):
+        if current["clarification"] == "pdf_scope":
+            if refined := pdf_scope.pdf_refinement(text, current["requirements"]):
+                return _discover_pdf(catalog, *refined)
+        if pdf := pdf_scope.pdf_request(text):
+            return _discover_pdf(catalog, pdf, text)
         attachment_scope = current["clarification"] == "mail_attachment"
         if attachment_scope and mail_scope.mail_attachment_desktop_detail(text):
             targets = tuple(dict.fromkeys(PLATFORM.findall(current["requirements"])))
