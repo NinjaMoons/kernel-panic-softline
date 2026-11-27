@@ -19,9 +19,32 @@ type QuoteLine = {
   period: string | null;
   quantity: number;
   unit: string | null;
+  price?: string | null;
   amount: string | null;
   currency: string | null;
 };
+
+/** Server money strings only — never compute or round an amount in the UI. */
+function isPositiveDecimalString(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^[0-9]{1,12}(?:\.[0-9]{1,2})?$/.test(value)
+    && !/^0+(?:\.0+)?$/.test(value);
+}
+
+/** Read-only qty × unit-price when the server already confirmed every field. */
+function lineAmountBacking(line: QuoteLine): string | null {
+  if (!isPositiveDecimalString(line.price)
+    || !isPositiveDecimalString(line.amount)
+    || !Number.isFinite(line.quantity)
+    || !(line.quantity > 0)
+    || typeof line.unit !== 'string'
+    || !line.unit
+    || typeof line.currency !== 'string'
+    || !line.currency) {
+    return null;
+  }
+  return `${line.quantity} × ${line.price} ${line.currency}`;
+}
 type QuoteSelection = {
   items: { offer_id: string; quantity: number }[];
   requirements?: string;
@@ -64,12 +87,16 @@ function isOwnedReceipt(value: Partial<RequestRecord> | null | undefined, expect
 function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot }) {
   const sums = Object.entries(snapshot.known_subtotals);
   return <>
-    <ul>{snapshot.lines.map(line => <li key={line.offer_id}>
+    <ul>{snapshot.lines.map(line => {
+      const backing = lineAmountBacking(line);
+      return <li key={line.offer_id}>
       {line.url ? <a href={line.url} target="_blank" rel="noreferrer">{line.name}</a> : line.name}
       {line.version && ` · ${line.version}`}
       {' · '}{line.quantity}{line.unit && ` ${line.unit}`}{line.period && ` · ${line.period}`}
+      {backing && <>{' · '}{backing}</>}
       {' · '}{line.amount ? `${line.amount} ${line.currency}` : 'Сумма требует уточнения'}
-    </li>)}</ul>
+    </li>;
+    })}</ul>
     <p>Известная часть — {sums.length
       ? sums.map(([currency, amount]) => `${amount} ${currency}`).join(' · ')
       : 'сумм пока нет'}.</p>
