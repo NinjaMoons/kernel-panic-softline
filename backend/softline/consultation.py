@@ -19,7 +19,7 @@ from .catalog_comparison import (
 from .knowledge import store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
 from .mail_scope import MAIL_SERVER
-from .purpose import discover_purpose, purpose_conflict
+from .purpose import desktop_guest_detail, desktop_guest_question, discover_purpose, purpose_conflict
 from .recovery import title_has_name
 from .references import PLATFORM, SKU_REFERENCE
 from .scientific import (
@@ -1853,9 +1853,15 @@ def _consult_single(
             "В каталоге подходящая услуга пока не подтверждена. Уточните продукт и желаемый уровень поддержки.",
             state, "A", "unknown",
         )
-    if (not (product_hint or discovery_hint or selected_offer_id or current["requirements"] or current["query"]
-             or current["candidate_ids"] or requires_exact_item(text)) and backup_scope.folder_recovery_request(text)):
-        return _discover(catalog, "резервное копирование. " + text, current)
+    if not (product_hint or discovery_hint or selected_offer_id or requires_exact_item(text)):
+        guest_followup = current["clarification"] == "desktop_guest" and desktop_guest_detail(text)
+        guest_request = f"{current['requirements'].rstrip(' .!?')}. {text}" if guest_followup else text
+        if (question := desktop_guest_question(guest_request)) or guest_followup:
+            state = _state({"path": "B", "clarification": "desktop_guest", "requirements": guest_request})
+            return _result(question or "Уточните основную и гостевую ОС одной репликой.", state, "B", "clarify")
+        if backup_scope.folder_recovery_request(text):
+            same_backup = current["path"] == "B" and BACKUP.search(current["requirements"])
+            return _discover(catalog, "резервное копирование. " + text, current if same_backup else _state(None))
     if (not (selected_offer_id or requires_exact_item(text) or _named_spans(text)[0])
             and mail_scope.self_hosted_request(text)):
         return _discover(catalog, text, _state(None))

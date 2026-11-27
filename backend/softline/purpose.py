@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
+from .references import PLATFORM, SKU_REFERENCE
+
 
 _ARCHIVE = re.compile(r"\bархиватор\w*\b")
 _ARCHIVE_ACTION = re.compile(r"\b(?:сжим\w*|сжат\w*|распаков\w*|архивир\w*|упаков\w*)\b")
@@ -19,6 +21,52 @@ _VM = re.compile(r"\b(?:вм|vm|виртуальн\w*\s+машин\w*|virtual\s+
 _REMOTE = re.compile(r"\b(?:удален\w*|remote)\b")
 _REMOTE_ACTION = re.compile(r"\b(?:доступ\w*|подключ\w*|управлен\w*|контрол\w*|поддержк\w*|access|control|desktop|support)\b")
 _WORKSTATION = re.compile(r"\b(?:рабоч\w+\s+(?:стол\w*|станци\w*)|компьютер\w*|пк|desktops?|workstations?)\b")
+_GUEST_UNIT = r"(?:компьютер\w*|пк|ноутбук\w*|рабоч\w+\s+станци\w*)"
+_GUEST_PC = re.compile(rf"\b{_GUEST_UNIT}\b")
+_GUEST_ACTION = re.compile(r"\b(?:запуск\w*|запуст\w*|созда\w*|настрои\w*)\b")
+_GUEST_MENTION = re.compile(r"\b(?:гостев\w*|гость)\b")
+_GUEST_EXCLUDED = re.compile(
+    r"\b(?:облачн\w*|облак\w*|cloud|кластер\w*|проксмокс|восстанов\w*|"
+    r"(?:на|для)\s+сервер\w*|серверн\w*\s+виртуализаци\w*)\b"
+)
+_GUEST_WINDOWS_PRODUCT = re.compile(
+    r"\b(?:нуж(?:на|ен|но)|куп(?:ить|лю|ите)|приобрест\w*|закаж\w*|подбер\w*|покаж\w*)"
+    r"\s+(?:лицензи\w*\s+)?windows\b"
+)
+_HOST_EDITION = r"(?:home|pro(?:fessional)?|enterprise|education|домашн\w*|профессиональн\w*|корпоративн\w*)"
+_WINDOWS_DESKTOP = rf"windows(?:\s+(?:10|11))?(?:\s+{_HOST_EDITION})?"
+_HOST_REFERENCE = (
+    r"(?:(?:основн\w*|хостов\w*)\s+(?:ос|операционн\w+\s+систем\w*)"
+    r"|(?:на\s+)?хост(?:е|а)?)"
+)
+_HOST_WINDOWS = re.compile(
+    rf"\b(?:{_HOST_REFERENCE}\s*[:–—-]?\s+|{_GUEST_UNIT}\s+(?:(?:с|под|на)\s+(?:ос\s+)?)?)"
+    rf"(?P<host>{_WINDOWS_DESKTOP})\b(?!\s+(?:server\b|\d))"
+)
+_HOST_ALTERNATIVE = re.compile(r"\s*(?:[,/]|(?:или|либо|и)\b)\s*(?:" + PLATFORM.pattern + r")")
+_HOST_SHORT = re.compile(rf"windows\s+(?:10|11)\s+{_HOST_EDITION}")
+_GUEST_DESCRIPTION = r"(?:гость|гостев\w*(?:\s+(?:операционн\w*\s+)?(?:ос|систем\w*|вм))?)"
+_GUEST_PLATFORM = (
+    rf"(?:{PLATFORM.pattern}|\b(?:debian|fedora|centos|opensuse|rhel)"
+    r"(?:\s+\d{1,2}(?:\.\d{1,2}){0,2})?\b)(?:\s+lts\b)?"
+)
+_GUEST_PLATFORMS = rf"{_GUEST_PLATFORM}(?:(?:\s*,\s*|\s+и\s+){_GUEST_PLATFORM}){{0,3}}"
+_GUEST_NAMED_OS = re.compile(
+    rf"\b{_GUEST_DESCRIPTION}(?:\s+|\s*:\s*)(?P<after>{_GUEST_PLATFORMS})"
+    rf"|(?P<before>{_GUEST_PLATFORMS})\s+как\s+{_GUEST_DESCRIPTION}\b"
+)
+_GUEST_SHORT = re.compile(rf"\b{_GUEST_DESCRIPTION}(?:\s+|\s*:\s*){_GUEST_PLATFORMS}")
+_GUEST_COUNT = re.compile(
+    rf"(?:[1-9]\d?|одн(?:а|у)|две|два|три|четыре|пять)\s+гостев\w*\s+(?:ос|систем\w*|вм)"
+    r"(?:\s+одновременно)?"
+)
+_GUEST_WORD = re.compile(r"\b[a-z][a-z-]*\b")
+_GUEST_PLATFORM_WORDS = {
+    "windows", "server", "linux", "astra", "ubuntu", "macos", "android", "ios", "debian", "fedora",
+    "centos", "opensuse", "rhel", "lts", "home", "pro", "professional", "enterprise", "education",
+}
+_GUEST_DISPLAY = {"macos": "macOS", "ios": "iOS", "centos": "CentOS", "opensuse": "openSUSE", "rhel": "RHEL"}
+_GUEST_CLAUSE = re.compile(r"[!?;]|\.(?=\s|$)")
 _REMOTE_TITLE = re.compile(r"\b(?:anydesk|удален\w+\s+(?:доступ\w*|управлен\w*)|remote\s+(?:desktop|access|control|support))\b")
 _REMOTE_ADDON = re.compile(
     r"\b(?:custom\s+namespace|additional|remote\s+workers\s*\(bundle"
@@ -216,3 +264,53 @@ def discover_purpose(text: str) -> Purpose | None:
 
 def purpose_conflict(text: str) -> bool:
     return len(_purposes(text)) > 1
+
+
+def desktop_guest_detail(normalized_text: str) -> bool:
+    """Recognize only short details attributable to an active desktop guest request."""
+    text = _plain(normalized_text).rstrip(" .!?")
+    return bool(_HOST_SHORT.fullmatch(text) or _HOST_WINDOWS.fullmatch(text)
+                or _GUEST_SHORT.fullmatch(text) or _GUEST_COUNT.fullmatch(text))
+
+
+def desktop_guest_question(normalized_text: str) -> str | None:
+    """Clarify host and guests for local VM execution, without recommending an OS license."""
+    text = _plain(normalized_text)
+    if (SKU_REFERENCE.search(text) or _GUEST_WINDOWS_PRODUCT.search(text)
+            or set(_GUEST_WORD.findall(text)) - _GUEST_PLATFORM_WORDS
+            or _stated(_BACKUP, text) or _stated(_GUEST_EXCLUDED, text)
+            or not all(_stated(pattern, text) for pattern in (_GUEST_PC, _GUEST_ACTION, _GUEST_MENTION))):
+        return None
+    hosts = list(_HOST_WINDOWS.finditer(text))
+    if not hosts or any(_HOST_ALTERNATIVE.match(text, host.end()) for host in hosts):
+        return None
+    host = hosts[-1]["host"]
+    for clause in _GUEST_CLAUSE.split(text):
+        if _HOST_SHORT.fullmatch(clause.strip()):
+            host = clause.strip()
+    guest_systems = tuple(dict.fromkeys(
+        match.group() for names in _GUEST_NAMED_OS.finditer(text)
+        for match in re.finditer(_GUEST_PLATFORM, names["after"] or names["before"])
+    ))
+
+    questions = []
+    if not re.search(_HOST_EDITION, host):
+        if re.search(r"\b(?:10|11)\b", host):
+            questions.append("Какая редакция Windows установлена на основном ПК — например, Home или Pro?")
+        else:
+            questions.append("Какая версия и редакция Windows установлена на основном ПК?")
+    elif not re.search(r"\b(?:10|11)\b", host):
+        questions.append("Какая версия Windows установлена на основном ПК?")
+
+    if not guest_systems:
+        questions.append("Какие гостевые ОС и их версии нужно запускать?")
+    elif missing_versions := [name for name in guest_systems if not re.search(r"\d", name)]:
+        names = ", ".join(_GUEST_DISPLAY.get(name, name.title()) for name in missing_versions if name != "linux")
+        if names:
+            questions.append(f"Какие версии {names} нужно запускать как гостевые ОС?")
+        if "linux" in missing_versions:
+            questions.append("Какой дистрибутив и версию Linux нужно запускать как гостевую ОС?")
+    return " ".join(questions) or (
+        "По указанным условиям подходящий гипервизор пока не подтверждён. "
+        "Если знаете название или артикул гипервизора, укажите его для проверки."
+    )
