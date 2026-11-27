@@ -13,6 +13,7 @@ import {
   type MemoryStatus,
 } from './sessionJournal';
 import { DialogHistory } from './DialogHistory';
+import { AssessmentPanel, validAssessment, type Assessment, type EvidenceSource } from './AssessmentPanel';
 import { SessionFinishControls } from './SessionFinishControls';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
@@ -51,7 +52,8 @@ type Consultation = {
   status?: string;
   actions?: { label: string; message: string }[];
   comparison?: CatalogComparison;
-  sources?: Source[];
+  sources?: (Source & EvidenceSource)[];
+  assessment?: Assessment;
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
   journal?: { status: 'saved' | 'unavailable' };
@@ -791,6 +793,9 @@ export function SoftlineChat() {
                 ? response.comparison.options : undefined}
               referenceCards={!restored && response.path === 'B' && !response.comparison && response.offers.length === 0
                 && (response.status === 'clarify' || response.status === 'unknown')} />
+            {!restored && validAssessment(response.assessment)
+              && <AssessmentPanel assessment={response.assessment} sources={response.sources ?? []}
+                onClarify={message => { setDraft(message); input.current?.focus(); }} />}
             {Boolean(response.documentation?.length) && <ul className="sl-sources">
               {response.documentation?.map(reference => {
                 const href = sourceUrl(reference.url);

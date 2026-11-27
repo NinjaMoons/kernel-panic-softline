@@ -316,3 +316,9 @@
     margin-left: auto;
   }
 }
+
+.sl-assessment { border: 1px solid var(--line, #d0d7de); border-radius: 8px; padding: 10px 12px; margin-top: 10px; overflow-wrap: anywhere; }
+.sl-assessment h4 { margin: 8px 0 2px; font-size: 0.85rem; }
+.sl-assessment ul { margin: 0; padding-left: 18px; }
+.sl-assessment-verdict { margin: 0; font-weight: 600; }
+.sl-assessment button { margin-top: 8px; max-width: 100%; white-space: normal; }

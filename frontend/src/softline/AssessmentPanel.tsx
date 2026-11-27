@@ -1,0 +1,81 @@
+// Основание ответа: подтверждённые значения с источником, неизвестные и противоречащие условия отдельно.
+// Необязательный ответ сервера. Без assessment прежний ответ рисуется как раньше (компонент не вызывается).
+import type { ReactNode } from 'react';
+
+export type AssessmentCondition = { key: string; status: string; field?: string | null };
+export type Assessment = { verdict?: string; conditions: AssessmentCondition[] };
+export type EvidenceSource = {
+  offer_id?: string | null; url?: string | null; revision?: string | null; locator?: string | null; value?: string | null;
+};
+
+const LABELS: Record<string, string> = {
+  platform: 'Операционная система', os: 'Операционная система', users: 'Число пользователей',
+  seats: 'Число пользователей', version: 'Версия', edition: 'Редакция', price: 'Цена', term: 'Срок действия',
+  license: 'Тип лицензии', deployment: 'Развёртывание',
+};
+const VERDICTS: Record<string, string> = {
+  suitable: 'Подходит по подтверждённым условиям', fits: 'Подходит по подтверждённым условиям',
+  unconfirmed: 'Пригодность не подтверждена', unknown: 'Пригодность не подтверждена',
+  unsuitable: 'Не подходит под заявленное условие', contradicted: 'Не подходит под заявленное условие',
+};
+
+export function validAssessment(value: unknown): value is Assessment {
+  const item = value as Assessment | undefined;
+  return Boolean(item) && Array.isArray(item?.conditions) && item!.conditions.length > 0
+    && item!.conditions.length <= 20
+    && item!.conditions.every(c => c && typeof c.key === 'string' && c.key.length <= 60 && typeof c.status === 'string');
+}
+
+const label = (condition: AssessmentCondition) => condition.field?.trim() || LABELS[condition.key] || condition.key;
+
+function safeUrl(value?: string | null) {
+  try {
+    const url = new URL(value ?? '');
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password ? url.href : undefined;
+  } catch { return undefined; }
+}
+
+function evidence(condition: AssessmentCondition, sources: EvidenceSource[]) {
+  const names = [condition.field, condition.key].filter(Boolean).map(v => String(v).toLowerCase());
+  return sources.find(source => source.value && source.locator
+    && names.some(name => source.locator!.toLowerCase().includes(name)));
+}
+
+export function AssessmentPanel({ assessment, sources, onClarify }: {
+  assessment: Assessment; sources: EvidenceSource[]; onClarify: (message: string) => void;
+}) {
+  const confirmed = assessment.conditions.filter(c => c.status === 'confirmed');
+  const contradicted = assessment.conditions.filter(c => c.status === 'contradicted');
+  const unknown = assessment.conditions.filter(c => c.status !== 'confirmed' && c.status !== 'contradicted');
+  const open = [...contradicted, ...unknown];
+  const row = (condition: AssessmentCondition, extra?: ReactNode) => <li key={condition.key + (condition.field ?? '')}>
+    <strong>{label(condition)}</strong>{extra}
+  </li>;
+  return <section className="sl-assessment" aria-label="Основание ответа" data-verdict={assessment.verdict ?? 'unknown'}>
+    <p className="sl-assessment-verdict">{VERDICTS[assessment.verdict ?? ''] ?? 'Основание ответа'}</p>
+    {confirmed.length > 0 && <div>
+      <h4>Подтверждено источником</h4>
+      <ul>{confirmed.map(c => {
+        const found = evidence(c, sources);
+        const href = safeUrl(found?.url);
+        return row(c, <>
+          {found?.value ? <>: {found.value}</> : <>: подтверждено</>}
+          {href && <> · <a href={href} target="_blank" rel="noreferrer">источник</a></>}
+          {found?.revision && <span className="muted"> · ревизия {found.revision.slice(0, 12)}</span>}
+        </>);
+      })}</ul>
+    </div>}
+    {contradicted.length > 0 && <div>
+      <h4>Противоречит условию</h4>
+      <ul>{contradicted.map(c => row(c, <>: источник указывает другое значение</>))}</ul>
+    </div>}
+    {unknown.length > 0 && <div>
+      <h4>Не подтверждено</h4>
+      <ul>{unknown.map(c => row(c, <>: в источнике нет данных</>))}</ul>
+    </div>}
+    {open.length > 0 && <button type="button" className="secondary"
+      onClick={() => onClarify('Уточните условия: ' + open.map(label).join(', '))}>
+      Уточнить: {open.map(label).join(', ')}
+    </button>}
+  </section>;
+}
