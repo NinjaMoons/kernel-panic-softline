@@ -189,7 +189,8 @@ def catalog_agent_from_env():
         key = os.getenv("GEMINI_API_KEY")
         if model not in GEMINI_RATES:
             raise ValueError("Unsupported Gemini pricing profile")
-        provider = GeminiTools(key, model, os.getenv("IK5_SOFTLINE_REASONING", "medium")) if key else None
+        provider = GeminiTools(key, model, os.getenv("IK5_SOFTLINE_REASONING", "medium"),
+                               timeout=float(os.getenv("IK5_SOFTLINE_GEMINI_READ_TIMEOUT", "45"))) if key else None
         return CatalogAgent(provider, RunBudget(Path(os.environ["IK5_SOFTLINE_RUN_BUDGET_DB"])),
                             GEMINI_RATES[model], policy, provider_name="gemini")
     key = os.getenv("OPENAI_API_KEY")

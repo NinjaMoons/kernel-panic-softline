@@ -117,7 +117,9 @@ class GeminiTools:
     def step(self, body):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         try:
-            with httpx.Client(timeout=self.timeout, follow_redirects=False, transport=self._transport) as client:
+            timeout = httpx.Timeout(read=self.timeout, connect=min(10, self.timeout),
+                                    write=min(15, self.timeout), pool=min(5, self.timeout))
+            with httpx.Client(timeout=timeout, follow_redirects=False, transport=self._transport) as client:
                 response = client.post(url, json=body, headers={"x-goog-api-key": self._key})
         except httpx.RequestError as exc:
             raise transport_error(exc) from None
