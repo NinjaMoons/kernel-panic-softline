@@ -1854,6 +1854,17 @@ def _consult_single(
             state, "A", "unknown",
         )
     if not (product_hint or discovery_hint or selected_offer_id or requires_exact_item(text)):
+        attachment_scope = current["clarification"] == "mail_attachment"
+        if attachment_scope and mail_scope.mail_attachment_desktop_detail(text):
+            targets = tuple(dict.fromkeys(PLATFORM.findall(current["requirements"])))
+            platform = f" для {targets[0]}" if len(targets) == 1 else ""
+            return _discover(catalog, "Нужен антивирус для проверки скачанных файлов" + platform, _state(None))
+        attachment_followup = attachment_scope and mail_scope.mail_attachment_detail(text)
+        attachment_request = f"{current['requirements'].rstrip(' .!?')}. {text}" if attachment_followup else text
+        if attachment := mail_scope.mail_attachment_reply(attachment_request):
+            state = _state({"path": "B", "clarification": "mail_attachment", "requirements": attachment_request})
+            answer, status = attachment
+            return _result(answer, state, "B", status)
         guest_followup = current["clarification"] == "desktop_guest" and desktop_guest_detail(text)
         guest_request = f"{current['requirements'].rstrip(' .!?')}. {text}" if guest_followup else text
         if (question := desktop_guest_question(guest_request)) or guest_followup:

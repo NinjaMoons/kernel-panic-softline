@@ -2,8 +2,10 @@
 
 import re
 from collections.abc import Mapping
+from typing import Literal
 
 from .license_facts import license_lifecycle
+from .references import PLATFORM
 
 
 MAIL_SERVER = re.compile(r"\b(?:почтов\w*\s+сервер\w*|сервер\w*\s+(?:электронн\w*\s+)?почт\w*|mail\s+server)\b")
@@ -26,10 +28,117 @@ _NO_SUBSCRIPTION = re.compile(r"\bбез\s+(?:подписк\w*|абонентс
 _SUBSCRIPTION = re.compile(r"\b(?:подписк\w*|subscription|csp)\b")
 _PERPETUAL = re.compile(r"\b(?:бессрочн\w*|perpetual)\b")
 _DEPLOYMENT_FIELDS = {"тип развертывания", "способ развертывания", "развертывание", "тип установки"}
+_ATTACHMENT = re.compile(r"\b(?:вложени\w*|attachments?)\b")
+_ATTACHMENT_RISK = re.compile(r"\b(?:опасн\w*|вредоносн\w*|заражен\w*|dangerous|malicious|unsafe|malware)\b")
+_ATTACHMENT_CHECK = re.compile(
+    r"\b(?:блокир\w*|фильтр\w*|провер\w*|сканир\w*|карантин\w*|block\w*|filter\w*|scan\w*)\b"
+)
+_DENIED_CHECK = re.compile(r"\b(?:без|не(?:\s+(?:нужн\w*|хоч\w*|надо|требу\w*))?)\s+$")
+_BEFORE_OPEN = re.compile(r"\b(?:до|перед)\s+открыти\w*\b")
+_ENCRYPTION = re.compile(
+    r"\b(?:зашифр\w*|шифров\w*|расшифр\w*|электронн\w*\s+подпис\w*|encrypt\w*|decrypt\w*)\b"
+)
+_DESKTOP_ATTACHMENT = re.compile(
+    r"\b(?:скачанн\w*\s+(?:файл\w*|вложени\w*)|загруженн\w*\s+(?:файл\w*|вложени\w*)"
+    r"|вложени\w*\s+(?:уже\s+)?скачан\w*|на\s+(?:рабоч\w*\s+)?(?:пк|компьютер\w*)"
+    r"|из\s+браузер\w*)\b"
+)
+_MAIL_CHANNEL = re.compile(
+    r"\b(?:почт(?:а|е|у|ой|ы)|почтов\w*\s+(?:шлюз\w*|вложени\w*)|входящ\w*\s+письм\w*|email|e-mail|smtp)\b"
+)
+_MAIL_SYSTEM_TOKEN = (
+    r"(?:(?:microsoft\s+)?exchange(?:\s+(?:server(?:\s+20[0-9]{2})?|20[0-9]{2}|online))?"
+    r"|mdaemon(?:\s+messaging\s+server)?|microsoft\s+365|postfix|zimbra|gmail|яндекс\s+360)"
+)
+_MAIL_SYSTEM = re.compile(rf"\b{_MAIL_SYSTEM_TOKEN}\b")
+_MAIL_SYSTEM_NAMES = {
+    "mdaemon": "MDaemon", "mdaemon messaging server": "MDaemon Messaging Server", "microsoft 365": "Microsoft 365",
+    "postfix": "Postfix", "zimbra": "Zimbra", "gmail": "Gmail", "яндекс 360": "Яндекс 360",
+}
+_GATEWAY = r"(?:до\s+доставки|(?:на|для)\s+(?:(?:почтов\w*|smtp)\s+)?шлюз\w*)"
+_GATEWAY_STAGE = re.compile(rf"\b{_GATEWAY}\b")
+_MAILBOX_TOKEN = r"[1-9][0-9]{0,5}\s+(?:почтов\w*\s+)?(?:ящик\w*|mailbox(?:es)?)"
+_MAILBOX_COUNT = re.compile(rf"\b{_MAILBOX_TOKEN}\b")
+_MAILBOX_NONEXACT = re.compile(r"\b(?:до|от|около|примерно|более|менее)\s+$|[0-9]\s*[-–—]\s*$")
+_SYSTEM_DETAIL = re.compile(
+    rf"(?:(?:для|используем|у\s+нас(?:\s+используется)?|почтовая\s+система|сервер)\s+)?{_MAIL_SYSTEM_TOKEN}"
+    rf"(?:\s+(?:на|под)(?:\s+ос)?\s+{PLATFORM.pattern})?"
+)
+_MAILBOX_DETAIL = re.compile(rf"(?:(?:для|всего|у\s+нас)\s+)?{_MAILBOX_TOKEN}")
+_GATEWAY_DETAIL = re.compile(
+    rf"(?:(?:проверять|проверка|блокировать)\s+)?(?:входящие\s+вложения\s+)?{_GATEWAY}(?:\s+{_GATEWAY})?"
+)
+_CHANNEL_DETAIL = re.compile(r"(?:это\s+)?(?:входящая\s+почта|электронная\s+почта|входящие\s+письма|вложения\s+во\s+входящей\s+почте)")
 
 
 def _text(value) -> str:
     return " ".join(value.casefold().replace("ё", "е").split()) if isinstance(value, str) else ""
+
+
+def _mail_system_name(text: str) -> str | None:
+    systems = set()
+    for match in _MAIL_SYSTEM.finditer(text):
+        if _DENIED_MAIL.search(text, 0, match.start()):
+            continue
+        name = match[0]
+        if "exchange" in name:
+            suffix = name.split("exchange", 1)[1].strip().removeprefix("server ")
+            systems.add("Microsoft Exchange" + (f" {suffix.title()}" if suffix else ""))
+        else:
+            systems.add(_MAIL_SYSTEM_NAMES[name])
+    return next(iter(systems)) if len(systems) == 1 else None
+
+
+def mail_attachment_reply(text: str) -> tuple[str, Literal["clarify", "unknown"]] | None:
+    """Ask only for missing attachment-filtering scope, or report unconfirmed fit."""
+    text = _text(text)
+    risk = _ATTACHMENT_RISK.search(text)
+    checks = list(_ATTACHMENT_CHECK.finditer(text))
+    if not _ATTACHMENT.search(text) or not (risk or checks) or _ENCRYPTION.search(text):
+        return None
+    if checks and all(_DENIED_CHECK.search(text, 0, check.start()) for check in checks):
+        return None
+    gateway = _GATEWAY_STAGE.search(text)
+    if _DESKTOP_ATTACHMENT.search(text) and not gateway:
+        return None
+    mail = [match for pattern in (MAIL_SERVER, _MAIL_CHANNEL, _MAIL_SYSTEM) for match in pattern.finditer(text)]
+    if mail and all(_DENIED_MAIL.search(text, 0, match.start()) for match in mail):
+        return None
+    if not mail:
+        if risk and _BEFORE_OPEN.search(text):
+            return "Это проверка вложений во входящей почте или проверка скачанных файлов на ПК?", "clarify"
+        return None
+    system = _mail_system_name(text)
+    intro = f"Почтовая система — {system}. " if system else ""
+    counts = list(_MAILBOX_COUNT.finditer(text))
+    exact_count = len(counts) == 1 and not _MAILBOX_NONEXACT.search(text, 0, counts[0].start())
+    questions = []
+    if not system:
+        questions.append("Какая почтовая система используется?")
+    if not gateway:
+        questions.append("Проверять вложения на шлюзе до доставки или при открытии на ПК?")
+    if not exact_count:
+        questions.append("Сколько почтовых ящиков нужно защищать?")
+    if questions:
+        return intro + " ".join(questions), "clarify"
+    return (intro + "Для этих условий в каталоге пока не подтверждён вариант с проверкой опасных входящих вложений.",
+            "unknown")
+
+
+def mail_attachment_desktop_detail(text: str) -> bool:
+    return re.fullmatch(
+        r"(?:проверка\s+)?скачанн(?:ые|ых)\s+(?:файл(?:ы|ов)|вложени(?:я|й))(?:\s+на\s+(?:пк|компьютере))?",
+        _text(text).rstrip(" .!?"),
+    ) is not None
+
+
+def mail_attachment_detail(text: str) -> bool:
+    """Accept a short mail-system, gateway, channel or mailbox-count refinement."""
+    text = re.sub(r"^да\s*[,.;:]\s*", "", _text(text)).strip(" .!?;")
+    clauses = [clause.strip(" .!?") for clause in re.split(r"\s*[,;]\s*|\.\s+", text)]
+    return all(any(pattern.fullmatch(clause) for pattern in (
+        _SYSTEM_DETAIL, _MAILBOX_DETAIL, _GATEWAY_DETAIL, _CHANNEL_DETAIL,
+    )) for clause in clauses)
 
 
 def self_hosted_request(text: str) -> bool:
