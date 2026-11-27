@@ -32,6 +32,23 @@ type Offer = {
   version?: string | null;
 };
 
+const PENDING_KEY = 'softline.journal.pendingRequest';
+const PENDING_TTL_MS = 150000;
+type PendingRecord = { session: string; id: string; message: string; at: number };
+function writePending(value: PendingRecord) {
+  try { sessionStorage.setItem(PENDING_KEY, JSON.stringify(value)); } catch { /* хранилище недоступно */ }
+}
+function clearPending() {
+  try { sessionStorage.removeItem(PENDING_KEY); } catch { /* хранилище недоступно */ }
+}
+function readPending(): PendingRecord | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(PENDING_KEY) ?? 'null') as PendingRecord | null;
+    return value && isSessionUuid(value.session) && isSessionUuid(value.id) && typeof value.message === 'string'
+      && Number.isFinite(value.at) && Date.now() - value.at < PENDING_TTL_MS ? value : null;
+  } catch { return null; }
+}
+
 type Source = {
   kind?: 'knowledge';
   offer_id?: string | null;
@@ -379,6 +396,7 @@ export function SoftlineChat() {
           setError('Выбранный диалог больше недоступен.');
           return;
         }
+        if (!switching && readPending()?.session === saved) return;  // ответ ещё не сохранён: сессию не теряем
         sessionId.current = undefined;
         clearStoredSessionId();
         return;
@@ -421,8 +439,25 @@ export function SoftlineChat() {
   useEffect(() => {
     if (!journalEnabled || inFlight.current || epoch.current !== 0) return;
     const saved = readStoredSessionId();
-    if (saved) void restoreSession(saved, false);
+    if (saved) void restoreSession(saved, false).then(() => resumePending(saved));
   }, [journalEnabled, sessionMemoryEnabled, sessionContinuationEnabled]);
+
+  async function resumePending(saved: string) {
+    const pending = readPending();
+    if (!pending || pending.session !== saved || sessionId.current !== saved || inFlight.current) return;
+    const token = epoch.current;
+    try {
+      const events = await api<JournalEvent[]>(`/api/softline/journal/sessions/${saved}`, undefined, 4000);
+      if (token !== epoch.current || sessionId.current !== saved) return;
+      if (Array.isArray(events) && events.some(event => event?.request_id === pending.id)) {
+        clearPending();            // ответ уже сохранён и показан восстановлением журнала
+        return;
+      }
+    } catch { /* журнал недоступен: наблюдение всё равно запускаем */ }
+    if (token !== epoch.current || sessionId.current !== saved) return;
+    pendingRequest.current = { id: pending.id, message: pending.message };
+    watchLateAnswer(pending.id, saved, pending.message, token);
+  }
 
   useEffect(() => {
     if (!journalEnabled || restoring) return;
@@ -573,6 +608,7 @@ export function SoftlineChat() {
       if (!result || typeof result.answer !== 'string' || !Array.isArray(result.offers)) {
         throw new ApiError(0, 'Не удалось прочитать ответ. Повторите отправку.');
       }
+      clearPending();
       setTurns(previous => [...previous, { message, response: result }]);
       if (result.journal?.status === 'saved') setHistoryVersion(value => value + 1);
       setState(result.state);
@@ -601,6 +637,7 @@ export function SoftlineChat() {
         && pendingRequest.current?.id && isSessionUuid(sessionId.current)) {
         // Сервер мог сохранить ответ после обрыва: ждём его в журнале с тем же request_id.
         setError('');
+        writePending({ session: sessionId.current, id: pendingRequest.current.id, message, at: Date.now() });
         watchLateAnswer(pendingRequest.current.id, sessionId.current, message, token);
         return;
       }
@@ -630,6 +667,7 @@ export function SoftlineChat() {
     const tick = async () => {
       if (!alive()) return stop();
       if (Date.now() > deadline) {
+        clearPending();
         return stop('Ответ пока не получен. Повторите отправку: тот же запрос не будет продублирован.');
       }
       if (document.visibilityState === 'visible' && !inFlight.current) {
@@ -661,13 +699,14 @@ export function SoftlineChat() {
               if (restored) setTurns(previous => [...previous, { ...restored, restored: true }]);
             }
             pendingRequest.current = undefined;
+            clearPending();
             setDraft('');
             setError('');
             setHistoryVersion(value => value + 1);
             return stop();
           }
         } catch (reason) {
-          if (reason instanceof ApiError && [401, 404, 409].includes(reason.status)) return stop();
+          if (reason instanceof ApiError && [401, 404, 409].includes(reason.status)) { clearPending(); return stop(); }
         }
       }
       window.setTimeout(() => void tick(), 4000);
@@ -686,6 +725,7 @@ export function SoftlineChat() {
     inFlight.current = false;
     sessionId.current = undefined;
     pendingRequest.current = undefined;
+    clearPending();
     clearStoredSessionId();
     setMemory(null);
     setTurns([]);
