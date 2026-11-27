@@ -78,7 +78,14 @@ export function AssessmentPanel({ assessment, sources, onClarify }: {
     </div>}
     {contradicted.length > 0 && <div>
       <h4>Противоречит условию</h4>
-      <ul>{contradicted.map(c => row(c, <>: источник указывает другое значение</>))}</ul>
+      <ul className="sl-assessment-conflict">{contradicted.map(c => {
+        const found = evidence(c, sources);
+        const href = safeUrl(found?.url);
+        return row(c, <>
+          {found?.value ? <>: в источнике указано {found.value}</> : <>: источник указывает другое значение</>}
+          {href && <> · <a href={href} target="_blank" rel="noreferrer">источник</a></>}
+        </>);
+      })}</ul>
     </div>}
     {unknown.length > 0 && <div>
       <h4>Не подтверждено</h4>

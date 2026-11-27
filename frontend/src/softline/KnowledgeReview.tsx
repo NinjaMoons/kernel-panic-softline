@@ -128,6 +128,12 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
     try {
       // Правка формулировки уходит только при публикации автоматически предложенного черновика.
       const edited = questions[entry.revision]?.trim();
+      if (action === 'publish' && entry.memory_candidate && edited !== undefined && edited !== entry.record.title
+        && (edited.length < 4 || edited.length > 200)) {
+        // Предел сервера (feedback.py): 4–200 символов. Правка остаётся на экране, запрос не отправляется.
+        setError('Формулировка вопроса должна быть от 4 до 200 символов.');
+        return;
+      }
       const question = action === 'publish' && entry.memory_candidate && edited && edited !== entry.record.title
         ? edited : undefined;
       await api(prefix + '/entries/' + entry.revision, {
@@ -180,7 +186,7 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
           draft: 'Черновик', published: 'Опубликован', rejected: 'Отклонён', superseded: 'Снят',
         }[entry.status]}</p>
       {entry.memory_candidate && entry.status === 'draft' && <label>Формулировка вопроса
-        <input type="text" maxLength={300} disabled={decisionsLocked}
+        <input type="text" maxLength={200} disabled={decisionsLocked}
           value={questions[entry.revision] ?? entry.record.title}
           onChange={event => setQuestions(previous => ({ ...previous, [entry.revision]: event.target.value }))} />
       </label>}

@@ -322,3 +322,6 @@
 .sl-assessment ul { margin: 0; padding-left: 18px; }
 .sl-assessment-verdict { margin: 0; font-weight: 600; }
 .sl-assessment button { margin-top: 8px; max-width: 100%; white-space: normal; }
+
+.sl-assessment-conflict { color: #b42318; }
+.sl-assessment-conflict a { color: inherit; }
