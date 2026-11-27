@@ -13,7 +13,9 @@ from . import backup_scope, discovery_goals, file_history, license_devices, phot
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
-from .catalog_comparison import ComparisonRequest, compare_catalog_facts, comparison_positions
+from .catalog_comparison import (
+    ComparisonChoice, ComparisonRequest, compare_catalog_facts, comparison_choice, comparison_positions,
+)
 from .knowledge import store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
 from .purpose import discover_purpose, purpose_conflict
@@ -413,6 +415,13 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     selected = _short(raw.get("selected_offer_id"), 128)
     if selected and selected in result["candidate_ids"]:
         result["selected_offer_id"] = selected
+    compared = raw.get("compared_offers")
+    if result["clarification"] == "catalog_compare" and isinstance(compared, Mapping):
+        pair = compared.get("offer_ids")
+        revision = _short(compared.get("revision"), 128)
+        if (revision and isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
+                and all(isinstance(ref, str) and result["candidate_ids"].count(ref) == 1 for ref in pair)):
+            result["compared_offers"] = {"offer_ids": pair.copy(), "revision": revision}
     if pending := discovery_goals.retained(raw.get("deferred_goals")):
         result["deferred_goals"] = pending
     if raw.get("mail_expiry") in ("active", "expired"):
@@ -444,45 +453,88 @@ def _result(
     return result
 
 
+def _comparison_pair(catalog: SearchCatalog, offer_ids: list[str]) -> tuple[list[Offer], list[dict]] | None:
+    if offer_ids[0] == offer_ids[1]:
+        return None
+    rows = []
+    sources = []
+    for offer_id in offer_ids:
+        row = catalog.get(offer_id)
+        if row is None or row.get("offer_id") != offer_id:
+            return None
+        url = _source_url(row.get("url"))
+        revision = row.get("source_revision") or row.get("revision")
+        if not url or not _plain(row.get("name"), 320) or not isinstance(revision, str) or not revision.strip():
+            return None
+        rows.append(row)
+        sources.append({"offer_id": offer_id, "url": url, "revision": revision})
+    return (rows, sources) if sources[0]["revision"] == sources[1]["revision"] else None
+
+
 def _compare_candidates(catalog: SearchCatalog, state: dict[str, Any], request: ComparisonRequest) -> dict[str, Any]:
     state.update(clarification="catalog_compare", selected_offer_id=None)
+    state.pop("compared_offers", None)
     if request.price_requested:
         return _result("Для сравнения цен уточните срок и единицу лицензирования. Цену можно посмотреть в карточке каждой позиции.",
                        state, "C", "clarify")
     if request.positions is None:
         return _result("Укажите номера двух разных позиций из текущей подборки. Можно сравнить тип лицензии, редакцию, версию, срок, ОС и наличие.",
                        state, "C", "clarify")
-    rows = []
-    sources = []
-    for position in request.positions:
-        offer_id = state["candidate_ids"][position - 1]
-        row = catalog.get(offer_id)
-        if row is None or row.get("offer_id") != offer_id:
-            break
-        view = _view(row)
-        revision = row.get("source_revision") or row.get("revision")
-        if not view["url"] or not view["name"] or not isinstance(revision, str) or not revision.strip():
-            break
-        rows.append(view)
-        sources.append({"offer_id": offer_id, "url": view["url"], "revision": revision})
-    if (len(rows) != 2 or sources[0]["offer_id"] == sources[1]["offer_id"]
-            or sources[0]["revision"] != sources[1]["revision"]):
+    offer_ids = [state["candidate_ids"][position - 1] for position in request.positions]
+    pair = _comparison_pair(catalog, offer_ids) if all(state["candidate_ids"].count(ref) == 1 for ref in offer_ids) else None
+    if pair is None:
         return _result("Не удалось подтвердить обе позиции в одной версии каталога. Обновите подборку и повторите сравнение.",
                        state, "C", "unknown")
-
-    facts = compare_catalog_facts(*rows, labels=request.labels)
+    rows, sources = pair
+    facts = compare_catalog_facts(*(_view(row) for row in rows), labels=request.labels)
     fields = [
         {"label": fact.label, "left": fact.left, "right": fact.right}
         for fact in facts if request.labels or fact.left is not None or fact.right is not None
     ]
-    options = [{"position": position, "name": row["name"]} for position, row in zip(request.positions, rows)]
+    options = [{"position": position, "name": _plain(row["name"], 320)} for position, row in zip(request.positions, rows)]
     has_facts = any(field["left"] is not None or field["right"] is not None for field in fields)
     title = "Сравнение по данным каталога." if has_facts else "Для этих позиций запрошенные сведения в каталоге не подтверждены."
     lines = [title, *(f"{option['position']}. {option['name']}" for option in options)]
     lines.extend(f"{field['label']}: {field['left'] or 'не подтверждено'} / {field['right'] or 'не подтверждено'}."
                  for field in fields)
     result = _result("\n".join(lines), state, "C", "answered" if has_facts else "unknown")
+    state["compared_offers"] = {"offer_ids": offer_ids, "revision": sources[0]["revision"]}
     result.update(sources=sources, comparison={"options": options, "fields": fields})
+    return result
+
+
+def _answer_comparison_choice(catalog: SearchCatalog, state: dict[str, Any], choice: ComparisonChoice) -> dict[str, Any]:
+    state.update(clarification="catalog_compare", selected_offer_id=None)
+    compared = state.get("compared_offers")
+    if not compared:
+        return _result("Сначала сравните две позиции из текущей подборки.", state, "C", "clarify")
+    if choice.criterion in {"ambiguous", "unsupported"}:
+        return _result("Какое условие проверить для этих двух вариантов? Укажите конкретную ОС. "
+                       "Для продления можно спросить о просроченной подписке.", state, "C", "clarify")
+    pair = _comparison_pair(catalog, compared["offer_ids"])
+    if pair is None or pair[1][0]["revision"] != compared["revision"]:
+        state.pop("compared_offers", None)
+        state["candidate_ids"] = []
+        return _result("Подборка относится к прежней версии каталога. Обновите её перед проверкой условий.",
+                       state, "C", "unknown")
+    rows, sources = pair
+    positions = [state["candidate_ids"].index(row["offer_id"]) + 1 for row in rows]
+    if choice.criterion == "platform" and choice.target:
+        label = f"ОС {choice.target}"
+        matches = [_documented_catalog_platform(row, choice.target) for row in rows]
+    else:
+        label = "продление просроченной подписки"
+        matches = [renewal_expiry(row).kind == "expired" for row in rows]
+    confirmed = [position for position, matches_condition in zip(positions, matches) if matches_condition]
+    if len(confirmed) == 2:
+        answer = f"В каталоге условие «{label}» подтверждено для вариантов {positions[0]} и {positions[1]}."
+    elif confirmed:
+        other = positions[1] if matches[0] else positions[0]
+        answer = f"В каталоге условие «{label}» подтверждено у варианта {confirmed[0]}. Для варианта {other} условие не подтверждено."
+    else:
+        answer = f"В каталоге недостаточно сведений об условии «{label}» для обеих позиций."
+    result = _result(answer, state, "C", "answered" if confirmed else "unknown")
+    result["sources"] = sources
     return result
 
 
@@ -1708,8 +1760,12 @@ def _consult_single(
     text = _clean(_short(message, 2400))
     if not text:
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
-    if not product_hint and not discovery_hint and (comparison := comparison_positions(text, len(current["candidate_ids"]))):
-        return _compare_candidates(catalog, current, comparison)
+    if not product_hint and not discovery_hint:
+        if comparison := comparison_positions(text, len(current["candidate_ids"])):
+            return _compare_candidates(catalog, current, comparison)
+        if choice := comparison_choice(text):
+            return _answer_comparison_choice(catalog, current, choice)
+    current.pop("compared_offers", None)
     if _unclear_item(text):
         return _result("Уточните один нужный артикул. Пока не выбираю позицию.", _state(None), "A", "unknown")
     if unresolved_price_cap(text):

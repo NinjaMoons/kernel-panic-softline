@@ -50,6 +50,7 @@ def _continuation_state(raw):
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
+    state.pop("compared_offers", None)
     return state
 
 

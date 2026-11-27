@@ -4,9 +4,10 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from html import unescape
+from typing import Literal
 
 from .candidate_reference import ordinal_reference
-from .references import SKU_REFERENCE
+from .references import PLATFORM, SKU_REFERENCE
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +22,12 @@ class ComparisonFact:
     label: str
     left: str | None
     right: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ComparisonChoice:
+    criterion: Literal["platform", "expired", "ambiguous", "unsupported"]
+    target: str | None = None
 
 
 _INTENT = re.compile(
@@ -44,6 +51,24 @@ _TWO_DEFAULT = re.compile(
 _PAIR = re.compile(
     rf"(?:{_NOUN}\s*)?(?P<left>{_REFERENCE})(?:\s+{_NOUN})?\s+(?:и|со?|от)\s+"
     rf"(?:{_NOUN}\s*)?(?P<right>{_REFERENCE})(?:\s+{_NOUN})?"
+)
+_PAIR_CHOICE = re.compile(
+    r"^(?:(?:пожалуйста|подскажите|скажите),?\s+)?"
+    r"(?:какой|какая|какое|который|которая|которое|что)(?:\s+лучше)?\s+из\s+"
+    r"(?:(?:(?:этих(?:\s+двух)?|двух|сравниваемых)\s+)?(?:вариантов|позиций|предложений|карточек)|этих\s+двух)"
+    r"(?:\s+(?P<criterion>.+))?$"
+)
+_CHOICE_UNSPECIFIED = re.compile(
+    r"(?:лучше(?:\s+(?:выбрать|подходит))?|подходит|подойдет|выбрать|взять|предпочтительнее|рекомендуете)"
+    r"(?:\s+(?:для\s+меня|мне))?"
+)
+_CHOICE_PLATFORM = re.compile(
+    r"(?:(?:лучше(?:\s+подходит)?|подходит|подойдет|работает|выбрать)\s+)?"
+    r"(?:(?:для|на|под)(?:\s+ос)?|совместим(?:а|о)?\s+с|поддерживает)\s+(?P<target>.+)"
+)
+_CHOICE_EXPIRED = re.compile(
+    r"(?:(?:лучше(?:\s+подходит)?|подходит|подойдет|выбрать)\s+)?"
+    r"(?:для\s+(?:продления\s+)?просроченной\s+подписки|чтобы\s+продлить\s+просроченную\s+подписку)"
 )
 _PRICE = re.compile(
     r"[₽€$¥]|\b(?:rub|rur|usd|eur|cny|руб(?:л\w*)?|доллар\w*|евро|"
@@ -127,6 +152,24 @@ def comparison_positions(text: str, candidate_count: int) -> ComparisonRequest |
     if left is None or right is None or left == right or max(left, right) > candidate_count:
         return ComparisonRequest(None)
     return ComparisonRequest((left, right), labels)
+
+
+def comparison_choice(message: str) -> ComparisonChoice | None:
+    """Parse a relative choice without ranking products or assuming their applicability."""
+    text = _fold(message).strip(" .!?")
+    choice = _PAIR_CHOICE.fullmatch(text)
+    if not choice:
+        return None
+    criterion = choice["criterion"] or ""
+    if not criterion or _CHOICE_UNSPECIFIED.fullmatch(criterion):
+        return ComparisonChoice("ambiguous")
+    if SKU_REFERENCE.search(text) or _NEGATION.search(criterion):
+        return ComparisonChoice("unsupported")
+    if _CHOICE_EXPIRED.fullmatch(criterion):
+        return ComparisonChoice("expired")
+    if (platform := _CHOICE_PLATFORM.fullmatch(criterion)) and PLATFORM.fullmatch(platform["target"]):
+        return ComparisonChoice("platform", platform["target"])
+    return ComparisonChoice("unsupported")
 
 
 def _display(value: object) -> str | None:
