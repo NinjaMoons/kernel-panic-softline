@@ -140,10 +140,6 @@ function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot | RequestRecord })
 
 const QUANTITY_HINT = 'Укажите целое количество от 1 до 10 000.';
 
-function quoteContextKey(selected: string | undefined, history: string[]) {
-  return JSON.stringify([selected ?? null, history.slice(-8)]);
-}
-
 function committedQuantity(text: string) {
   if (!/^(?:[1-9]\d{0,3}|10000)$/.test(text)) return null;
   return Number(text);
@@ -153,16 +149,22 @@ function quantityFieldId(offerId: string) {
   return `quote-qty-${offerId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
 }
 
-export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 0, onReceipt }: {
+export function QuoteActions({ offer, calculation, history = [], enabled = true, linkEpoch = 0, onReceipt }: {
   offer?: OfferRef | null;
+  calculation?: { status?: string; lines?: { offer_id?: string; quantity?: number }[] };
   history?: string[];
   enabled?: boolean;
   linkEpoch?: number;
   onReceipt?: (id: string) => void;
 }) {
   const selected = offer?.offer_id;
-  const contextKey = quoteContextKey(selected, history);
+  const line = calculation?.status === 'draft_ready' && Array.isArray(calculation.lines)
+    && calculation.lines.length === 1 ? calculation.lines[0] : undefined;
+  const calculated = selected && line?.offer_id === selected && typeof line.quantity === 'number'
+    && Number.isSafeInteger(line.quantity) && line.quantity >= 1 && line.quantity <= 10000 ? line.quantity : undefined;
+  const contextKey = JSON.stringify([selected ?? null, history.slice(-8), calculated ?? null]);
   const requestSerial = useRef(0);
+  const appliedCalculation = useRef<typeof calculation>();
   const activePreview = useRef(0);
   const confirming = useRef(false);
   const [available, setAvailable] = useState(false);
@@ -189,6 +191,13 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
   const quantityBlocked = cart.some(quantityInvalid);
 
   useLayoutEffect(() => {
+    if (!selected || calculated === undefined || calculation === appliedCalculation.current) return;
+    appliedCalculation.current = calculation;
+    setCart(current => current.map(item => item.offer_id === selected ? { ...item, quantity: calculated } : item));
+    forgetQuantity(selected);
+  }, [selected, calculated, calculation]);
+
+  useLayoutEffect(() => {
     activePreview.current = 0;
     setPending(undefined);
     setError('');
@@ -203,6 +212,8 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
     setPreviewing(false);
     activePreview.current = 0;
     confirming.current = false;
+    setCart([]);
+    setQuantityDrafts({});
   }, [linkEpoch]);
 
   useEffect(() => {
@@ -291,7 +302,7 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
   async function prepare() {
     if (busy || activePreview.current || confirming.current || quantityBlocked) return;
     const visibleItems = offer && !cart.some(item => item.offer_id === offer.offer_id)
-      ? [...cart, { ...offer, quantity: 1 }]
+      ? [...cart, { ...offer, quantity: calculated ?? 1 }]
       : cart;
     if (!visibleItems.length) return;
     const ready = visibleItems.map(item => {
@@ -364,6 +375,8 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
   const selectedInCart = cart.some(item => item.offer_id === selected);
   const simpleMissingPrice = offer && !cart.length && !(Number(offer.price) > 0);
   return <section aria-label="Черновик и уточнение цены" className="sl-selection">
+    {offer && calculated !== undefined && !selectedInCart && !pending && !record &&
+      <p>Количество для предпросмотра — {calculated}.</p>}
     {cart.length > 0 && <details>
       <summary>Позиции черновика ({cart.length})</summary>
       <ul>{cart.map(item => {
@@ -383,7 +396,7 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
     </details>}
     <div className="sl-offer-actions">
       {offer && cart.length < 12 && !selectedInCart && <button type="button" className="secondary"
-        disabled={busy} onClick={() => updateCart([...cart, { ...offer, quantity: 1 }])}>Добавить к подбору</button>}
+        disabled={busy} onClick={() => updateCart([...cart, { ...offer, quantity: calculated ?? 1 }])}>Добавить к подбору</button>}
       {!pending && !attempt && !record && canPreview && <button type="button" disabled={busy || quantityBlocked || (cart.length >= 12 && !!offer && !selectedInCart)}
         onClick={() => void prepare()}>{simpleMissingPrice ? 'Уточнить цену' : 'Предпросмотр КП'}</button>}
     </div>

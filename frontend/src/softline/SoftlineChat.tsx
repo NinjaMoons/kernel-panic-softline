@@ -54,6 +54,7 @@ type Consultation = {
   comparison?: CatalogComparison;
   sources?: (Source & EvidenceSource)[];
   assessment?: Assessment;
+  quote_calculation?: { status?: string; lines?: { offer_id?: string; quantity?: number }[] };
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
   journal?: { status: 'saved' | 'unavailable' };
@@ -918,7 +919,9 @@ export function SoftlineChat() {
         </div>
       </form>
       {showQuote && <Suspense fallback={null}>
-        <QuoteActions offer={selection} history={turns.filter(turn => !turn.restored && !turn.manager && turn.message).map(turn => turn.message).slice(-8)}
+        <QuoteActions offer={selection}
+          calculation={!latestTurn?.restored && !latestTurn?.manager ? latestTurn?.response.quote_calculation : undefined}
+          history={turns.filter(turn => !turn.restored && !turn.manager && turn.message).map(turn => turn.message).slice(-8)}
           enabled linkEpoch={quoteLinkEpoch} onReceipt={setQuoteReceiptId} />
       </Suspense>}
     </section>
