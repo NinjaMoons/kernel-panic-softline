@@ -67,6 +67,33 @@ def patch_requirements(message, previous) -> dict:
     return _export(state)
 
 
+def amendment_selection(message, previous, needs):
+    """Bind a standalone change of constraints only to one owner-confirmed previous item."""
+    if not isinstance(previous, Mapping):
+        return None
+    state = previous.get("state") or {}
+    if not isinstance(state, Mapping):
+        return None
+    selected = state.get("selected_offer_id")
+    old = previous.get("agent_requirements") or {}
+    if (not isinstance(selected, str) or state.get("candidate_ids") != [selected]
+            or not isinstance(old, Mapping) or not old or old == needs or not needs):
+        return None
+    # Consume only typed conditions and connective words. A product, new goal, question
+    # about a feature, or arbitrary trailing text makes this a new unbound request.
+    rest = _fold(message)
+    if not any(rule.search(rest) for rule in (_COUNT_CORRECTION, _COUNT, _TERM, _OS_ANY, _OS_WORD)):
+        return None
+    for condition in (_COUNT_CORRECTION, _COUNT, _TERM, _OS_ANY):
+        rest = condition.sub(" ", rest)
+    rest = re.sub(r"\bwindows\s+(?:server(?:\s+20\d\d)?|10|11)\b", " ", rest)
+    rest = _OS_WORD.sub(" ", rest)
+    rest = re.sub(r"\b(?:точнее|уточняю|поправка|исправление|теперь|всё-таки|все-таки|"
+                  r"нужно|нужна|нужен|нужны|надо|у\s+нас|платформа|платформу|ос|"
+                  r"операционная\s+система|на|под|для|не|а|и|вместо)\b", " ", rest)
+    return selected if not rest.strip(" \t\n,.!—–:") else None
+
+
 def _fold(message) -> str:
     if not isinstance(message, str):
         return ""

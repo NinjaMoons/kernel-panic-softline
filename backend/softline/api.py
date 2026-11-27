@@ -196,6 +196,8 @@ def contest_profile(root: Path):
         from .feedback import FeedbackKnowledge, feedback_router
         knowledge_path = Path(os.getenv("IK5_SOFTLINE_KNOWLEDGE_DB") or root / "data" / "softline" / "knowledge.sqlite3")
         knowledge = FeedbackKnowledge(knowledge_path)
+        if agent is not None and hasattr(agent, "support_lookup"):
+            agent.support_lookup = knowledge.answer
         app.include_router(feedback_router(knowledge, journal, access))
 
     def resolve_snapshot():

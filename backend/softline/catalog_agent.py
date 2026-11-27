@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .agent_clarification import choose_clarification
-from .agent_requirements import patch_requirements
+from .agent_requirements import amendment_selection, patch_requirements
 from .consultation import FACT_QUESTION, _MAIL_SHORT_NEW, _license_request, _result, _state
 from .decision import declared_capability, requested_capability_pair
 from .enrichment_sources import _store_url
@@ -225,6 +225,41 @@ def _handoff_question_labels(conditions):
         if key in failed and label not in labels:
             labels.append(label)
     return labels
+
+
+def _amended_fit(evidence, sku, needs, assessments):
+    """Re-evaluate just the selected row; no previous facts or customer text supply evidence."""
+    ref = "catalog:" + sku
+    if not assessments.get(ref) or assessments[ref].get("status") != "checked":
+        if evidence.search("offer_id:" + sku, True).get("status") != "exact_found":
+            return None
+        if evidence.read(ref, "/name").get("status") != "verified":
+            return None
+    current = evidence.check(ref)
+    if current.get("status") != "checked":
+        return None
+    sources = evidence.condition_sources(ref, current)
+    labels = dict(_HANDOFF_QUESTIONS)
+    statuses = {"supported": "подтверждено", "contradicted": "не подходит", "unknown": "не подтверждено"}
+    values = {"new": "новая лицензия", "renewal": "продление", "unresolved": "нужно уточнить"}
+    lines = [f"Проверка обновлённых условий для {sku}:"]
+    for condition in current["conditions"]:
+        key = condition["key"]
+        target = needs.get(key)
+        line = f"{labels.get(key, key)} — {values.get(target, target)}: {statuses[condition['status']]}"
+        source = next((s for s in sources if s["locator"] == condition.get("field")), None)
+        if source:
+            line += f" (в карточке «{source['value']}»)"
+        lines.append(line + ".")
+    unknown = [labels.get(c["key"], c["key"]) for c in current["conditions"] if c["status"] == "unknown"]
+    if unknown:
+        lines.append("Передаю менеджеру условия, для которых в карточке недостаточно сведений.")
+    state = _state({"candidate_ids": [sku], "selected_offer_id": sku})
+    result = _result("\n".join(lines), state, "A", "unknown" if unknown else "answered")
+    result.update(assessment=current, sources=sources, agent_requirements=needs)
+    if unknown:
+        result.update(escalate=True, manager_offer_ids=[sku], manager_question=[{"offer_id": sku, "fields": unknown}])
+    return result
 
 
 def _accepted_handoff_source(row, checked_revision):
@@ -459,6 +494,15 @@ class CatalogAgent:
         previous_ids = ((previous or {}).get("state") or {}).get("candidate_ids", [])
         if selected_offer_id and selected_offer_id in previous_ids and selected_offer_id in self.policy.offer_ids:
             data["client_selected"] = selected_offer_id
+        amended = amendment_selection(message, previous, needs) if selected_offer_id is None else None
+        prompt = PROMPT
+        if amended and amended in self.policy.offer_ids:
+            data["amended_selection"] = amended
+            prompt += (" The customer revised the requirements for the previously selected SKU in amended_selection. "
+                       "Search that exact offer ID, read a relevant field and check it against all current requirements. "
+                       "Use fact for a checked result, including a contradiction. Never assume earlier evidence still holds.")
+        else:
+            amended = None
         inputs = [{"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
         assessments, drafts, seen = {}, {}, set()
         handoff = False
@@ -470,7 +514,7 @@ class CatalogAgent:
                 if not self._approved(message, catalog.manifest()["revision"]):
                     trace["model_status"] = "outbound_blocked"
                     break
-                body = self.provider.build_request(PROMPT, inputs, TOOLS, text_format=FORMAT)
+                body = self.provider.build_request(prompt, inputs, TOOLS, text_format=FORMAT)
                 attempt = None if local else self.budget.reserve(
                     body, max_output_tokens=self.provider.max_output_tokens, rates=self.rates,
                     provider=self.provider_name, model=getattr(self.provider, "model", None),
@@ -518,6 +562,28 @@ class CatalogAgent:
                     break
                 if not turn.calls:
                     answer = Final.model_validate_json(turn.text)
+                    if amended:
+                        ref = "catalog:" + amended
+                        native = (answer.ref == ref and answer.action in {"fact", "recommend"}
+                                  and assessments.get(ref, {}).get("status") == "checked"
+                                  and evidence.verified(ref, answer.field, answer.value)
+                                  and (answer.action == "fact" or assessments[ref]["verdict"] == "supported"))
+                        result = _amended_fit(evidence, amended, needs, assessments)
+                        if result is None:
+                            result = _result("Не удалось проверить выбранную позицию в актуальном каталоге. "
+                                             "Передаю вопрос менеджеру.", _state(None), "A", "unknown")
+                            result.update(escalate=True, agent_requirements=needs)
+                            native = False
+                        elif not native:
+                            trace["server_checked"] = True
+                            if safe := _tool_observation("check", "server_check", result["assessment"]):
+                                trace["tool_observations"].append(safe)
+                        if native:
+                            trace.update(model_status="ok", mode="open_weight_agent" if local else "api_agent",
+                                         model_applied=True)
+                        else:
+                            trace["model_status"] = "unverified_plan"
+                        return result, trace
                     if answer.action == "handoff" and handoff and needs and len(evidence.rows) == len(assessments) == 1:
                         ref, previous_check = next(iter(assessments.items()))
                         row = evidence.rows.get(ref)
