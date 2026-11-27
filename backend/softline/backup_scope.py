@@ -32,6 +32,10 @@ _COPY_DENIED = re.compile(
 _CLOUD_REQUEST = re.compile(
     r"\b(?:облачн\w*\s+(?:резервн\w*\s+копирован\w*|б[эе]кап\w*)|в\s+облак\w*)\b"
 )
+_CLOUD_PURCHASE = re.compile(
+    r"^(?:теперь\s+)?(?:подбер(?:ите|и)|подобрать|нужн(?:о|а))\s+"
+    r"облачн\w*\s+(?:резервн\w*\s+копирован\w*|б[эе]кап\w*)\b"
+)
 _WORKSTATION = re.compile(r"\b(?:1|один|одного|одном)\s+(?:пк|компьютер\w*|рабоч\w*\s+мест\w*)\b")
 _OTHER_SCOPE = re.compile(
     r"\b(?:сервер\w*|vm|вм|виртуальн\w*|nas|linux|macos|без\s+интернет\w*|офлайн|offline"
@@ -69,6 +73,10 @@ def confirmed_free(row: Mapping) -> bool:
 
 def cloud_requested(text: str) -> bool:
     return _CLOUD_REQUEST.search(text) is not None and not excludes_cloud(text)
+
+
+def starts_cloud_backup(text: str) -> bool:
+    return _CLOUD_PURCHASE.match(text) is not None and not excludes_cloud(text)
 
 
 def _folder_copies(text: str) -> bool:

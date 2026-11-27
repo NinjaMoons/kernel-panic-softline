@@ -2027,6 +2027,8 @@ def _consult_single(
         if (question := desktop_guest_question(guest_request)) or guest_followup:
             state = _state({"path": "B", "clarification": "desktop_guest", "requirements": guest_request})
             return _result(question or "Уточните основную и гостевую ОС одной репликой.", state, "B", "clarify")
+        if current["clarification"] == "backup_local" and backup_scope.starts_cloud_backup(text):
+            return _discover(catalog, text, _state(None))
         if backup_scope.folder_recovery_request(text):
             same_backup = current["path"] == "B" and BACKUP.search(current["requirements"])
             return _discover(catalog, "резервное копирование. " + text, current if same_backup else _state(None))
