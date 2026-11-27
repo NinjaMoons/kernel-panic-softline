@@ -12,6 +12,13 @@ from backend.intent import fold
 _SEATS = re.compile(r"(\d{1,5})\s*(?:пользовател\w*|ящик\w*|мест\w*)")
 _FILES = re.compile(r"файл")
 _MAIL = re.compile(r"почт")
+_LABELS = {
+    "platform": "платформа",
+    "seats": "количество мест",
+    "license": "тип лицензии",
+    "mail": "почта",
+    "files": "файлы",
+}
 
 
 def conditions(message: str, state: dict | None = None) -> dict:
@@ -72,7 +79,8 @@ def explain_change(previous: dict, current: dict) -> dict:
         "verdict_before": previous.get("verdict"),
         "verdict_after": current.get("verdict"),
         "note": (
-            "Изменилось условие: " + ", ".join(changed) + ". Остальные сохранены. Прежний вывод нужно проверить заново."
+            "Изменилось условие: " + ", ".join(_LABELS.get(key, key) for key in changed)
+            + ". Остальные сохранены. Прежний вывод нужно проверить заново."
             if changed else "Условия не изменились."
         ),
     }
@@ -85,6 +93,9 @@ def apply_decision(result: dict, message: str, previous: dict | None) -> dict:
         change = explain_change(previous, decision)
         if change["changed"]:
             result["decision_change"] = change
+            answer = result.get("answer") if isinstance(result.get("answer"), str) else ""
+            if change["note"] not in answer:
+                result["answer"] = f"{answer}\n{change['note']}".strip()
     state = result.get("state")
     if isinstance(state, dict):
         state["decision"] = {"conditions": decision["conditions"], "verdict": decision["verdict"]}
