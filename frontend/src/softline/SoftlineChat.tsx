@@ -325,6 +325,7 @@ export function SoftlineChat() {
   const [lateWaiting, setLateWaiting] = useState(false);
   const lateWatch = useRef(0);
   const sessionId = useRef<string>();
+  useEffect(() => () => { lateWatch.current += 1; }, []);
   const pendingRequest = useRef<{ id?: string; message: string; offerId?: string }>();
   const epoch = useRef(0);
   const memoryRead = useRef<{ id: string; token: number }>();

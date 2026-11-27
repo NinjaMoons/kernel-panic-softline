@@ -8,13 +8,16 @@ export type EvidenceSource = {
   offer_id?: string | null; url?: string | null; revision?: string | null; locator?: string | null; value?: string | null;
 };
 
+// Контракт Astra: supported | contradicted | unknown; ранее ожидавшееся confirmed тоже принимается.
+const CONFIRMED = new Set(['supported', 'confirmed']);
 const LABELS: Record<string, string> = {
   platform: 'Операционная система', os: 'Операционная система', users: 'Число пользователей',
-  seats: 'Число пользователей', version: 'Версия', edition: 'Редакция', price: 'Цена', term: 'Срок действия',
+  seats: 'Число пользователей', other: 'Другое условие', version: 'Версия', edition: 'Редакция', price: 'Цена', term: 'Срок действия',
   license: 'Тип лицензии', deployment: 'Развёртывание',
 };
 const VERDICTS: Record<string, string> = {
-  suitable: 'Подходит по подтверждённым условиям', fits: 'Подходит по подтверждённым условиям',
+  supported: 'Подходит по подтверждённым условиям', feasible: 'Есть подходящие варианты, условия проверяются',
+  clarify: 'Нужно уточнение', suitable: 'Подходит по подтверждённым условиям', fits: 'Подходит по подтверждённым условиям',
   unconfirmed: 'Пригодность не подтверждена', unknown: 'Пригодность не подтверждена',
   unsuitable: 'Не подходит под заявленное условие', contradicted: 'Не подходит под заявленное условие',
 };
@@ -26,7 +29,8 @@ export function validAssessment(value: unknown): value is Assessment {
     && item!.conditions.every(c => c && typeof c.key === 'string' && c.key.length <= 60 && typeof c.status === 'string');
 }
 
-const label = (condition: AssessmentCondition) => condition.field?.trim() || LABELS[condition.key] || condition.key;
+const label = (condition: AssessmentCondition) => LABELS[condition.key]
+  || condition.field?.trim().replace(/^\/(?:attrs\/)?/, '') || condition.key;
 
 function safeUrl(value?: string | null) {
   try {
@@ -44,9 +48,9 @@ function evidence(condition: AssessmentCondition, sources: EvidenceSource[]) {
 export function AssessmentPanel({ assessment, sources, onClarify }: {
   assessment: Assessment; sources: EvidenceSource[]; onClarify: (message: string) => void;
 }) {
-  const confirmed = assessment.conditions.filter(c => c.status === 'confirmed');
+  const confirmed = assessment.conditions.filter(c => CONFIRMED.has(c.status));
   const contradicted = assessment.conditions.filter(c => c.status === 'contradicted');
-  const unknown = assessment.conditions.filter(c => c.status !== 'confirmed' && c.status !== 'contradicted');
+  const unknown = assessment.conditions.filter(c => !CONFIRMED.has(c.status) && c.status !== 'contradicted');
   const open = [...contradicted, ...unknown];
   const row = (condition: AssessmentCondition, extra?: ReactNode) => <li key={condition.key + (condition.field ?? '')}>
     <strong>{label(condition)}</strong>{extra}
