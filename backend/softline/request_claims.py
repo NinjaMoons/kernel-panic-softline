@@ -57,17 +57,32 @@ class TurnClaim:
 
 
 def _private_response(value):
-    if isinstance(value, dict):
-        return {key: _private_response(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_private_response(item) for item in value]
-    if isinstance(value, str):
-        # Consult was itself private. Keep source links that do not contain customer text.
-        from .journal import _source_url
-        if value.startswith(("https://", "http://")) and (url := _source_url(value)):
-            return url
-        return _redact(value, len(value))
-    return value
+    from .journal import _source_url, _sources
+
+    def scrub(item):
+        if isinstance(item, dict):
+            return {key: scrub(field) for key, field in item.items()}
+        if isinstance(item, list):
+            return [scrub(field) for field in item]
+        if isinstance(item, str):
+            if item.startswith(("https://", "http://")) and (url := _source_url(item)):
+                return url
+            return _redact(item, len(item))
+        return item
+
+    cleaned = scrub(value)
+    if not isinstance(value, dict):
+        return cleaned
+    cards = {(source["offer_id"], source["url"]) for source in _sources(value.get("sources"))
+             if source["offer_id"] and source["url"] and source["revision"]}
+    for key in ("sources", "offers"):
+        if not isinstance(value.get(key), list):
+            continue
+        for raw, safe in zip(value[key], cleaned[key]):
+            if (isinstance(raw, dict) and isinstance(raw.get("offer_id"), str) and isinstance(raw.get("url"), str)
+                    and (raw["offer_id"], raw["url"]) in cards):
+                safe["url"] = raw["url"]
+    return cleaned
 
 
 class RequestClaims:
@@ -94,6 +109,19 @@ class RequestClaims:
                          WHERE owner_hash=? AND session_id=? AND created_at>=? ORDER BY number DESC LIMIT 1""",
                          (owner_hash, session_id, cutoff)).fetchone()
         return row["event_id"] if row else None
+
+    def receipt(self, owner, session, request):
+        """Read the committed client response without claiming or executing a turn."""
+        owner_hash, session_id = _scope(owner, session)
+        cutoff = self.journal._cutoff(self.journal.clock())
+        with self.journal._db() as db:
+            row = db.execute("""
+                SELECT c.response FROM softline_request_claims c
+                JOIN softline_journal j ON j.event_id=c.event_id
+                WHERE c.owner_hash=? AND c.session_id=? AND c.request_id=?
+                  AND c.status='completed' AND j.created_at>=?
+            """, (owner_hash, session_id, str(UUID(str(request))), cutoff)).fetchone()
+        return json.loads(row["response"]) if row else None
 
     def begin(self, scope, message, selected=None, *, expected_event_id=None):
         """Short transaction; the caller executes any network work only after begin returns."""

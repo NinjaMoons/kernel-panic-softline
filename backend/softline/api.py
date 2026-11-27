@@ -19,7 +19,7 @@ from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
-from .catalog_agent import catalog_agent_from_env
+from .catalog_agent import catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
 from .consultation import _state, consult
 from .decision import apply_decision
@@ -227,6 +227,15 @@ def contest_profile(root: Path):
     if journal is not None:
         mount_chat_history(app, journal, journal_owner)
 
+        if claims is not None:
+            @app.get("/api/softline/journal/sessions/{session_id}/requests/{request_id}")
+            def saved_consultation(session_id: UUID, request_id: UUID, request: Request, response: Response):
+                response.headers["Cache-Control"] = "no-store"
+                receipt = claims.receipt(journal_owner(request), session_id, request_id)
+                if receipt is None:
+                    raise HTTPException(404, "Сохранённого ответа нет.", headers={"Cache-Control": "no-store"})
+                return receipt
+
         @app.get("/api/softline/journal/bootstrap")
         def initialize_journal(request: Request, response: Response):
             response.headers["Cache-Control"] = "no-store"
@@ -381,6 +390,8 @@ def contest_profile(root: Path):
                     result, planning = planner.refine(measured, body.message, state, selected, result)
                 previous_decision = state.get("decision") if isinstance(state, dict) else None
                 apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
+            if agent is not None:
+                result["agent_requirements"] = agent_requirements(body.message, previous)
         continuation = None
         if continuation_enabled and measured is not None and (saved_state := _continuation_state(result["state"])):
             try:

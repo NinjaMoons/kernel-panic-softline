@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from backend.access import digest
 from backend.store import now
-from .enrichment_sources import _ALLOWED as _CATALOG_LOCATORS
+from .enrichment_sources import _ALLOWED as _CATALOG_LOCATORS, _store_url
 
 
 _EMAIL = re.compile(r"(?<![\w.])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -135,6 +135,24 @@ def _source_url(value):
         return None
 
 
+def _catalog_card_url(value, offer_id):
+    """Allow an anchored public card whose numeric part number and SKU resemble a card number."""
+    if not _store_url(value) or len(value) > 1024:
+        return None
+    if _source_url(value) == value:
+        return value
+    if not isinstance(offer_id, str) or not re.fullmatch(r"[0-9]{1,10}", offer_id):
+        return None
+    suffix = "-" + offer_id + "/"
+    # The exception applies only to a vendor's product slug ending in its numeric
+    # part number and the exact current feed ID. Check all remaining characters.
+    if not value.endswith(suffix) or not re.fullmatch(
+            r"/[A-Za-z0-9_-]+/[A-Za-z][A-Za-z0-9_-]*-[0-9]{1,12}-[0-9]{1,10}/", urlsplit(value).path):
+        return None
+    rest = value[:-len(suffix)] + "/"
+    return value if _source_url(rest) == rest else None
+
+
 def _enum(value, choices):
     return value if isinstance(value, str) and value in choices else None
 
@@ -190,9 +208,12 @@ def _sources(raw):
     for source in raw[:12]:
         if not isinstance(source, Mapping):
             continue
-        url, revision = _source_url(source.get("url")), _identifier(source.get("revision"))
+        offer_id, revision = _identifier(source.get("offer_id")), _identifier(source.get("revision"))
+        url = _source_url(source.get("url"))
+        if url is None and offer_id and revision:
+            url = _catalog_card_url(source.get("url"), offer_id)
         if url or revision:
-            item = {"offer_id": _identifier(source.get("offer_id")), "url": url, "revision": revision}
+            item = {"offer_id": offer_id, "url": url, "revision": revision}
             locator, value = source.get("locator"), source.get("value")
             if (item["offer_id"] and revision and url and url.startswith("https://store.softline.ru/")
                     and url == source.get("url") and isinstance(locator, str)

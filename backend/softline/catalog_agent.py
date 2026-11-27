@@ -12,8 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from backend.metrics import Rates
 from .agent_clarification import choose_clarification
+from .agent_requirements import patch_requirements
 from .consultation import _result, _state
 from .journal import JournalConflict, _redact
+from .local_discovery import LocalDiscovery
 from .responses_runtime import OpenAIResponses, ResponsesError, function_tool
 from .run_budget import BudgetStop, RunBudget
 from .tool_call_repair import normalize_tool_call
@@ -83,18 +85,28 @@ class OutboundPolicy(Strict):
 
 def requirements(message, previous):
     old = (previous or {}).get("agent_requirements") or {}
-    result = {}
     old = old if isinstance(old, dict) else {}
-    if type(old.get("seats")) is int and 1 <= old["seats"] <= 99999:
-        result["seats"] = old["seats"]
-    if isinstance(old.get("platform"), str) and re.fullmatch(r"linux|windows(?: (?:server )?(?:10|11|20\d\d))?", old["platform"]):
-        result["platform"] = old["platform"]
-    platforms = re.findall(r"\b(?:windows(?:\s+(?:server\s+)?(?:10|11|20\d\d))?|linux)\b", message, re.I)
-    if len(platforms) == 1 and not re.search(r"\b(?:не|кроме|без)\s+" + re.escape(platforms[0]), message, re.I):
-        result["platform"] = platforms[0].lower()
-    count = re.search(r"\b(\d{1,5})\s+(?:пользовател|сотрудник|польз\.)", message, re.I)
-    if count and int(count[1]) > 0:
-        result["seats"] = int(count[1])
+    prior = old.get("platform")
+    specific = r"windows(?: server)?(?: (?:10|11|20\d\d))?"
+    prior = prior if isinstance(prior, str) and re.fullmatch(specific + "|linux|unresolved", prior) else None
+    state = patch_requirements(message, {**old, "os": prior.split()[0] if prior else None})
+    family = state.pop("os")
+    result = {key: value for key, value in state.items() if value is not None}
+    if family in {"windows", "linux"}:
+        result["platform"] = family
+    if family == "windows":
+        versions = set(" ".join(v.lower().split()) for v in re.findall(
+            r"\bwindows\s+(?:server(?:\s+20\d\d)?|10|11|20\d\d)\b", message, re.I))
+        if len(versions) == 1:
+            result["platform"] = next(iter(versions))
+        if len(versions) > 1 or re.search(r"\b(?:10|11|20\d\d)\s*(?:/|или|либо|и)\s*(?:10|11|20\d\d)\b", message, re.I):
+            result["platform"] = "unresolved"
+        elif not versions and prior and prior.startswith("windows ") and not re.search(r"\bwindows\b", message, re.I):
+            result["platform"] = prior
+    elif family is None and (prior == "unresolved" or re.search(
+        r"\b(?:windows|виндовс|виндоус|виндовз|linux|линукс)\b", message, re.I
+    )):
+        result["platform"] = "unresolved"
     return result
 
 
@@ -104,13 +116,19 @@ def catalog_agent_from_env():
         return None
     if profile not in {"openai", "ollama", "gemini"}:
         raise ValueError("Unsupported Softline agent profile")
-    path = Path(os.environ["IK5_SOFTLINE_OUTBOUND_MANIFEST"])
-    policy = OutboundPolicy.model_validate_json(path.read_text("utf-8-sig"))
+    discovery = os.getenv("IK5_SOFTLINE_LOCAL_DISCOVERY", "") == "1"
+    if discovery and profile != "ollama":
+        raise ValueError("Local discovery requires the loopback Ollama profile")
+    if not discovery:
+        path = Path(os.environ["IK5_SOFTLINE_OUTBOUND_MANIFEST"])
+        policy = OutboundPolicy.model_validate_json(path.read_text("utf-8-sig"))
     if profile == "ollama":
         from .ollama_tools_runtime import OllamaTools
         provider = OllamaTools(os.environ["IK5_SOFTLINE_MODEL"],
                                port=int(os.getenv("IK5_SOFTLINE_OLLAMA_PORT", "11434")),
                                expected_digest=os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST"))
+        if discovery:
+            policy = LocalDiscovery(provider, os.getenv("IK5_SOFTLINE_LOCAL_REVISION", ""))
         return CatalogAgent(provider, None, None, policy)
     if profile == "gemini":
         from .gemini_tools_runtime import GEMINI_RATES, GeminiTools
@@ -143,6 +161,11 @@ class CatalogAgent:
         self.provider_name = provider_name or getattr(provider, "provider", None) or (
             "ollama" if getattr(provider, "profile", "") == "ollama" else "openai")
 
+    def _approved(self, message, revision):
+        if isinstance(self.policy, LocalDiscovery) and not self.policy.bound_to(self.provider):
+            return False
+        return self.policy.approves(message, revision)
+
     def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None):
         from .agent_evidence import EvidenceTools
 
@@ -153,13 +176,13 @@ class CatalogAgent:
                  "prompt_version": PROMPT_VERSION, "schema_version": PROMPT_VERSION, "tool_names": [],
                  "input_tokens": 0, "output_tokens": 0, "provider_cost_usd": "0", "repair_count": 0}
         revision = catalog.manifest()["revision"]
-        if not self.policy.approves(message, revision):
+        if not self._approved(message, revision):
             return None, {**trace, "model_status": "outbound_blocked"}
         if not self.provider:
             return None, {**trace, "model_status": "missing_key"}
         needs = requirements(message, previous)
         evidence = EvidenceTools(catalog, revision=revision, allowed_fields=frozenset(self.policy.fields),
-                                 requirements=needs, allowed_offer_ids=frozenset(self.policy.offer_ids))
+                                 requirements=needs, allowed_offer_ids=self.policy.offer_ids)
         data = {"message": message, "requirements": needs, "allowed_fields": self.policy.fields}
         previous_ids = ((previous or {}).get("state") or {}).get("candidate_ids", [])
         if selected_offer_id and selected_offer_id in previous_ids and selected_offer_id in self.policy.offer_ids:
@@ -172,7 +195,7 @@ class CatalogAgent:
             for _ in range(MAX_STEPS):
                 if check_active is not None:
                     check_active()
-                if not self.policy.approves(message, catalog.manifest()["revision"]):
+                if not self._approved(message, catalog.manifest()["revision"]):
                     trace["model_status"] = "outbound_blocked"
                     break
                 body = self.provider.build_request(PROMPT, inputs, TOOLS, text_format=FORMAT)
@@ -320,8 +343,14 @@ class CatalogAgent:
                 result["manager_offer_ids"] = [row["offer_id"]]
                 if answer.field == "/price":
                     result["manager_question"] = [{"offer_id": row["offer_id"], "fields": ["валюта"]}]
-            result["sources"] = fact["sources"]
-            result["assessment"] = assessments[answer.ref]
+            current = evidence.check(answer.ref)
+            if current.get("status") != "checked":
+                return None
+            result["assessment"] = current
+            sources = {s["locator"]: s for s in fact["sources"]}
+            for source in evidence.condition_sources(answer.ref, current):
+                sources.setdefault(source["locator"], source)
+            result["sources"] = list(sources.values())
         else:
             return None
         result["agent_requirements"] = needs

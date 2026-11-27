@@ -6,8 +6,9 @@ import sqlite3
 from pydantic import ValidationError
 
 from .enrichment_contract import CatalogScope, EvidenceRef, SourceAnchor, content_digest
-from .enrichment_sources import _store_url, build_anchor
+from .enrichment_sources import _ALLOWED, _store_url, build_anchor
 from .journal import _redact, _source_url
+from .local_discovery import LocalDiscovery
 from .windows_family import desktop_windows_conflicts
 
 
@@ -15,6 +16,7 @@ _IDENTIFIER = re.compile(r"[\w][\w.+:/-]{0,119}", re.UNICODE)
 _OS = "/attrs/Операционная система"
 _SEATS = "/attrs/К-во пользователей"
 _EXTRA = {"/price", "/currency", "/available", "/offer_id", "/vendor_code"}
+PUBLIC_CATALOG_FIELDS = tuple(sorted(set(_ALLOWED) | _EXTRA))
 _WINDOWS_EDITION = re.compile(
     r"(?:только )?(windows (?:server )?\d+(?:\.\d+)*)(?: (?:pro|professional|home|enterprise|education|"
     r"standard|datacenter|ltsc|ltsb|x64|x86|домашняя|профессиональная|корпоративная))*"
@@ -23,9 +25,14 @@ _WINDOWS_EDITION = re.compile(
 
 def _safe_row(row, revision, allowed):
     offer_id = row.get("offer_id")
-    return (isinstance(offer_id, str) and offer_id in allowed and bool(re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", offer_id))
-            and _redact(offer_id, 129) == offer_id and row.get("source_revision") == revision
-            and _store_url(row.get("url")) and _source_url(row["url"]) == row["url"])
+    if (not isinstance(offer_id, str) or offer_id not in allowed
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", offer_id)
+            or _redact(offer_id, 129) != offer_id or row.get("source_revision") != revision):
+        return False
+    url = row.get("url")
+    if isinstance(allowed, LocalDiscovery):
+        return allowed.permits_store_url(url, offer_id)
+    return _store_url(url) and _source_url(url) == url
 
 
 def _anchor(row, field):
@@ -84,38 +91,113 @@ def _platform(value, requested, row):
     return "unknown"
 
 
-def _seats(value, requested):
-    if type(requested) is not int or requested < 1:
+_NUMERIC_FIELDS = {"seats": _SEATS, "devices": "/attrs/К-во устройств", "term_months": "/attrs/Срок действия"}
+_COUNT = r"[1-9][0-9]{0,5}"
+_COUNT_SUFFIXES = {"seats": r"пользовател(?:ь|я|ей)|чел\.?|users?|seats?",
+                   "devices": r"устройств(?:о|а)?|компьютер(?:а|ов)?|пк|devices?|pcs?"}
+_SERVICE_PERIOD = re.compile(
+    r"\b(?:техподдержк\w*|поддержк\w*|гаранти\w*|maintenance|support|warranty)\b"
+    r"|\bподписк\w*\s+на\s+обновлен\w*|\b(?:updates?\s+subscription|subscription\s+(?:to|for)\s+updates?)\b", re.I)
+_SOFTWARE_TERM = re.compile(
+    r"\b(?:лицензи\w*|подписк\w*|licen[cs]\w*|subscription)\b|\bправ\w*\s+(?:на\s+)?использован\w*", re.I)
+
+
+def _quantity_range(value, key):
+    text = re.sub(rf"\s+(?:{_COUNT_SUFFIXES[key]})$", "", value.casefold().strip())
+    if re.fullmatch(_COUNT, text):
+        return int(text), int(text)
+    interval = re.fullmatch(rf"(?:от\s+)?({_COUNT})\s*(?:[-–—]|до)\s*({_COUNT})", text)
+    if interval and int(interval[1]) <= int(interval[2]):
+        return int(interval[1]), int(interval[2])
+    maximum = re.fullmatch(rf"(?:до|не более|up to)\s+({_COUNT})", text)
+    return (1, int(maximum[1])) if maximum else None
+
+
+def _title_device_range(title):
+    from .license_devices import _LICENSE, _PACKAGE
+
+    text = title.casefold()
+    matches = list(_PACKAGE.finditer(text))
+    if len(matches) != 1 or not _LICENSE.search(text):
+        return None
+    match = matches[0]
+    prefix = text[:match.start()]
+    if (re.search(r"\b(?:не(?:\s+[а-я]+)?|от|около|примерно|не менее|не более)\s*$", prefix)
+            or re.search(rf"\b(?:или|либо)\s+(?:на\s+|до\s+)?{_COUNT}\b", text)):
+        return None
+    limit = int(match[1])
+    if tier := re.search(rf"\bот\s+({_COUNT})\s+$", prefix):
+        lower = int(tier[1])
+        return (lower, limit) if match[0].startswith("до") and lower <= limit else None
+    return 1, limit
+
+
+def _numeric_condition(key, target, anchor, title, row, license_kind=None):
+    if type(target) is not int or not 1 <= target <= (120 if key == "term_months" else 999999):
         return "unknown"
-    text = value.casefold().strip()
-    exact = re.fullmatch(r"([1-9]\d{0,5})(?:\s+(?:пользовател\w*|чел\.?))?", text)
-    if exact:
-        return "supported" if int(exact[1]) == requested else "contradicted"
-    interval = re.fullmatch(r"(?:от\s+)?([1-9]\d{0,5})\s*(?:[-–—]|до)\s*([1-9]\d{0,5})", text)
-    upper = re.fullmatch(r"до\s+([1-9]\d{0,5})(?:\s+пользовател\w*)?", text)
-    if interval or upper:
-        low, high = (int(interval[1]), int(interval[2])) if interval else (1, int(upper[1]))
-        if low <= high:
-            return "supported" if low <= requested <= high else "contradicted"
-    return "unknown"
+    if key == "term_months":
+        from .scientific import _DURATION_FIELD, _duration_phrases, _duration_value, requested_license_duration
+
+        attrs = row.get("attrs") or {}
+        scope = " ".join(str(attrs.get(k) or "") for k in ("Тип лицензии", "Тип продукта"))
+        if title is None or _SERVICE_PERIOD.search(title.value + " " + scope):
+            return "unknown"
+        typed_license = license_kind and (
+            license_kind.value.casefold() == "полная версия" or _SOFTWARE_TERM.search(license_kind.value))
+        if not (_SOFTWARE_TERM.search(title.value) or typed_license):
+            return "unknown"
+        match = _DURATION_FIELD.fullmatch(anchor.value.casefold().strip())
+        if not match:
+            return "unknown"
+        months = _duration_value(match["value"])
+        named = requested_license_duration(title.value)
+        if type(months) is not int or (named != months and any(_duration_phrases(title.value.casefold()))):
+            return "unknown"
+        return "supported" if months == target else "contradicted"
+    title_range = _title_device_range(title.value) if title and key == "devices" else None
+    if title and key == "devices" and not title_range:
+        from .license_devices import _LICENSE, _PACKAGE
+
+        if _LICENSE.search(title.value.casefold()) and _PACKAGE.search(title.value.casefold()):
+            return "unknown"
+    bounds = title_range if anchor.evidence.locator == "/name" else _quantity_range(anchor.value, key)
+    if bounds is None or (title_range and bounds[1] != title_range[1]):
+        return "unknown"
+    if title_range and (bounds[0] <= target <= bounds[1]) != (title_range[0] <= target <= title_range[1]):
+        return "unknown"
+    return "supported" if bounds[0] <= target <= bounds[1] else "contradicted"
 
 
 class EvidenceTools:
     def __init__(self, catalog, *, revision: str, allowed_fields: frozenset[str],
-                 requirements: dict, allowed_offer_ids: frozenset[str]):
+                 requirements: dict, allowed_offer_ids):
         self.catalog = catalog
         self.revision = revision
         self.allowed_fields = frozenset(allowed_fields)
-        self.allowed_ids = frozenset(allowed_offer_ids)
+        self.local_scope = allowed_offer_ids if isinstance(allowed_offer_ids, LocalDiscovery) else None
+        if self.local_scope is not None:
+            if allowed_offer_ids.revision != revision or not self.allowed_fields.issubset(PUBLIC_CATALOG_FIELDS):
+                raise ValueError("Local catalog evidence scope does not match the approved snapshot/fields")
+            self.allowed_ids = allowed_offer_ids
+        else:
+            self.allowed_ids = frozenset(allowed_offer_ids)
         self.requirements = dict(requirements)
         self.rows = {}
         self._reads = {}
         self._checked = set()
 
+    def _anchor(self, row, field):
+        anchor = _anchor(row, field)
+        if anchor and self.local_scope is not None and not self.local_scope.approves(anchor.value, self.revision):
+            return None
+        return anchor
+
     def search(self, query: str, exact: bool) -> dict:
         if not isinstance(query, str) or not 1 <= len(query.strip()) <= 400 or type(exact) is not bool:
             return {"status": "invalid_query", "items": []}
         query = query.strip()
+        if self.local_scope is not None and not self.local_scope.approves(query, self.revision):
+            return {"status": "restricted", "items": []}
         try:
             if self.catalog.manifest()["revision"] != self.revision:
                 return {"status": "search_failed", "items": []}
@@ -149,7 +231,7 @@ class EvidenceTools:
                 ref = "catalog:" + row["offer_id"]
                 self.rows[ref] = row
                 item = {"ref": ref}
-                if "/name" in self.allowed_fields and (name := _anchor(row, "/name")):
+                if "/name" in self.allowed_fields and (name := self._anchor(row, "/name")):
                     item["name"] = name.value
                 items.append(item)
             status = "exact_found" if exact else ("results" if items else "no_relevant_results")
@@ -173,7 +255,7 @@ class EvidenceTools:
         row = self._current(ref)
         if row is None or not isinstance(field, str) or field not in self.allowed_fields:
             return {"status": "restricted"}
-        anchor = _anchor(row, field)
+        anchor = self._anchor(row, field)
         if anchor is None:
             return {"status": "unknown"}
         self._reads[ref, field] = anchor
@@ -183,7 +265,7 @@ class EvidenceTools:
             related = {}
             for sibling in ("/currency", "/available"):
                 self._reads.pop((ref, sibling), None)
-                if sibling in self.allowed_fields and (fact := _anchor(row, sibling)):
+                if sibling in self.allowed_fields and (fact := self._anchor(row, sibling)):
                     self._reads[ref, sibling] = fact
                     related[sibling] = _observation(fact)
             if related:
@@ -193,21 +275,30 @@ class EvidenceTools:
     def check(self, ref: str) -> dict:
         row = self._current(ref)
         reads = {field: anchor for (key, field), anchor in self._reads.items() if key == ref}
-        if row is None or not reads or any(_anchor(row, field) != anchor for field, anchor in reads.items()):
+        if row is None or not reads or any(self._anchor(row, field) != anchor for field, anchor in reads.items()):
             self._checked.discard(ref)
             return {"status": "unverified", "verdict": "unknown", "conditions": []}
         conditions = []
         for key, target in self.requirements.items():
             if target is None:
                 continue
-            locator = {"platform": _OS, "seats": _SEATS}.get(key)
-            anchor = _anchor(row, locator) if locator in self.allowed_fields else None
+            locator = _OS if key == "platform" else _NUMERIC_FIELDS.get(key)
+            anchor = self._anchor(row, locator) if locator in self.allowed_fields else None
+            title = self._anchor(row, "/name") if key in {"devices", "term_months"} and "/name" in self.allowed_fields else None
+            if (key == "devices" and anchor is None and title and _title_device_range(title.value)
+                    and not (row.get("attrs") or {}).get("К-во устройств")):
+                anchor = title
             status = "unknown"
             if anchor:
-                status = _platform(anchor.value, target, row) if key == "platform" else _seats(anchor.value, target)
+                if key == "platform":
+                    status = _platform(anchor.value, target, row)
+                else:
+                    license_kind = self._anchor(row, "/attrs/Тип лицензии") if (
+                        key == "term_months" and "/attrs/Тип лицензии" in self.allowed_fields) else None
+                    status = _numeric_condition(key, target, anchor, title, row, license_kind)
             condition = {"key": key if locator else "other", "status": status}
             if anchor:
-                condition["field"] = locator
+                condition["field"] = anchor.evidence.locator
                 condition["content_sha256"] = anchor.evidence.content_sha256
             conditions.append(condition)
         statuses = {condition["status"] for condition in conditions}
@@ -215,6 +306,20 @@ class EvidenceTools:
         self._checked.add(ref)
         return {"status": "checked", "ref": ref, "verdict": verdict, "revision": self.revision,
                 "conditions": conditions}
+
+    def condition_sources(self, ref, assessment):
+        row = self._current(ref)
+        if row is None or assessment.get("ref") != ref:
+            return []
+        result = []
+        for condition in assessment["conditions"]:
+            field = condition.get("field")
+            if field not in self.allowed_fields:
+                continue
+            anchor = self._anchor(row, field)
+            if anchor and anchor.evidence.content_sha256 == condition.get("content_sha256"):
+                result.append({"offer_id": row["offer_id"], **_observation(anchor)["source"], "value": anchor.value})
+        return result
 
     def verified(self, ref: str, field: str, value: str) -> bool:
         if not isinstance(ref, str) or not isinstance(field, str) or ref not in self._checked:
