@@ -1780,6 +1780,9 @@ def _consult_single(
             "В каталоге подходящая услуга пока не подтверждена. Уточните продукт и желаемый уровень поддержки.",
             state, "A", "unknown",
         )
+    if (not (product_hint or discovery_hint or selected_offer_id or current["requirements"] or current["query"]
+             or current["candidate_ids"] or requires_exact_item(text)) and backup_scope.folder_recovery_request(text)):
+        return _discover(catalog, "резервное копирование. " + text, current)
     term_scope = current["clarification"] == "purchase_term" or (current["path"] == "A" and current["candidate_ids"])
     if term_scope and current["requirements"] and not (selected_offer_id or product_hint or discovery_hint):
         if (clause := purchase_term_reply(text)) and (previous := purchase_term(current["requirements"])).duration:

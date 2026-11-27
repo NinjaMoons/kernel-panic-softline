@@ -8,6 +8,19 @@ _LOCAL_ONLY = re.compile(
     r"(?:облак\w*|облачн\w*|saas|cloud)|не\s+(?:в\s+облак\w*|облачн\w*)|no\s+cloud)\b"
 )
 _FILE_WORKLOAD = re.compile(r"\b(?:файл\w*|папк\w*)\b")
+_FOLDER_COPIES = re.compile(r"\b(?:копи[ийю]|копировани\w*)\s+папок\b")
+_MAIL_OR_NAMED_BACKUP = re.compile(
+    r"\b(?:почт\w*|писем|письм\w*|outlook|pst|imap|mailbox|exchange|"
+    r"handy\s+backup|acronis|veeam|киберб[эе]кап|с\s+помощью|в\s+программе|через)\b"
+)
+_DISK_FAILURE = re.compile(
+    r"\b(?:(?:сбо[йяе]|отказ\w*|поломк\w*)\s+(?:(?:жестк\w*|системн\w*)\s+)?(?:диск\w*|ssd)"
+    r"|выход\w*\s+(?:(?:жестк\w*|системн\w*)\s+)?(?:диск\w*|ssd)\s+из\s+строя)\b"
+)
+_COPY_DENIED = re.compile(
+    r"\bне\s+(?:(?:надо|нужн\w*|хочу|планирую)\s+)?(?:делать|создавать|создать|копировать|копи[ийю])\b"
+    r"|\bбез\s+(?:резервн\w*\s+)?копий\b"
+)
 _CLOUD_REQUEST = re.compile(
     r"\b(?:облачн\w*\s+(?:резервн\w*\s+копирован\w*|б[эе]кап\w*)|в\s+облак\w*)\b"
 )
@@ -35,8 +48,16 @@ def cloud_requested(text: str) -> bool:
     return _CLOUD_REQUEST.search(text) is not None and not excludes_cloud(text)
 
 
+def _folder_copies(text: str) -> bool:
+    return bool(_FOLDER_COPIES.search(text) and not _MAIL_OR_NAMED_BACKUP.search(text))
+
+
 def file_workload(text: str) -> bool:
-    return _FILE_WORKLOAD.search(text) is not None
+    return bool(_FILE_WORKLOAD.search(text) or _folder_copies(text))
+
+
+def folder_recovery_request(text: str) -> bool:
+    return _folder_copies(text) and bool(_DISK_FAILURE.search(text) and not _COPY_DENIED.search(text))
 
 
 def single_file_workstation(text: str) -> bool:
