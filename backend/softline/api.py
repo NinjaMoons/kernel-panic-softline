@@ -20,6 +20,7 @@ from .consultation import _state, consult
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact
+from .mail_scope import mail_attachment_reply
 from .planning import local_planner
 from .snapshots import SnapshotError, current_snapshot
 
@@ -58,6 +59,8 @@ def _continuation_state(raw):
 def _clarification_actions(state):
     if pending := state.get("deferred_goals"):
         return goal_actions(pending, first=state["clarification"] == "goal_priority")
+    if state["clarification"] == "mail_attachment" and (attachment := mail_attachment_reply(state["requirements"])):
+        return attachment.actions
     if state.get("device_count") and state.get("clarification") == "device_budget":
         labels = "На весь пакет", "На одно устройство"
     elif state.get("cal_year") and state.get("clarification") == "cal_scope":

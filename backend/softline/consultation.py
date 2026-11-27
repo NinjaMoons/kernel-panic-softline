@@ -1887,8 +1887,10 @@ def _consult_single(
         attachment_request = f"{current['requirements'].rstrip(' .!?')}. {text}" if attachment_followup else text
         if attachment := mail_scope.mail_attachment_reply(attachment_request):
             state = _state({"path": "B", "clarification": "mail_attachment", "requirements": attachment_request})
-            answer, status = attachment
-            return _result(answer, state, "B", status)
+            result = _result(attachment.answer, state, "B", attachment.status)
+            if actions := attachment.actions:
+                result["actions"] = actions
+            return result
         guest_followup = current["clarification"] == "desktop_guest" and desktop_guest_detail(text)
         guest_request = f"{current['requirements'].rstrip(' .!?')}. {text}" if guest_followup else text
         if (question := desktop_guest_question(guest_request)) or guest_followup:

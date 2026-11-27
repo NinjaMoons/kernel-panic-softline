@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Literal
 
 from .license_facts import license_lifecycle
@@ -75,6 +76,20 @@ _GATEWAY_DETAIL = re.compile(
 _CHANNEL_DETAIL = re.compile(r"(?:это\s+)?(?:входящая\s+почта|электронная\s+почта|входящие\s+письма|вложения\s+во\s+входящей\s+почте)")
 
 
+@dataclass(frozen=True)
+class MailAttachmentReply:
+    answer: str
+    status: Literal["clarify", "unknown"]
+    needs_channel: bool = False
+
+    @property
+    def actions(self) -> list[dict[str, str]]:
+        return [
+            {"label": label, "message": label}
+            for label in ("Входящая почта", "Скачанные файлы на ПК")
+        ] if self.needs_channel else []
+
+
 def _text(value) -> str:
     return " ".join(value.casefold().replace("ё", "е").split()) if isinstance(value, str) else ""
 
@@ -93,7 +108,7 @@ def _mail_system_name(text: str) -> str | None:
     return next(iter(systems)) if len(systems) == 1 else None
 
 
-def mail_attachment_reply(text: str) -> tuple[str, Literal["clarify", "unknown"]] | None:
+def mail_attachment_reply(text: str) -> MailAttachmentReply | None:
     """Ask only for missing attachment-filtering scope, or report unconfirmed fit."""
     text = _text(text)
     risk = _ATTACHMENT_RISK.search(text)
@@ -110,7 +125,10 @@ def mail_attachment_reply(text: str) -> tuple[str, Literal["clarify", "unknown"]
         return None
     if not mail:
         if risk and _BEFORE_OPEN.search(text):
-            return "Это проверка вложений во входящей почте или проверка скачанных файлов на ПК?", "clarify"
+            return MailAttachmentReply(
+                "Это проверка вложений во входящей почте или проверка скачанных файлов на ПК?",
+                "clarify", needs_channel=True,
+            )
         return None
     system = _mail_system_name(text)
     intro = f"Почтовая система — {system}. " if system else ""
@@ -124,9 +142,11 @@ def mail_attachment_reply(text: str) -> tuple[str, Literal["clarify", "unknown"]
     if not exact_count:
         questions.append("Сколько почтовых ящиков нужно защищать?")
     if questions:
-        return intro + " ".join(questions), "clarify"
-    return (intro + "Для этих условий в каталоге пока не подтверждён вариант с проверкой опасных входящих вложений.",
-            "unknown")
+        return MailAttachmentReply(intro + " ".join(questions), "clarify")
+    return MailAttachmentReply(
+        intro + "Для этих условий в каталоге пока не подтверждён вариант с проверкой опасных входящих вложений.",
+        "unknown",
+    )
 
 
 def mail_attachment_desktop_detail(text: str) -> bool:
