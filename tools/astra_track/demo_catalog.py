@@ -74,12 +74,34 @@ def generate(directory: Path, *, r617_license=False, r618_matrix=False):
         (target / "outbound.json").write_text(json.dumps(policy, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def generate_quantity(directory: Path):
+    """One public synthetic purchase with a known unit and an explicit export scope."""
+    directory.mkdir(parents=True, exist_ok=False)
+    sku = "GLYPH-301"
+    question = f"Подготовьте черновик КП на 3 экземпляра {sku}."
+    revision_id = "r622-qty-public"
+    build_index(directory / "catalog.sqlite3", [{
+        "offer_id": sku, "name": "Глиф", "price": "215.40", "currency": "RUB", "available": True,
+        "url": "https://store.softline.ru/r622-fixture/glyph-301/",
+        "attrs": {"К-во пользователей": "20", "Единица измерения": "лицензия"},
+    }], revision=revision_id)
+    policy = {"revision": revision_id, "offer_ids": [sku], "fields": list(FIELDS),
+              "question_hashes": [sha256(question.encode()).hexdigest()]}
+    (directory / "outbound.json").write_text(json.dumps(policy, ensure_ascii=False), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="New directory; existing directories are preserved")
     parser.add_argument("--r617-license", action="store_true", help="Include the two new public license questions in arm A only")
     parser.add_argument("--r618-matrix", action="store_true", help="Approve the frozen R6.18 development questions in arm A only")
+    parser.add_argument("--r622-quantity", action="store_true", help="Generate the isolated one-item quote browser fixture")
     args = parser.parse_args()
+    if args.r622_quantity:
+        if args.r617_license or args.r618_matrix:
+            parser.error("The quantity catalog has its own fixed public scope")
+        generate_quantity(args.output)
+        return
     generate(args.output, r617_license=args.r617_license, r618_matrix=args.r618_matrix)
     print(f"Created two synthetic catalogs and outbound manifests ({len(CASES)} development dialogues).")
 
