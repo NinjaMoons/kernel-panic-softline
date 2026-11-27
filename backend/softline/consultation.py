@@ -27,7 +27,10 @@ from .scientific import (
     SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, confirms_license_duration,
     discover_scientific_purpose, requested_license_duration,
 )
-from .windows_family import windows_family, windows_server_release_reply, windows_use_case
+from .windows_family import (
+    WindowsDesktopRequest, merge_windows_desktop, windows_desktop_matches, windows_desktop_reply,
+    windows_desktop_request, windows_family, windows_server_release_reply, windows_use_case,
+)
 
 
 Offer = dict[str, Any]
@@ -1823,6 +1826,26 @@ def _select_windows_cal(catalog: SearchCatalog, text: str, year: int, scope: str
     return _result(answer, state, "A", "unknown", rows)
 
 
+def _select_windows_desktop(catalog: SearchCatalog, request: WindowsDesktopRequest) -> dict[str, Any]:
+    scope = _state({"query": request.canonical.casefold(), "requirements": request.canonical,
+                    "clarification": "windows_desktop"})
+    if not request.version:
+        return _result("Уточните выпуск Windows для ПК. Можно выбрать Windows 10 или Windows 11.",
+                       scope, "A", "clarify")
+    if not request.edition:
+        return _result(f"Уточните редакцию Windows {request.version}. Можно выбрать Home или Pro.",
+                       scope, "A", "clarify")
+    rows = catalog.search(f"windows {request.version} {request.edition}", limit=6, accepts=lambda row: (
+        windows_desktop_matches(row, request) and _source_url(row.get("url"))
+        and (row.get("source_revision") or row.get("revision"))
+    ))
+    if not rows:
+        return _result(f"В текущем каталоге не подтверждена доступная базовая лицензия {request.canonical}.",
+                       scope, "A", "unknown")
+    scope["candidate_ids"] = [row["offer_id"] for row in rows]
+    return _result(f"Нашёл подтверждённые позиции для {request.canonical}.", scope, "A", "results", rows)
+
+
 def consult(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
@@ -2018,6 +2041,13 @@ def _consult_single(
     if discovery_hint:
         discovery_state = current if current["path"] == "B" else _state(None)
         return _discover(catalog, discovery_hint + ". " + text, discovery_state)
+    if not (selected_offer_id or product_hint or requires_exact_item(text)):
+        if request := windows_desktop_request(text):
+            return _select_windows_desktop(catalog, request)
+        if current["clarification"] == "windows_desktop" and (reply := windows_desktop_reply(text)):
+            previous_text = current["requirements"].casefold().removeprefix("windows ")
+            previous = windows_desktop_reply(previous_text) or WindowsDesktopRequest()
+            return _select_windows_desktop(catalog, merge_windows_desktop(previous, reply))
     if not (selected_offer_id or current["selected_offer_id"] or product_hint):
         office_followup = current["clarification"] == "office_family" and office_family_detail(text)
         family = None if office_followup else windows_family(text)
@@ -2027,14 +2057,14 @@ def _consult_single(
                     no_cal = " без CAL" if NO_CAL.search(current["requirements"]) else ""
                     return _consult_single(catalog, f"Windows Server {release}{no_cal}")
             elif current["query"] == "windows" and (use_case := windows_use_case(text)):
-                family = "windows server" if use_case == "server" else "windows desktop"
+                if use_case == "desktop":
+                    return _select_windows_desktop(catalog, WindowsDesktopRequest())
+                family = "windows server"
         if family:
             scope = _state({"query": family, "requirements": text, "clarification": "windows_family"})
             if family == "windows server":
                 prefix = "Подбираю серверную лицензию без CAL. " if NO_CAL.search(text) else ""
                 question = prefix + "Уточните версию и редакцию Windows Server или назначение сервера."
-            elif family == "windows desktop":
-                question = "Какую версию и редакцию Windows вы рассматриваете для рабочих ПК?"
             else:
                 question = "Windows нужна для рабочих ПК или для сервера?"
             return _result(question, scope, "A", "clarify")
