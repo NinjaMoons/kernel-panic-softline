@@ -20,6 +20,7 @@ from backend.support_workflow.resolver import InvalidTransition, RevisionConflic
 
 from .accounting_family import accounting_request
 from .consultation import _state, consult
+from .decision import apply_decision
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact
@@ -322,6 +323,7 @@ def contest_profile(root: Path):
             event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
         try:
             continuation = None
+            previous_decision = body.state.get("decision") if isinstance(body.state, dict) else None
             result = knowledge.answer(body.message) if knowledge and not body.selected_offer_id else None
             planning = {}
             knowledge_lookup = result is not None
@@ -337,6 +339,7 @@ def contest_profile(root: Path):
                     result, used_hint = enriched, True
                 if planner is not None:
                     result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
+                apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
                 if continuation_enabled and (state := _continuation_state(result["state"])):
                     try:
                         continuation = {"revision": measured.catalog.manifest()["revision"], "state": state}

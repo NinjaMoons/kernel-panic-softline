@@ -17,6 +17,7 @@ from .consultation import (
     BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration, consult, requires_exact_item,
 )
 from .journal import _redact
+from .planner_tools import MODE, run_tool
 from .license_devices import requested_devices
 from .photo_editing import perpetual_only
 from .references import SKU_REFERENCE
@@ -147,6 +148,14 @@ class LocalPlanner:
                 trace["model_status"] = "unverified_plan" if plan.action != "clarify" else "clarify"
                 return baseline, trace
             tool, query, kwargs = adapted
+            checked = run_tool(
+                "read_source" if tool == "inspect_offer" else "search_catalog",
+                {"query": query[:200]}, catalog,
+            )
+            trace["planner_mode"] = checked.get("mode", MODE)
+            if checked.get("ok") is False:
+                trace["model_status"] = "unverified_plan"
+                return baseline, trace
             candidate = consult(catalog, query, state, **kwargs)
             trace["model_tool"] = tool
             if candidate["status"] in {"results", "answered"} or (
