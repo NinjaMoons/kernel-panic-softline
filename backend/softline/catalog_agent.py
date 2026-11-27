@@ -149,9 +149,10 @@ def catalog_agent_from_env():
 
 _HANDOFF_QUESTIONS = (
     ("platform", "ОС"),
-    ("seats", "количество пользователей/устройств"),
-    ("devices", "количество пользователей/устройств"),
+    ("seats", "число пользователей"),
+    ("devices", "число устройств"),
     ("term_months", "срок лицензии"),
+    ("license_kind", "тип лицензии"),
 )
 
 
@@ -172,10 +173,15 @@ def _handoff_question_labels(conditions):
     return labels
 
 
-def _accepted_handoff_source(row):
+def _accepted_handoff_source(row, checked_revision):
     if not isinstance(row, dict):
         return None
     offer_id, revision, url = row.get("offer_id"), row.get("source_revision"), row.get("url")
+    if (not isinstance(offer_id, str) or not isinstance(revision, str) or offer_id.strip() == ""
+            or revision.strip() == "" or not isinstance(checked_revision, str) or checked_revision.strip() == ""):
+        return None
+    if revision != checked_revision:
+        return None
     if _identifier(offer_id) != offer_id or _identifier(revision) != revision or not _store_url(url):
         return None
     kept = _source_url(url)
@@ -203,13 +209,11 @@ def _grounded_manager_handoff(evidence, assessments):
     if len(verified) != 1:
         return None
     ref, current = verified[0]
-    source = _accepted_handoff_source(rows.get(ref))
+    source = _accepted_handoff_source(rows.get(ref), current.get("revision"))
     labels = _handoff_question_labels(current.get("conditions"))
     if source is None or not labels:
         return None
     offer_id, url, revision = source
-    if rows[ref].get("offer_id") != offer_id:
-        return None
     return {
         "manager_offer_ids": [offer_id],
         "manager_question": [{"offer_id": offer_id, "fields": labels}],
