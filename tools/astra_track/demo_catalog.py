@@ -53,7 +53,7 @@ def rows(arm):
     ]
 
 
-def generate(directory: Path, *, r617_license=False):
+def generate(directory: Path, *, r617_license=False, r618_matrix=False):
     directory.mkdir(parents=True, exist_ok=False)
     questions = sorted({sha256(q.encode("utf-8")).hexdigest() for turns in CASES.values() for q in turns})
     for arm in VERSIONS:
@@ -66,6 +66,9 @@ def generate(directory: Path, *, r617_license=False):
             approved = sorted(set(questions) | {sha256(text.encode()).hexdigest() for text in R617_LICENSE_QUESTIONS.values()})
             (target / "r617-license-questions.json").write_text(
                 json.dumps(R617_LICENSE_QUESTIONS, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if r618_matrix and arm == "a":
+            from tools.astra_track.r618_suite import hashes
+            approved = sorted(set(approved) | hashes())
         policy = {"revision": revision(arm), "offer_ids": [r["offer_id"] for r in offers],
                   "fields": list(FIELDS), "question_hashes": approved}
         (target / "outbound.json").write_text(json.dumps(policy, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -75,8 +78,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="New directory; existing directories are preserved")
     parser.add_argument("--r617-license", action="store_true", help="Include the two new public license questions in arm A only")
+    parser.add_argument("--r618-matrix", action="store_true", help="Approve the frozen R6.18 development questions in arm A only")
     args = parser.parse_args()
-    generate(args.output, r617_license=args.r617_license)
+    generate(args.output, r617_license=args.r617_license, r618_matrix=args.r618_matrix)
     print(f"Created two synthetic catalogs and outbound manifests ({len(CASES)} development dialogues).")
 
 

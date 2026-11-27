@@ -10,7 +10,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from backend.metrics import Rates
 from .agent_clarification import choose_clarification
 from .agent_requirements import patch_requirements
 from .consultation import FACT_QUESTION, _MAIL_SHORT_NEW, _license_request, _result, _state
@@ -18,6 +17,7 @@ from .enrichment_sources import _store_url
 from .journal import JournalConflict, _catalog_card_url, _identifier, _redact, _source_url
 from .license_facts import _RENEWAL_REQUEST, lifecycle_intent
 from .local_discovery import LocalDiscovery
+from .openai_profiles import DEFAULT_OPENAI_MODEL, openai_rates
 from .responses_runtime import OpenAIResponses, ResponsesError, function_tool
 from .run_budget import BudgetStop, RunBudget
 from .tool_call_repair import normalize_tool_call
@@ -186,10 +186,11 @@ def catalog_agent_from_env():
         return CatalogAgent(provider, RunBudget(Path(os.environ["IK5_SOFTLINE_RUN_BUDGET_DB"])),
                             GEMINI_RATES[model], policy, provider_name="gemini")
     key = os.getenv("OPENAI_API_KEY")
-    provider = OpenAIResponses(key, os.getenv("OPENAI_MODEL", "gpt-6.2-astra"),
-                               effort=os.getenv("IK5_SOFTLINE_REASONING", "medium")) if key else None
-    return CatalogAgent(provider, RunBudget(Path(os.environ["IK5_SOFTLINE_RUN_BUDGET_DB"])),
-                        Rates.from_env(), policy)
+    model = os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+    effort = os.getenv("IK5_SOFTLINE_REASONING", "medium")
+    rates = openai_rates(model, effort)
+    provider = OpenAIResponses(key, model, effort=effort) if key else None
+    return CatalogAgent(provider, RunBudget(Path(os.environ["IK5_SOFTLINE_RUN_BUDGET_DB"])), rates, policy)
 
 
 _HANDOFF_QUESTIONS = (
