@@ -185,6 +185,7 @@ class EvidenceTools:
             self.allowed_ids = frozenset(allowed_offer_ids)
         self.requirements = dict(requirements)
         self.rows = {}
+        self.discovery_refs = set()
         self._reads = {}
         self._checked = set()
 
@@ -232,6 +233,8 @@ class EvidenceTools:
             for row in rows:
                 ref = "catalog:" + row["offer_id"]
                 self.rows[ref] = row
+                if not exact:
+                    self.discovery_refs.add(ref)
                 item = {"ref": ref}
                 if "/name" in self.allowed_fields and (name := self._anchor(row, "/name")):
                     item["name"] = name.value
