@@ -1,6 +1,6 @@
 """Refresh immutable catalog files and atomically publish a small pointer."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from stat import S_ISREG
+from stat import S_IMODE, S_ISREG
 from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic, sleep
@@ -294,14 +294,45 @@ def _replace_pointer(source: Path, target: Path):
             sleep(0.05)
 
 
+def _grant_group_read(group_id: int, *paths: Path):
+    """Open and validate all inodes before granting their common group read access."""
+    with ExitStack() as stack:
+        files = []
+        for path in paths:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not S_ISREG(info.st_mode) or info.st_gid != group_id:
+                raise SnapshotError("Snapshot index and pointer must be regular files in the catalog directory group")
+            files.append((path, fd, S_IMODE(info.st_mode)))
+
+        for path, fd, mode in files:
+            if mode != 0o640:
+                os.fchmod(fd, 0o640)
+            info = os.fstat(fd)
+            if (S_IMODE(info.st_mode) != 0o640 or info.st_gid != group_id
+                    or _identity(path.lstat()) != _identity(info)):
+                raise SnapshotError("Cannot verify group-readable snapshot permissions")
+
+
 def refresh_catalog(
     directory: Path | str, *, source: Path | None = None, baseline_index: Path | None = None,
-    limits: RefreshLimits = RefreshLimits(), compact: bool = False,
+    limits: RefreshLimits = RefreshLimits(), compact: bool = False, group_readable: bool = False,
 ) -> RefreshResult:
     """Refresh from the official feed or a local file, optionally compacting new indexes."""
+    if group_readable and os.name != "posix":
+        raise SnapshotError("Group-readable catalog publication requires POSIX permissions")
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with _refresh_lock(root), TemporaryDirectory(prefix=".refresh-", dir=root) as temp:
+        current_pointer = root / POINTER
+        if group_readable:
+            try:
+                _regular_index(current_pointer)
+            except FileNotFoundError:
+                pass
+            except ValueError as error:
+                raise SnapshotError("Existing catalog pointer is not a regular file") from error
         previous = current_snapshot(root)
         previous_count = previous.count if previous else None
         try:
@@ -319,8 +350,11 @@ def refresh_catalog(
             # Hash and parse the same private staged transport. Unchanged feeds stop after hashing.
             revision, xml_bytes = _xml_revision(artifact, limits.max_xml_bytes)
             if previous and previous.revision == revision and previous.index_sha256:
+                if group_readable:
+                    _grant_group_read(root.stat().st_gid, previous.path, current_pointer)
                 return RefreshResult(previous, False, source_bytes, xml_bytes)
 
+            candidate = None
             if existing := _existing_snapshot(root, revision):
                 index, digest = existing
                 count = _verify_existing(index, revision, digest)
@@ -332,19 +366,23 @@ def refresh_catalog(
                 count = built["count"]
                 digest = _index_digest(candidate, _closed_index(candidate))
                 index = root / _filename(revision, digest)
-                # Never replace an existing snapshot, including snapshots held by readers.
-                os.link(candidate, index)
 
             published_at = datetime.now(timezone.utc).isoformat()
             pointer = staging / POINTER
+            generation = candidate if candidate is not None else index
             with pointer.open("x", encoding="utf-8") as stream:
                 json.dump({
                     "version": 2, "revision": revision, "count": count, "published_at": published_at,
-                    "index_bytes": index.stat().st_size, "index_sha256": digest,
+                    "index_bytes": generation.stat().st_size, "index_sha256": digest,
                 }, stream, separators=(",", ":"))
                 stream.flush()
                 os.fsync(stream.fileno())
-            _replace_pointer(pointer, root / POINTER)
+            if group_readable:
+                _grant_group_read(root.stat().st_gid, generation, pointer)
+            if candidate is not None:
+                # Never replace an existing snapshot, including snapshots held by readers.
+                os.link(candidate, index)
+            _replace_pointer(pointer, current_pointer)
             return RefreshResult(CatalogSnapshot(index, revision, count, published_at, digest), True,
                                  source_bytes, xml_bytes)
         except SnapshotError:
