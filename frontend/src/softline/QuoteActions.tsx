@@ -23,6 +23,8 @@ type QuoteLine = {
   amount: string | null;
   currency: string | null;
   unresolved?: string[];
+  notices?: string[];
+  discount_percent?: string | null;
 };
 
 /** Server money strings only — never compute or round an amount in the UI. */
@@ -58,6 +60,7 @@ type QuoteSnapshot = {
   status: 'needs_manager' | 'draft_ready';
   manager_question: { offer_id: string; fields: string[] }[];
   catalog_revision: string;
+  discount_percent?: string | null;
 };
 type Confirmation = QuoteSelection & { confirmation: string; request_id: string; confirmed: true };
 type Pending = {
@@ -65,9 +68,10 @@ type Pending = {
   preview: QuoteSnapshot;
   payload: Confirmation;
 };
-type RequestRecord = QuoteSnapshot & {
+type RequestRecord = Omit<QuoteSnapshot, 'status'> & {
   id: string;
   document_url: string;
+  status: QuoteSnapshot['status'] | 'agent_closed';
   requirements?: string;
   history: string[];
 };
@@ -79,29 +83,49 @@ function isOwnedReceipt(value: Partial<RequestRecord> | null | undefined, expect
     && value.id === expectedId
     && isSessionUuid(value.id)
     && value.document_url === `${prefix}/requests/${value.id}/document`
-    && (value.status === 'needs_manager' || value.status === 'draft_ready')
+    && (value.status === 'needs_manager' || value.status === 'draft_ready' || value.status === 'agent_closed')
     && Array.isArray(value.lines)
     && Array.isArray(value.manager_question)
     && !!value.known_subtotals
     && typeof value.known_subtotals === 'object';
 }
 
-function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot }) {
+function serverLabel(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function lineNotices(line: QuoteLine): string[] {
+  if (!Array.isArray(line.notices)) return [];
+  return line.notices.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+}
+
+function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot | RequestRecord }) {
   const sums = Object.entries(snapshot.known_subtotals);
+  const discount = serverLabel(snapshot.discount_percent);
   return <>
     <ul>{snapshot.lines.map(line => {
       const backing = lineAmountBacking(line);
+      const notices = lineNotices(line);
+      const lineDiscount = serverLabel(line.discount_percent) ?? discount;
+      const basis = backing
+        ? (lineDiscount ? `цена каталога ${backing}` : backing)
+        : `${line.quantity}${line.unit ? ` ${line.unit}` : ''}`;
       return <li key={line.offer_id}>
         {line.url ? <a href={line.url} target="_blank" rel="noreferrer">{line.name}</a> : line.name}
         {line.version && ` · ${line.version}`}
-        {' · '}{backing ?? `${line.quantity}${line.unit ? ` ${line.unit}` : ''}`}{line.period && ` · ${line.period}`}
-        {' · '}{line.amount ? `${line.amount} ${line.currency}` : 'Сумма требует уточнения'}
+        {notices.map(notice => <span key={notice}>{` · ${notice}`}</span>)}
+        {' · '}{basis}{line.period && ` · ${line.period}`}
+        {lineDiscount && ` · скидка ${lineDiscount}%`}
+        {' · '}{line.amount
+          ? `${lineDiscount ? 'сумма ' : ''}${line.amount} ${line.currency ?? ''}`.trim()
+          : 'Сумма требует уточнения'}
       </li>;
     })}</ul>
+    {discount && <p>Скидка {discount}% учтена в суммах сервера. Цена каталога показана отдельно.</p>}
     <p>Известная часть — {sums.length
       ? sums.map(([currency, amount]) => `${amount} ${currency}`).join(' · ')
       : 'сумм пока нет'}.</p>
-    <p>Итог, НДС, оплата и сроки требуют проверки.</p>
+    <p>Итог, НДС, оплата и сроки требуют проверки. Срок поставки не обещан.</p>
     {snapshot.manager_question.length > 0 && <ul aria-label="Что уточнить">
       {snapshot.manager_question.map(item => <li key={item.offer_id}>
         {snapshot.lines.find(line => line.offer_id === item.offer_id)?.name ?? item.offer_id} — {item.fields.join(', ')}
@@ -380,7 +404,10 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
     {record && <>
       <p role="status">{record.status === 'needs_manager'
         ? 'Заявка добавлена в локальную очередь. Продолжайте консультацию.'
-        : 'Черновик КП сохранён.'}</p>
+        : record.status === 'agent_closed'
+          ? 'Менеджер закрыл заявку. Документ принадлежит этой сессии.'
+          : 'Черновик КП сохранён.'}</p>
+      <QuoteDetails snapshot={record} />
       <a href={record.document_url} download>Скачать черновик КП</a>
       {(record.status === 'draft_ready' || record.status === 'agent_closed') &&
         <a href={record.document_url.replace(/\/document$/, '/invoice')} download>Скачать счёт</a>}
