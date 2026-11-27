@@ -304,8 +304,10 @@ class RunBudget:
                 body_hash = sha256(wire.encode("utf-8")).hexdigest()
                 duplicate = db.execute("""SELECT 1 FROM model_run_r617_retired WHERE effect_key=?
                     UNION ALL SELECT 1 FROM model_run_r617_effects e JOIN model_run_attempts a ON a.id=e.attempt_id
-                    WHERE e.effect_key=? OR (e.payload_hash=? AND a.status NOT IN ('settled','over_bound')) LIMIT 1""",
-                                       (key_hash, key_hash, body_hash)).fetchone()
+                    WHERE e.effect_key=? OR (e.payload_hash=? AND a.status NOT IN ('settled','over_bound')
+                    AND (a.provider IS NULL OR ? IS NULL OR a.provider=?)
+                    AND (a.model IS NULL OR ? IS NULL OR a.model=?)) LIMIT 1""",
+                                       (key_hash, key_hash, body_hash, provider, provider, model, model)).fetchone()
                 if duplicate:
                     raise BudgetStop("duplicate_operation")
                 total = active[0]
