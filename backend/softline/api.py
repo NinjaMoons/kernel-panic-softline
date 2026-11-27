@@ -26,7 +26,7 @@ from .consultation import _state, consult
 from .decision import apply_decision
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
-from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact
+from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact, saved_receipt
 from .mail_scope import mail_attachment_reply
 from .manager_case import ManagerCases
 from .pdf_scope import pdf_request
@@ -466,7 +466,7 @@ def contest_profile(root: Path):
                 return claims.finish(claim, body.message, result, outcome=outcome, continuation=continuation)
             try:
                 event = journal.record(*event_scope, body.message, result, outcome=outcome, continuation=continuation)
-                result["journal"] = {"status": "saved", "event_id": event["event_id"]}
+                result["journal"] = saved_receipt(event)
             except sqlite3.Error:
                 result["journal"] = {"status": "unavailable"}
             return result

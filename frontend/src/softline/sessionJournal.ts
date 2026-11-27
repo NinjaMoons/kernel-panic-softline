@@ -13,6 +13,7 @@ export type JournalEvent = {
   answer?: unknown;
   outcome?: unknown;
   actor_role?: unknown;
+  reply_to_event_id?: string;
 };
 
 export type MemoryStatus = {
@@ -29,9 +30,10 @@ export type MemoryStatus = {
 
 export type RestoredTurn = {
   message: string;
-  response: { answer: string; state: undefined; offers: [] };
+  response: { answer: string; state: undefined; offers: []; journal?: { status: 'saved'; event_id: string; manager_request: true } };
   manager?: boolean;
   managerEventId?: string;
+  replyToEventId?: string;
 };
 
 export function isSessionUuid(value: unknown): value is string {
@@ -78,6 +80,7 @@ export function turnsFromJournalEvents(events: JournalEvent[]): RestoredTurn[] {
         message: '',
         manager: true,
         managerEventId: typeof event.event_id === 'string' ? event.event_id : undefined,
+        replyToEventId: event.reply_to_event_id,
         response: { answer, state: undefined, offers: [] },
       });
       continue;
@@ -85,7 +88,8 @@ export function turnsFromJournalEvents(events: JournalEvent[]): RestoredTurn[] {
     if (typeof event.question !== 'string' || !event.question.trim()) continue;
     turns.push({
       message: event.question,
-      response: { answer, state: undefined, offers: [] },
+      response: { answer, state: undefined, offers: [], ...(event.outcome === 'manager_request' && event.event_id
+        ? { journal: { status: 'saved' as const, event_id: event.event_id, manager_request: true as const } } : {}) },
     });
   }
   return turns;

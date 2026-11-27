@@ -39,9 +39,10 @@ def test_manager_reply_returns_to_the_same_client_and_stays_personal(monkeypatch
     with TestClient(app) as buyer, TestClient(app) as manager, TestClient(app) as stranger:
         buyer.get(JOURNAL + "/bootstrap").raise_for_status()
         stranger.get(JOURNAL + "/bootstrap").raise_for_status()
-        buyer.post(CONSULT, json={
+        handoff = buyer.post(CONSULT, json={
             "message": "Нужна отсрочка платежа", "session_id": session, "request_id": str(uuid4()),
-        }).raise_for_status()
+        }).raise_for_status().json()
+        assert handoff["journal"]["manager_request"] is True
         manager.post(QUOTE + "/manager/login", json={"password": PASSWORD}).raise_for_status()
         event = manager.get(JOURNAL + "/manager/recent").json()[0]
         assert event["outcome"] == "manager_request"
@@ -64,6 +65,7 @@ def test_manager_reply_returns_to_the_same_client_and_stays_personal(monkeypatch
         restored = buyer.get(f"{JOURNAL}/sessions/{session}").raise_for_status().json()
         reply = next(item for item in restored if item["outcome"] == "manager_reply")
         assert reply["answer"] == command["text"]
+        assert reply["reply_to_event_id"] == handoff["journal"]["event_id"]
         assert reply["actor_role"] == "manager" and reply["addressee_session_id"] == session
         hidden = stranger.get(f"{JOURNAL}/sessions/{session}").raise_for_status().json()
         assert all(item.get("answer") != command["text"] for item in hidden)

@@ -336,6 +336,13 @@ def _erased_scope(owner_hash, session_id):
     return digest(f"softline-journal-erased:{owner_hash}:{session_id}")
 
 
+def saved_receipt(event):
+    receipt = {"status": "saved", "event_id": event["event_id"]}
+    if event["outcome"] == "manager_request":
+        receipt["manager_request"] = True
+    return receipt
+
+
 def _public(row):
     body = json.loads(row["payload"])
     body.pop("_continuation", None)
@@ -457,7 +464,18 @@ class ConsultationJournal:
                 WHERE owner_hash = ? AND session_id = ? AND created_at >= ?
                 ORDER BY number DESC LIMIT ?
             """, (owner_hash, session_id, self._cutoff(self.clock()), limit))
-            return [_public(row) for row in rows]
+            events = [_public(row) for row in rows]
+            replies = {e["request_id"]: e for e in events if e["outcome"] == "manager_reply"}
+            if replies and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='softline_manager_cases'"
+            ).fetchone():
+                for case in db.execute(
+                    "SELECT case_id, reply_request_id FROM softline_manager_cases WHERE owner_hash=? AND session_id=?",
+                    (owner_hash, session_id),
+                ):
+                    if case["reply_request_id"] in replies:
+                        replies[case["reply_request_id"]]["reply_to_event_id"] = case["case_id"]
+            return events
 
     def latest_continuation(self, owner, session_id):
         owner_hash, session_id = _scope(owner, session_id)

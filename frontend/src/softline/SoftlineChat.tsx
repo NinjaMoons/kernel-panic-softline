@@ -57,7 +57,7 @@ type Consultation = {
   quote_calculation?: { status?: string; lines?: { offer_id?: string; quantity?: number }[] };
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
-  journal?: { status: 'saved' | 'unavailable' };
+  journal?: { status: 'saved' | 'unavailable'; event_id?: string; manager_request?: boolean };
   telemetry?: { model?: string; model_applied?: boolean };
 };
 
@@ -67,6 +67,7 @@ type Turn = {
   restored?: boolean;
   manager?: boolean;
   managerEventId?: string;
+  replyToEventId?: string;
 };
 type SessionContinuation = {
   event_id: string;
@@ -435,6 +436,7 @@ export function SoftlineChat() {
               message: '',
               manager: true,
               managerEventId: event.event_id,
+              replyToEventId: event.reply_to_event_id,
               response: { answer: event.answer, state: undefined, offers: [] as [] },
             }))];
           });
@@ -642,8 +644,8 @@ export function SoftlineChat() {
               setPendingSelection(undefined);
               if (full.journal?.status === 'saved') void refreshMemory(session, token);
             } else {
-              setTurns(previous => [...previous, { message, restored: true,
-                response: { answer: hit.answer as string, state: undefined, offers: [] as [] } }]);
+              const restored = turnsFromJournalEvents([{ ...hit, question: message }])[0];
+              if (restored) setTurns(previous => [...previous, { ...restored, restored: true }]);
             }
             pendingRequest.current = undefined;
             setDraft('');
@@ -819,8 +821,8 @@ export function SoftlineChat() {
           {message ? <p className="sl-user-message">{message}</p> : null}
           <div className="sl-answer">
             {manager && <p>Ответ менеджера</p>}
-            {!manager && response.status === 'unknown' && response.journal?.status === 'saved'
-              && /ответ менеджера/i.test(response.answer) && !turns.slice(index + 1).some(turn => turn.manager)
+            {!manager && response.journal?.status === 'saved' && response.journal.manager_request && response.journal.event_id
+              && !turns.some(turn => turn.manager && turn.replyToEventId === response.journal?.event_id)
               && <p className="muted" role="status" data-manager-wait="pending">
                 Вопрос передан менеджеру. Ответ появится в этом чате, страницу обновлять не нужно.</p>}
             {validComparison(response.comparison) ? <>
