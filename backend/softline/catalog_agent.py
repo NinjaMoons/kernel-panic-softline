@@ -168,12 +168,13 @@ class CatalogAgent:
 
     def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None):
         from .agent_evidence import EvidenceTools
+        from .journal import _tool_observation
 
         local = getattr(self.provider, "profile", "") == "ollama"
         trace = {"mode": "open_weight_degraded" if local else "api_degraded",
                  "provider": self.provider_name, "model_applied": False, "model_calls": 0,
                  "model": getattr(self.provider, "model", None), "reasoning": getattr(self.provider, "effort", None),
-                 "prompt_version": PROMPT_VERSION, "schema_version": PROMPT_VERSION, "tool_names": [],
+                 "prompt_version": PROMPT_VERSION, "schema_version": PROMPT_VERSION, "tool_names": [], "tool_observations": [],
                  "input_tokens": 0, "output_tokens": 0, "provider_cost_usd": "0", "repair_count": 0}
         revision = catalog.manifest()["revision"]
         if not self._approved(message, revision):
@@ -247,6 +248,8 @@ class CatalogAgent:
                     if answer.action == "fact" and answer.ref in evidence.rows and simple_question and answer.ref not in assessments:
                         assessments[answer.ref] = evidence.check(answer.ref)
                         trace["server_checked"] = assessments[answer.ref].get("status") == "checked"
+                        if safe := _tool_observation("check", "server_check", assessments[answer.ref]):
+                            trace["tool_observations"].append(safe)
                     result = self._finish(answer, evidence, needs, assessments, drafts, handoff)
                     if result is None:
                         trace["model_status"] = "unverified_plan"
@@ -260,6 +263,7 @@ class CatalogAgent:
                 proposal = normalize_tool_call(call.name, call.arguments, schemas=SCHEMAS)
                 if not proposal.ok:
                     observation = {"status": "invalid_arguments"}
+                    safe = _tool_observation(call.name, "validation", observation)
                 else:
                     name, args = proposal.name, proposal.arguments
                     signature = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
@@ -289,6 +293,9 @@ class CatalogAgent:
                                            else "preview_prepared"}
                         else:
                             observation = {"status": "unconfirmed"}
+                    safe = _tool_observation(name, "dispatch", observation, args.get("field"))
+                if safe:
+                    trace["tool_observations"].append(safe)
                 inputs = turn.next_input(inputs, {call.call_id: observation})
             else:
                 trace["model_status"] = "round_limit"

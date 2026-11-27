@@ -66,6 +66,15 @@ _TELEMETRY = {
                       "unknown_attempt", "conflicting_usage"},
 }
 _API_TOOLS = {"search", "read", "check", "draft", "handoff"}
+_TOOL_STATUSES = {
+    "search": {"invalid_query", "restricted", "search_failed", "exact_not_found_in_snapshot",
+               "ambiguous", "exact_found", "results", "no_relevant_results"},
+    "read": {"verified", "unknown", "restricted"},
+    "check": {"checked", "unverified"},
+    "handoff": {"prepared"},
+    "draft": {"needs_manager", "preview_prepared", "unconfirmed"},
+}
+_TOOL_FIELDS = set(_CATALOG_LOCATORS) | {"/price", "/currency", "/available", "/offer_id", "/vendor_code"}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS softline_journal (
     number INTEGER PRIMARY KEY,
@@ -176,9 +185,29 @@ def _cost(value):
         return None
 
 
+def _tool_observation(name, stage, outcome, field=None):
+    status = outcome.get("status")
+    if stage == "validation" and status == "invalid_arguments":
+        return {"name": _enum(name, _API_TOOLS) or "unknown", "stage": stage, "status": status}
+    if (not _enum(name, _API_TOOLS) or not _enum(stage, {"dispatch", "server_check"})
+            or (stage == "server_check" and name != "check") or not _enum(status, _TOOL_STATUSES[name])):
+        return None
+    item = {"name": name, "stage": stage, "status": status}
+    if name == "read" and _enum(field, _TOOL_FIELDS):
+        item["field"] = field
+    if name == "check" and (verdict := _enum(outcome.get("verdict"), {"supported", "contradicted", "unknown"})):
+        item["verdict"] = verdict
+    return item
+
+
 def _approved_telemetry(raw):
     raw = raw if isinstance(raw, Mapping) else {}
     tools = raw.get("tool_names")
+    observations = raw.get("tool_observations")
+    if isinstance(observations, list):
+        from .catalog_agent import MAX_STEPS
+        observations = [safe for item in observations[:MAX_STEPS] if isinstance(item, Mapping)
+                        and (safe := _tool_observation(item.get("name"), item.get("stage"), item, item.get("field")))]
     google = raw.get("provider") == "gemini"
     response_id = raw.get("provider_response_id") or raw.get("response_id")
     return {
@@ -187,7 +216,8 @@ def _approved_telemetry(raw):
         **{key: _milliseconds(raw.get(key)) for key in ("retrieval_ms", "model_ms", "elapsed_ms")},
         "model": _identifier(raw.get("model")),
         "provider_cost_usd": _cost(raw.get("provider_cost_usd")),
-        **{key: raw[key] for key in ("model_reached", "model_called", "model_applied") if type(raw.get(key)) is bool},
+        **{key: raw[key] for key in ("model_reached", "model_called", "model_applied", "server_checked")
+           if type(raw.get(key)) is bool},
         **{key: _count(raw[key]) for key in ("tool_calls", "tool_rounds", "repair_count", "reasoning_tokens",
                                              "cached_input_tokens") if key in raw},
         **{key: _identifier(raw[key]) for key in ("prompt_version", "schema_version", "tool_schema_version") if key in raw},
@@ -198,6 +228,7 @@ def _approved_telemetry(raw):
                                          or (isinstance(response_id, str) and bool(response_id.strip())))}
            if google else {}),
         **({"tool_names": [name for name in tools[:20] if _enum(name, _API_TOOLS)]} if isinstance(tools, list) else {}),
+        **({"tool_observations": observations} if isinstance(observations, list) else {}),
     }
 
 
