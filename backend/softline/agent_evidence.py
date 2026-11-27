@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from .enrichment_contract import CatalogScope, EvidenceRef, SourceAnchor, content_digest
 from .enrichment_sources import _ALLOWED, _store_url, build_anchor
 from .journal import _catalog_card_url, _redact, _source_url
+from .license_facts import license_lifecycle
 from .local_discovery import LocalDiscovery
 from .windows_family import desktop_windows_conflicts
 
@@ -15,6 +16,7 @@ from .windows_family import desktop_windows_conflicts
 _IDENTIFIER = re.compile(r"[\w][\w.+:/-]{0,119}", re.UNICODE)
 _OS = "/attrs/Операционная система"
 _SEATS = "/attrs/К-во пользователей"
+_LICENSE = "/attrs/Тип лицензии"
 _EXTRA = {"/price", "/currency", "/available", "/offer_id", "/vendor_code"}
 PUBLIC_CATALOG_FIELDS = tuple(sorted(set(_ALLOWED) | _EXTRA))
 _WINDOWS_EDITION = re.compile(
@@ -272,6 +274,25 @@ class EvidenceTools:
                 result["related"] = related
         return result
 
+    def _license_condition(self, row, target):
+        condition = {"key": "license_kind", "status": "unknown"}
+        if target not in ("new", "renewal"):
+            return condition
+        title = self._anchor(row, "/name") if "/name" in self.allowed_fields else None
+        typed = self._anchor(row, _LICENSE) if _LICENSE in self.allowed_fields else None
+        # A hidden title cannot supply the required license context for a "Full" attribute.
+        # A contradictory unexportable field can veto, but can never prove or disclose a type.
+        fact = license_lifecycle({"name": title.value if title else "",
+                                  "attrs": {"Тип лицензии": typed.value} if typed else {}})
+        if fact.kind != license_lifecycle(row).kind:
+            return condition
+        anchor = {"name": title, "attrs.Тип лицензии": typed}.get(fact.locator)
+        if anchor:
+            condition.update(field=anchor.evidence.locator, content_sha256=anchor.evidence.content_sha256)
+            if fact.kind in ("new", "renewal"):
+                condition["status"] = "supported" if fact.kind == target else "contradicted"
+        return condition
+
     def check(self, ref: str) -> dict:
         row = self._current(ref)
         reads = {field: anchor for (key, field), anchor in self._reads.items() if key == ref}
@@ -281,6 +302,9 @@ class EvidenceTools:
         conditions = []
         for key, target in self.requirements.items():
             if target is None:
+                continue
+            if key == "license_kind":
+                conditions.append(self._license_condition(row, target))
                 continue
             locator = _OS if key == "platform" else _NUMERIC_FIELDS.get(key)
             anchor = self._anchor(row, locator) if locator in self.allowed_fields else None

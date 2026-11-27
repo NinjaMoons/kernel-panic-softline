@@ -13,7 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from backend.metrics import Rates
 from .agent_clarification import choose_clarification
 from .agent_requirements import patch_requirements
-from .consultation import _result, _state
+from .consultation import FACT_QUESTION, _MAIL_SHORT_NEW, _license_request, _result, _state
+from .license_facts import _RENEWAL_REQUEST, lifecycle_intent
 from .journal import JournalConflict, _redact
 from .local_discovery import LocalDiscovery
 from .responses_runtime import OpenAIResponses, ResponsesError, function_tool
@@ -107,6 +108,45 @@ def requirements(message, previous):
         r"\b(?:windows|виндовс|виндоус|виндовз|linux|линукс)\b", message, re.I
     )):
         result["platform"] = "unresolved"
+    license_kind = old.get("license_kind")
+    if license_kind not in ("new", "renewal", "unresolved"):
+        license_kind = None
+    choices = set()
+    denied = set()
+    for clause in re.findall(r"[^.!?;]+[.!?;]?", message.casefold().replace("ё", "е")):
+        text = clause.strip(" .!;")
+        # A question about a card or a comparison does not choose a license.
+        # An explicit request for a commercial proposal can itself be phrased as a question.
+        quote_request = re.search(r"\b(?:кп|коммерческ\w*\s+предложени\w*)(?:\s+(?:на|для)\b|\s*:)", text)
+        if FACT_QUESTION.search(text.rstrip("?")) or (text.endswith("?") and not quote_request):
+            continue
+        intent = lifecycle_intent(text)
+        if intent.denied_new:
+            denied.add("new")
+        if intent.denied_renewal:
+            denied.add("renewal")
+        if intent.comparison:
+            if quote_request:
+                choices.add("unresolved")
+            continue
+        remaining, selected = _license_request(text)
+        if _MAIL_SHORT_NEW.fullmatch(text) or text in ("первичную", "новую"):
+            selected, remaining = "new", ""
+        if selected == "renewal" and not _RENEWAL_REQUEST.search(text):
+            continue
+        if selected in ("new", "renewal") and (not remaining.strip(" ,.!?") or quote_request or re.search(
+            r"\b(?:нуж(?:на|ен|но|ны)|хочу|хотим|ищу|требуется|выбира\w*|подбер\w*|купить|"
+            r"оформ\w*|только|именно|продли(?:ть|те))\b", text
+        )):
+            choices.add(selected)
+        elif selected == "ambiguous" and not denied:
+            choices.add("unresolved")
+    if choices:
+        license_kind = choices.pop() if len(choices) == 1 else "unresolved"
+    if denied and (not license_kind or license_kind in denied):
+        license_kind = "unresolved"
+    if license_kind:
+        result["license_kind"] = license_kind
     return result
 
 
