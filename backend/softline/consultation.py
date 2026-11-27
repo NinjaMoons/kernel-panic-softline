@@ -15,7 +15,7 @@ from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
 from .catalog_comparison import ComparisonRequest, compare_catalog_facts, comparison_positions
 from .knowledge import store_policy
-from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, renewal_expiry
+from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
 from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
 from .references import PLATFORM, SKU_REFERENCE
@@ -1724,12 +1724,18 @@ def _consult_single(
             "В каталоге подходящая услуга пока не подтверждена. Уточните продукт и желаемый уровень поддержки.",
             state, "A", "unknown",
         )
-    if not selected_offer_id and current["clarification"] == "purchase_term" and current["requirements"]:
-        correction = purchase_term("Нужна лицензия " + text)
-        if correction.duration and _words(correction.lookup_text) == "нужна лицензия":
-            previous = purchase_term(current["requirements"])
-            if previous.duration:
-                return _consult_single(catalog, previous.lookup_text.rstrip(" .!?") + " " + text)
+    term_scope = current["clarification"] == "purchase_term" or (current["path"] == "A" and current["candidate_ids"])
+    if term_scope and current["requirements"] and not (selected_offer_id or product_hint or discovery_hint):
+        if (clause := purchase_term_reply(text)) and (previous := purchase_term(current["requirements"])).duration:
+            if current["selected_offer_id"]:
+                current["clarification"] = "purchase_term"
+                return _result("Укажите артикул выбранной позиции и нужный срок лицензии.", current, "A", "clarify")
+            correction = purchase_term("Нужна лицензия " + clause)
+            if correction.ambiguous:
+                current.update(clarification="purchase_term", candidate_ids=[])
+                return _result("Уточните один срок для покупки лицензии.", current, "A", "clarify")
+            if correction.duration:
+                return _consult_single(catalog, previous.lookup_text.rstrip(" .!?") + " " + clause)
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
@@ -2115,6 +2121,8 @@ def _consult_single(
             "Показываю найденные позиции, чтобы сверить единицу лицензирования или точный артикул.",
             current, "A", "clarify", rows,
         )
+    if term.duration:
+        current["requirements"] = _short(text, 700)
     if len(rows) == 1:
         if not devices:
             current["selected_offer_id"] = rows[0]["offer_id"]

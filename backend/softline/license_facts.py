@@ -131,6 +131,10 @@ _TERM_OTHER_SUFFIX = re.compile(
     r"\s+(?:назад|(?:гаранти|техподдерж|поддержк|обновлен|достав|поставк|рассрочк)\w*)\b",
     re.IGNORECASE,
 )
+_TERM_REPLY_PREFIX = re.compile(
+    rf"^(?:(?:а\s+)?(?:теперь|тогда|точнее|уточню|лучше)\b[\s,:]+)?"
+    rf"(?:(?:нужна|нужен|нужно|хочу|возьму)\s+{_LICENSE_NOUN}\s+)?"
+)
 _RENEWAL_VERB = r"\b(?:продлени\w*|продлит(?:ь|е)|продлева\w*)\b"
 _RENEWAL_MENTION = (
     _RENEWAL_VERB + r"(?!\s+(?:техподдерж\w*|техническ\w*\s+поддерж\w*))"
@@ -242,6 +246,21 @@ def purchase_term(text: str) -> PurchaseTerm:
         before = before[:-1].rstrip()
     separator = " " if before and after and after[0] not in ".,!?:;" else ""
     return PurchaseTerm(duration, before + separator + after)
+
+
+def purchase_term_reply(text: str) -> str | None:
+    """Accept a complete relative term clause and leave other user intents alone."""
+    clause = _TERM_REPLY_PREFIX.sub("", _fold(text).rstrip(" .!?"), count=1)
+    if re.fullmatch(_TERM_VALUE, clause):
+        return "на " + clause
+    if not (match := _PURCHASE_TERM.match(clause)):
+        return None
+    tail = clause[match.end():]
+    if not tail or _TERM_ALTERNATIVE.fullmatch(tail):
+        return clause
+    if match["adjective"] and _TERM_SUBJECT.fullmatch(tail.strip()):
+        return clause
+    return None
 
 
 def _requested_expiry(text: str) -> Literal["expired", "active", "conflict"] | None:
