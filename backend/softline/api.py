@@ -301,6 +301,11 @@ def contest_profile(root: Path):
                 response.headers["Cache-Control"] = "no-store"
                 return journal.recent()
 
+            @app.get("/api/softline/journal/manager/repeated-gaps", dependencies=[Depends(access.require_manager)])
+            def repeated_gaps(response: Response, offset: int = Query(0, ge=0)):
+                response.headers["Cache-Control"] = "no-store"
+                return cases.repeated_catalog_gaps(offset)
+
             @app.get("/api/softline/journal/manager/cases/{event_id}", dependencies=[Depends(access.require_manager)])
             def open_manager_case(event_id: UUID, response: Response):
                 response.headers["Cache-Control"] = "no-store"

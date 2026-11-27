@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError, errorText } from '../api';
 import { isSessionUuid } from './sessionJournal';
+import { RepeatedCatalogGaps } from './RepeatedCatalogGaps';
 import {
   currentReceiptEpoch, forgetStoredQuoteRequestId, readStoredQuoteRequestId, rememberVerifiedQuoteRequestId,
 } from './quoteReceipt';
@@ -442,7 +443,7 @@ type ManagerCard = {
   zero_touch: boolean;
 };
 
-function ClientReply({ eventId }: { eventId: string }) {
+function ClientReply({ eventId, onReplied, showGoal }: { eventId: string; onReplied: () => void; showGoal?: boolean }) {
   const [card, setCard] = useState<ManagerCard | null>(null);
   const [text, setText] = useState('');
   const [notice, setNotice] = useState('');
@@ -479,6 +480,7 @@ function ClientReply({ eventId }: { eventId: string }) {
       setNotice(saved.replayed
         ? 'Этот ответ уже записан в сессию клиента.'
         : 'Ответ записан в сессию клиента. Общая справка при этом не публикуется.');
+      onReplied();
       const refreshed = await api<ManagerCard>(`/api/softline/journal/manager/cases/${eventId}`);
       setCard(refreshed);
     } catch (problem) {
@@ -492,6 +494,7 @@ function ClientReply({ eventId }: { eventId: string }) {
   return <form onSubmit={send}>
     {error && <p role="alert">{error}</p>}
     {card && <>
+      {showGoal && card.goal && <p>Запрос клиента — {card.goal}</p>}
       <p>{card.next_step}</p>
       <p>Нерешённый вопрос — {card.unresolved}</p>
       {card.document_status === 'recheck' && <p role="alert">Документ изменился. Прежний вывод нельзя повторить без новой проверки.</p>}
@@ -512,6 +515,7 @@ export function QuoteManager() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [journalEnabled, setJournalEnabled] = useState(false);
+  const [gapsVersion, setGapsVersion] = useState(0);
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(false);
   const [draftEvent, setDraftEvent] = useState<string>();
   const selectedEvent = useRef<{ id: string }>();
@@ -618,6 +622,9 @@ export function QuoteManager() {
         <button type="submit" disabled={busy}>Войти</button>
       </form>}
     </section>
+    {authenticated && journalEnabled && <RepeatedCatalogGaps refreshVersion={gapsVersion}
+      renderCase={(id, onSaved) => <ClientReply key={id} eventId={id} showGoal
+        onReplied={() => { onSaved(); setGapsVersion(v => v + 1); }} />} />}
     {authenticated && journalEnabled && <section aria-label="Журнал консультаций" className="panel pad">
       <h2>Журнал консультаций</h2>
       <button type="button" className="secondary" onClick={() => void refreshJournal()}>Загрузить записи</button>
@@ -628,7 +635,7 @@ export function QuoteManager() {
         <p>{new Date(event.created_at).toLocaleString('ru-RU')} · {event.outcome}</p>
         {event.sources.map((source, i) =>
           <p key={i}>Источник {source.offer_id || 'справка'} · {source.revision || 'версия не указана'}</p>)}
-        {event.outcome === 'manager_request' && <ClientReply eventId={event.event_id} />}
+        {event.outcome === 'manager_request' && <ClientReply eventId={event.event_id} onReplied={() => setGapsVersion(v => v + 1)} />}
         {knowledgeEnabled && event.outcome === 'manager_request' && <button type="button"
           onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </details>)}

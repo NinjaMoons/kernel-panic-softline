@@ -5,7 +5,9 @@ Troubleshooting Facts stay in the support resolver and are not a license model.
 A reply to this client is separate from publishing shared help.
 """
 
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from hashlib import sha256
 import json
 from uuid import UUID
@@ -15,7 +17,8 @@ from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .document_sources import CORPUS, REVISION
-from .journal import ConsultationJournal
+from .decision import CAPABILITY_LABELS
+from .journal import ConsultationJournal, _sources
 
 
 _CASE_SCHEMA = """
@@ -32,6 +35,27 @@ CREATE TABLE IF NOT EXISTS softline_manager_cases (
 )
 """
 _DOCUMENT_URLS = {row["url"] for row in CORPUS}
+_CATALOG_GAPS = CAPABILITY_LABELS | {
+    "цена", "валюта", "наличие", "поставка", "ОС", "тип лицензии", "срок лицензии",
+    "число пользователей", "число устройств", "единица для выбранного количества",
+    "противоречивые сведения о единице цены",
+}
+
+
+@dataclass
+class _OpenGap:
+    oldest_case: str
+    count: int = 0
+    dialogs: set = field(default_factory=set)
+
+
+def _catalog_origins(raw):
+    origins = {}
+    for source in _sources(json.loads(raw)):
+        sku, revision, url = source["offer_id"], source["revision"], source["url"]
+        if sku and revision and url and url.startswith("https://store.softline.ru/"):
+            origins.setdefault(sku, set()).add((revision, url))
+    return {sku: next(iter(sources)) for sku, sources in origins.items() if len(sources) == 1}
 
 
 def _ensure(db):
@@ -153,10 +177,52 @@ class ManagerCases:
 
     def __init__(self, journal: ConsultationJournal):
         self.journal = journal
+        with journal._db(write=True) as db:
+            _ensure(db)
+
+    def repeated_catalog_gaps(self, offset=0, limit=20):
+        """Counts over current open cases, never clients' questions, terms, answers or values."""
+        groups = {}
+        origins_for = lru_cache(maxsize=256)(_catalog_origins)
+        with self.journal._db() as db:
+            rows = db.execute("""
+                SELECT j.event_id, j.owner_hash, j.session_id,
+                       json_extract(j.payload, '$._manager_context') AS context,
+                       (SELECT json_group_array(json_object(
+                          'offer_id', json_extract(source.value, '$.offer_id'),
+                          'url', json_extract(source.value, '$.url'),
+                          'revision', json_extract(source.value, '$.revision')))
+                        FROM json_each(j.payload, '$.sources') source WHERE source.type='object') AS sources
+                FROM softline_journal j
+                LEFT JOIN softline_manager_cases c ON c.case_id=j.event_id
+                WHERE j.created_at>=? AND c.reply_request_id IS NULL
+                  AND json_extract(j.payload,'$.outcome')='manager_request'
+                  AND json_type(j.payload,'$._manager_context')='object'
+                ORDER BY j.number
+            """, (self.journal._cutoff(self.journal.clock()),))
+            for row in rows:
+                context = json.loads(row["context"])
+                # Revalidate old entries once per source set for this request.
+                for sku, (revision, url) in origins_for(row["sources"]).items():
+                    fields = context.get(sku)
+                    if not isinstance(fields, list):
+                        continue
+                    for field in {f for f in fields if isinstance(f, str) and f in _CATALOG_GAPS}:
+                        key = (sku, field, revision, url)
+                        if key not in groups:
+                            groups[key] = _OpenGap(row["event_id"])
+                        group = groups[key]
+                        group.count += 1
+                        group.dialogs.add((row["owner_hash"], row["session_id"]))
+        repeated = [{"offer_id": sku, "field": field, "catalog_revision": revision, "case_id": group.oldest_case,
+                     "open_cases": group.count, "dialogs": len(group.dialogs)}
+                    for (sku, field, revision, _), group in groups.items() if len(group.dialogs) >= 2]
+        repeated.sort(key=lambda g: (-g["dialogs"], -g["open_cases"], g["offer_id"], g["field"],
+                                     g["catalog_revision"], g["case_id"]))
+        return {"groups": repeated[offset:offset + limit], "total": len(repeated)}
 
     def open(self, event_id: UUID) -> dict:
         with self.journal._db(write=True) as db:
-            _ensure(db)
             row, body = _load_event(self.journal, db, event_id)
             basis = _basis(self.journal, db, row["owner_hash"], row["session_id"])
             case = db.execute(
@@ -183,7 +249,6 @@ class ManagerCases:
         if command.action != "reply":
             raise InvalidTransition("Для этой сессии доступен только ответ клиенту.")
         with self.journal._db(write=True) as db:
-            _ensure(db)
             row, body = _load_event(self.journal, db, event_id)
             case = db.execute(
                 "SELECT * FROM softline_manager_cases WHERE case_id=?", (row["event_id"],),
