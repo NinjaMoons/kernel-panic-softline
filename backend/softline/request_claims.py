@@ -1,0 +1,187 @@
+"""Idempotent consultation turns inside the existing private journal database."""
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+import json
+from uuid import UUID, uuid4
+
+from backend.access import digest
+from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _erased_scope, _json, _redact, _scope
+
+
+_TABLE = """
+CREATE TABLE IF NOT EXISTS softline_request_claims (
+    owner_hash TEXT NOT NULL, session_id TEXT NOT NULL, request_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, token TEXT NOT NULL, created_at TEXT NOT NULL,
+    base_event_id TEXT, status TEXT NOT NULL, event_id TEXT, response TEXT,
+    PRIMARY KEY (owner_hash, session_id, request_id)
+)
+"""
+
+
+def _installed(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='softline_request_claims'").fetchone()
+
+
+def erase_claims(db, owner_hash, session_id):
+    if _installed(db):
+        db.execute("DELETE FROM softline_request_claims WHERE owner_hash=? AND session_id=?", (owner_hash, session_id))
+
+
+def purge_claims(db, cutoff):
+    if _installed(db):
+        db.execute("""DELETE FROM softline_request_claims WHERE created_at < ? OR
+                   (event_id IS NOT NULL AND NOT EXISTS (
+                       SELECT 1 FROM softline_journal j WHERE j.event_id=softline_request_claims.event_id))""", (cutoff,))
+
+
+class ClaimConflict(JournalConflict):
+    def __init__(self, kind):
+        super().__init__(kind)
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class TurnClaim:
+    owner_hash: str = field(repr=False)
+    session_id: str
+    request_id: str
+    token: str = field(repr=False)
+    base_event_id: str | None
+    result: dict | None = field(default=None, repr=False)
+    previous_result: dict | None = field(default=None, repr=False)
+
+    @property
+    def key(self):
+        return self.owner_hash, self.session_id, self.request_id
+
+
+def _private_response(value):
+    if isinstance(value, dict):
+        return {key: _private_response(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_private_response(item) for item in value]
+    if isinstance(value, str):
+        # Consult was itself private. Keep source links that do not contain customer text.
+        from .journal import _source_url
+        if value.startswith(("https://", "http://")) and (url := _source_url(value)):
+            return url
+        return _redact(value, len(value))
+    return value
+
+
+class RequestClaims:
+    def __init__(self, journal: ConsultationJournal, *, pending_seconds=600):
+        if type(pending_seconds) is not int or not 1 <= pending_seconds <= 3600:
+            raise ValueError("invalid_claim_timeout")
+        self.journal = journal
+        self.pending_seconds = pending_seconds
+        with journal._db(write=True) as db:
+            db.execute(_TABLE)
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS softline_one_pending_turn
+                       ON softline_request_claims(owner_hash, session_id) WHERE status='pending'""")
+            db.execute("""CREATE INDEX IF NOT EXISTS softline_claims_age
+                       ON softline_request_claims(created_at)""")
+
+    def _assert_active(self, db, owner_hash, session_id, cutoff):
+        if db.execute("SELECT 1 FROM softline_journal_erased WHERE scope_digest=? AND erased_at>=?",
+                      (_erased_scope(owner_hash, session_id), cutoff)).fetchone():
+            raise JournalSessionErased("Journal session was erased")
+
+    @staticmethod
+    def _revision(db, owner_hash, session_id, cutoff):
+        row = db.execute("""SELECT event_id FROM softline_journal
+                         WHERE owner_hash=? AND session_id=? AND created_at>=? ORDER BY number DESC LIMIT 1""",
+                         (owner_hash, session_id, cutoff)).fetchone()
+        return row["event_id"] if row else None
+
+    def begin(self, scope, message, selected=None, *, expected_event_id=None):
+        """Short transaction; the caller executes any network work only after begin returns."""
+        owner, session, request = scope
+        owner_hash, session_id = _scope(owner, session)
+        request_id = str(UUID(str(request)))
+        expected = str(UUID(str(expected_event_id))) if expected_event_id is not None else None
+        fingerprint = digest(_json([message, selected, expected]))
+        key = (owner_hash, session_id, request_id)
+        now = self.journal.clock()
+        cutoff = self.journal._cutoff(now)
+        lease = (datetime.fromisoformat(now) - timedelta(seconds=self.pending_seconds)).isoformat()
+        with self.journal._db(write=True) as db:
+            self._assert_active(db, owner_hash, session_id, cutoff)
+            purge_claims(db, cutoff)
+            db.execute("""UPDATE softline_request_claims SET status='indeterminate'
+                       WHERE owner_hash=? AND session_id=? AND status='pending' AND created_at<=?""",
+                       (owner_hash, session_id, lease))
+            row = db.execute("""SELECT * FROM softline_request_claims
+                             WHERE owner_hash=? AND session_id=? AND request_id=?""", key).fetchone()
+            if row:
+                if row["fingerprint"] != fingerprint:
+                    raise ClaimConflict("input_conflict")
+                if row["status"] == "completed":
+                    return TurnClaim(*key, row["token"], row["base_event_id"], json.loads(row["response"]))
+                raise ClaimConflict("request_in_progress" if row["status"] == "pending" else "indeterminate")
+            if db.execute("""SELECT 1 FROM softline_journal WHERE owner_hash=? AND session_id=?
+                          AND request_id=? AND created_at>=?""", (*key, cutoff)).fetchone():
+                # Pre-migration entries lack the input fingerprint and full response.
+                raise ClaimConflict("legacy_request")
+            if db.execute("""SELECT 1 FROM softline_request_claims WHERE owner_hash=? AND session_id=?
+                          AND status='pending'""", (owner_hash, session_id)).fetchone():
+                raise ClaimConflict("session_busy")
+            base = self._revision(db, owner_hash, session_id, cutoff)
+            if expected is not None and expected != base:
+                raise ClaimConflict("stale_revision")
+            previous = db.execute("""SELECT c.response FROM softline_request_claims c JOIN softline_journal j
+                                  ON j.event_id=c.event_id WHERE c.owner_hash=? AND c.session_id=?
+                                  AND c.status='completed' ORDER BY j.number DESC LIMIT 1""",
+                                  (owner_hash, session_id)).fetchone()
+            token = str(uuid4())
+            db.execute("""INSERT INTO softline_request_claims
+                       (owner_hash,session_id,request_id,fingerprint,token,created_at,base_event_id,status)
+                       VALUES (?,?,?,?,?,?,?,'pending')""", (*key, fingerprint, token, now, base))
+            return TurnClaim(*key, token, base, previous_result=json.loads(previous["response"]) if previous else None)
+
+    def _current_claim(self, db, claim):
+        now = self.journal.clock()
+        cutoff = self.journal._cutoff(now)
+        self._assert_active(db, claim.owner_hash, claim.session_id, cutoff)
+        row = db.execute("""SELECT * FROM softline_request_claims
+                         WHERE owner_hash=? AND session_id=? AND request_id=? AND token=?""",
+                         (*claim.key, claim.token)).fetchone()
+        if not row or row["status"] == "indeterminate" or row["created_at"] < cutoff:
+            raise ClaimConflict("indeterminate")
+        if row["status"] != "completed":
+            elapsed = datetime.fromisoformat(now) - datetime.fromisoformat(row["created_at"])
+            if elapsed.total_seconds() >= self.pending_seconds:
+                raise ClaimConflict("indeterminate")
+            if self._revision(db, claim.owner_hash, claim.session_id, cutoff) != row["base_event_id"]:
+                raise ClaimConflict("stale_revision")
+        return row
+
+    def check_active(self, claim):
+        """Close the short read transaction before each model boundary or local effect."""
+        with self.journal._db() as db:
+            if self._current_claim(db, claim)["status"] != "pending":
+                raise ClaimConflict("request_completed")
+
+    def finish(self, claim, message, result, *, outcome=None, continuation=None):
+        """Commit the event (including a manager request), state and replay value together."""
+        with self.journal._db(write=True) as db:
+            row = self._current_claim(db, claim)
+            if row["status"] == "completed":
+                return json.loads(row["response"])
+            if _redact(message, len(message)) != message:
+                result = _private_response(result)
+                continuation = _private_response(continuation)
+            event = self.journal._append(db, *claim.key, message, result, outcome, continuation)
+            response = {**result, "journal": {"status": "saved", "event_id": event["event_id"]}}
+            db.execute("""UPDATE softline_request_claims SET status='completed',event_id=?,response=?
+                       WHERE owner_hash=? AND session_id=? AND request_id=?""",
+                       (event["event_id"], _json(response), *claim.key))
+            return response
+
+    def abort(self, claim):
+        """Abandon uncertain work. The same request cannot spend or apply effects again."""
+        with self.journal._db(write=True) as db:
+            db.execute("""UPDATE softline_request_claims SET status='indeterminate'
+                       WHERE owner_hash=? AND session_id=? AND request_id=? AND token=? AND status='pending'""",
+                       (*claim.key, claim.token))

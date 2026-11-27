@@ -19,6 +19,8 @@ from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
+from .catalog_agent import catalog_agent_from_env
+from .chat_history import mount_chat_history
 from .consultation import _state, consult
 from .decision import apply_decision
 from .discovery_goals import actions as goal_actions
@@ -28,6 +30,7 @@ from .mail_scope import mail_attachment_reply
 from .manager_case import ManagerCases
 from .pdf_scope import pdf_request
 from .planning import local_planner
+from .request_claims import ClaimConflict, RequestClaims
 from .snapshots import SnapshotError, current_snapshot
 from .windows_family import windows_desktop_request
 
@@ -39,6 +42,7 @@ class Turn(BaseModel):
     selected_offer_id: str | None = Field(default=None, max_length=160)
     session_id: UUID | None = None
     request_id: UUID | None = None
+    expected_event_id: UUID | None = None
 
 
 class FinishSession(BaseModel):
@@ -124,12 +128,22 @@ class TimedCatalog:
     def recover(self, *args, **kwargs):
         return self._read(self.catalog.recover, *args, **kwargs)
 
+    def exact_identifier(self, *args, **kwargs):
+        return self._read(self.catalog.exact_identifier, *args, **kwargs)
+
+    def variants(self, *args, **kwargs):
+        return self._read(self.catalog.variants, *args, **kwargs)
+
+    def manifest(self):
+        return self.catalog.manifest()
+
 
 def contest_profile(root: Path):
     path = Path(os.getenv("IK5_SOFTLINE_INDEX") or root / "data" / "softline" / "index.sqlite3")
     snapshot_dir = os.getenv("IK5_SOFTLINE_SNAPSHOT_DIR")
     dist = root / "frontend" / "dist"
-    planner = local_planner()
+    agent = catalog_agent_from_env()
+    planner = local_planner() if agent is None else None
     published_hints = None
     if hint_path := os.getenv("IK5_SOFTLINE_QUESTION_HINTS_FILE"):
         from .enrichment_lookup import PublishedQuestionHints
@@ -148,12 +162,18 @@ def contest_profile(root: Path):
         raise ValueError("Softline session continuation requires the protected journal")
     if knowledge_enabled and not (quote_enabled and journal_enabled):
         raise ValueError("Softline knowledge feedback requires the protected manager screen and journal")
+    if agent is not None and not journal_enabled:
+        raise ValueError("Softline catalog agent requires the protected journal")
+    if agent is not None and not quote_enabled:
+        # The existing operator login/queue is mounted by the manager/quote feature.
+        raise ValueError("Softline catalog agent requires the protected manager screen (IK5_SOFTLINE_QUOTE=1)")
     access = Access("protected", os.getenv("IK5_MANAGER_PASSWORD", "")) if quote_enabled or journal_enabled else None
     journal = None
     if journal_enabled:
         journal_path = Path(os.getenv("IK5_SOFTLINE_JOURNAL_DB") or root / "data" / "softline" / "journal.sqlite3")
         idle = int(os.getenv("IK5_SOFTLINE_SESSION_IDLE_SECONDS", "120")) if memory_enabled else None
         journal = ConsultationJournal(journal_path, memory_idle_seconds=idle)
+    claims = RequestClaims(journal) if agent is not None else None
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -205,6 +225,8 @@ def contest_profile(root: Path):
         return owner
 
     if journal is not None:
+        mount_chat_history(app, journal, journal_owner)
+
         @app.get("/api/softline/journal/bootstrap")
         def initialize_journal(request: Request, response: Response):
             response.headers["Cache-Control"] = "no-store"
@@ -296,8 +318,10 @@ def contest_profile(root: Path):
             manifest["published_at"] = snapshot.published_at
             if snapshot.index_sha256:
                 manifest["index_sha256"] = snapshot.index_sha256
-        features = {"quote": quote_enabled, "model": planner is not None, "journal": journal_enabled,
+        features = {"quote": quote_enabled, "model": agent is not None or planner is not None, "journal": journal_enabled,
                     "knowledge": knowledge_enabled}
+        if agent is not None:
+            features["catalog_agent"] = "configured"
         if memory_enabled:
             features["session_memory"] = True
         if worker_seconds:
@@ -313,48 +337,55 @@ def contest_profile(root: Path):
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
         return {"offers": catalog().search(q, limit=limit)}
 
-    @app.post("/api/softline/consult")
-    def consultation(body: Turn, request: Request, response: Response):
-        started = perf_counter()
-        response.headers["Cache-Control"] = "no-store"
-        event_scope = None
-        if journal is not None:
-            owner = journal_owner(request)
-            event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
-        try:
-            continuation = None
-            previous_decision = body.state.get("decision") if isinstance(body.state, dict) else None
-            result = knowledge.answer(body.message) if knowledge and not body.selected_offer_id else None
-            planning = {}
+    def build_turn(body, previous, started, check_active=None):
+        state = body.state if agent is None else (previous or {}).get("state")
+        selected = body.selected_offer_id
+        if agent is not None and selected is not None:
+            known = _state(state)
+            shown = {row.get("offer_id") for row in (previous or {}).get("offers", []) if isinstance(row, dict)}
+            if selected not in shown and selected not in known["candidate_ids"] and selected != known["selected_offer_id"]:
+                raise HTTPException(409, "Этой позиции нет в текущей подборке. Обновите диалог.")
+        measured = None
+        result = None
+        planning = {}
+        if agent is not None:
+            measured = TimedCatalog(catalog())
+            try:
+                result, planning = agent.run(measured, body.message, previous, selected,
+                                             quote_enabled=quote_enabled, check_active=check_active)
+            except JournalConflict:
+                raise
+            except Exception:
+                # Provider progress is unknown after an unexpected runtime error.
+                # Preserve a usable rules response without starting another paid attempt.
+                local = getattr(getattr(agent, "provider", None), "profile", None) == "ollama"
+                planning = {"mode": "open_weight_degraded" if local else "api_degraded",
+                            "model_status": "failed", "model_applied": False, "model_calls": None,
+                            "input_tokens": None, "output_tokens": None, "provider_cost_usd": "0" if local else None}
+        mode = "api_agent" if result is not None else "catalog_rules"
+        knowledge_lookup = False
+        if result is None:
+            result = knowledge.answer(body.message) if knowledge and not selected else None
             knowledge_lookup = result is not None
-            used_hint = False
             if knowledge_lookup:
-                measured = None
-                result["state"] = _state(body.state)
+                result["state"] = _state(state)
+                mode = "reviewed_knowledge"
             else:
-                measured = TimedCatalog(catalog())
-                result = consult(measured, body.message, body.state, selected_offer_id=body.selected_offer_id)
+                measured = measured or TimedCatalog(catalog())
+                result = consult(measured, body.message, state, selected_offer_id=selected)
                 hint_lookup = published_hints.get() if published_hints is not None else None
                 if hint_lookup and (enriched := hint_lookup.answer(measured, body.message, result)):
-                    result, used_hint = enriched, True
+                    result, mode = enriched, "question_hint"
                 if planner is not None:
-                    result, planning = planner.refine(measured, body.message, body.state, body.selected_offer_id, result)
+                    result, planning = planner.refine(measured, body.message, state, selected, result)
+                previous_decision = state.get("decision") if isinstance(state, dict) else None
                 apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
-                if continuation_enabled and (state := _continuation_state(result["state"])):
-                    try:
-                        continuation = {"revision": measured.catalog.manifest()["revision"], "state": state}
-                    except (HTTPException, sqlite3.Error):
-                        pass
-        except (HTTPException, sqlite3.Error):
-            if event_scope is not None:
-                try:
-                    journal.record(*event_scope, body.message, outcome="error")
-                except (JournalConflict, sqlite3.Error):
-                    pass
-            raise
-        mode = "reviewed_knowledge" if knowledge_lookup else "catalog_rules"
-        if used_hint:
-            mode = "question_hint"
+        continuation = None
+        if continuation_enabled and measured is not None and (saved_state := _continuation_state(result["state"])):
+            try:
+                continuation = {"revision": measured.manifest()["revision"], "state": saved_state}
+            except (HTTPException, sqlite3.Error):
+                pass
         result["telemetry"] = {
             "mode": mode,
             "retrieval_calls": measured.calls if measured else 0,
@@ -366,22 +397,66 @@ def contest_profile(root: Path):
         }
         result["features"] = {"quote": quote_enabled}
         if result["status"] == "clarify" and not result.get("actions"):
-            if actions := _clarification_actions(result["state"]):
+            if actions := _clarification_actions(_state(result["state"])):
                 result["actions"] = actions
-        if event_scope is not None:
+        return result, continuation, knowledge_lookup
+
+    @app.post("/api/softline/consult")
+    def consultation(body: Turn, request: Request, response: Response):
+        started = perf_counter()
+        response.headers["Cache-Control"] = "no-store"
+        event_scope = None
+        if journal is not None:
+            owner = journal_owner(request)
+            if claims is not None and (body.session_id is None or body.request_id is None):
+                raise HTTPException(422, "Для этого диалога нужны session_id и request_id.")
+            event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
+        claim = None
+        try:
+            if claims is not None:
+                claim = claims.begin(event_scope, body.message, body.selected_offer_id, expected_event_id=body.expected_event_id)
+                if claim.result is not None:
+                    return claim.result
+            result, continuation, knowledge_lookup = build_turn(
+                body, claim.previous_result if claim else None, started,
+                check_active=(lambda: claims.check_active(claim)) if claim else None,
+            )
+            if event_scope is None:
+                return result
+            outcome = "manager_request" if result.pop("escalate", None) or (knowledge_lookup and result["status"] == "unknown") else None
+            if claim is not None:
+                return claims.finish(claim, body.message, result, outcome=outcome, continuation=continuation)
             try:
-                outcome = "manager_request" if result.pop("escalate", None) or (
-                    knowledge_lookup and result["status"] == "unknown"
-                ) else None
                 event = journal.record(*event_scope, body.message, result, outcome=outcome, continuation=continuation)
                 result["journal"] = {"status": "saved", "event_id": event["event_id"]}
-            except JournalSessionErased:
-                raise HTTPException(409, "История диалога удалена. Начните новый диалог.")
-            except JournalConflict:
-                raise HTTPException(409, "Этот идентификатор уже относится к другой реплике.")
             except sqlite3.Error:
                 result["journal"] = {"status": "unavailable"}
-        return result
+            return result
+        except JournalSessionErased:
+            raise HTTPException(409, "История диалога удалена. Начните новый диалог.") from None
+        except ClaimConflict as error:
+            if claim is not None:
+                claims.abort(claim)
+            detail = {
+                "request_in_progress": "Эта реплика уже обрабатывается.",
+                "session_busy": "Дождитесь ответа на предыдущую реплику.",
+                "stale_revision": "Диалог уже изменился. Обновите его перед продолжением.",
+                "indeterminate": "Обработка предыдущей попытки прервалась. Обновите диалог.",
+            }.get(error.kind, "Этот идентификатор уже относится к другой реплике.")
+            raise HTTPException(409, detail, headers={"Cache-Control": "no-store"}) from None
+        except JournalConflict:
+            if claim is not None:
+                claims.abort(claim)
+            raise HTTPException(409, "Этот идентификатор уже относится к другой реплике.") from None
+        except Exception:
+            if claim is not None:
+                claims.abort(claim)
+            elif event_scope is not None and claims is None:
+                try:
+                    journal.record(*event_scope, body.message, outcome="error")
+                except (JournalConflict, sqlite3.Error):
+                    pass
+            raise
 
     if (dist / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")

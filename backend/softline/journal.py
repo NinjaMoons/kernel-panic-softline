@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 from backend.access import digest
 from backend.store import now
+from .enrichment_sources import _ALLOWED as _CATALOG_LOCATORS
 
 
 _EMAIL = re.compile(r"(?<![\w.])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -23,6 +24,7 @@ _INTERNATIONAL_PHONE = re.compile(r"(?<!\w)\+[1-9](?:[ ().-]*\d){7,14}(?!\d)")
 _CARD = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 _URL = re.compile(r"https?://[^\s<>]+", re.I)
 _KEY = re.compile(r"(?<!\w)(?:sk-(?:proj-)?|gh[pousr]_|github_pat_)[\w-]{18,}", re.I)
+_GOOGLE_KEY = re.compile(r"(?<!\w)(?:AIza[A-Za-z0-9_-]{30,}|AQ\.[A-Za-z0-9_-]{30,})")
 _BEARER = re.compile(r"\b(?:bearer|basic)\s+[a-z0-9._+/=-]{4,}", re.I)
 _HEADER = re.compile(r"\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+", re.I)
 _CREDENTIAL = re.compile(
@@ -42,14 +44,28 @@ _ACTORS = {"client", "manager"}
 _STATUSES = {"answered", "results", "clarify", "unknown"}
 _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request", "manager_reply"}
 _TELEMETRY = {
-    "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge", "question_hint"},
+    "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge", "question_hint",
+             "api_agent", "api_degraded", "open_weight_agent", "open_weight_degraded"},
     "model_status": {
         "busy", "cooldown", "timeout", "private_input", "ok", "invalid", "provider_or_schema_error",
         "unverified_plan", "clarify", "unconfirmed",
+        "applied", "completed", "degraded", "restricted", "budget_stop", "incomplete", "max_output_tokens",
+        "refused", "refusal", "content_filter", "invalid_key", "permission_denied", "not_found", "rate_limit",
+        "model_not_found", "insufficient_credits", "schema_error", "transport", "provider_http_error",
+        "invalid_response", "invalid_tool_call", "empty_response", "failed", "cancelled", "in_progress", "queued",
+        "outbound_blocked", "missing_key", "no_progress", "round_limit",
     },
     "model_action": {"discover", "find_product", "inspect_offer", "clarify"},
     "model_tool": {"discover", "find_product", "inspect_offer"},
+    "provider": {"openai", "gemini", "ollama"},
+    "profile": {"api", "openai", "openai_responses", "local", "ollama", "gemini"},
+    "reasoning_effort": {"low", "medium", "high"},
+    "reasoning": {"low", "medium", "high"},
+    "budget_reason": {"unknown_rates", "run_budget_exhausted", "preflight_budget_exhausted", "oversize_request",
+                      "unbounded_request", "invalid_cap", "invalid_phase", "persistent_path_required",
+                      "unknown_attempt", "conflicting_usage"},
 }
+_API_TOOLS = {"search", "read", "check", "draft", "handoff"}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS softline_journal (
     number INTEGER PRIMARY KEY,
@@ -90,7 +106,7 @@ def _redact(value, limit):
     text = value[:16_000]
     for pattern, replacement in (
         (_PEM, "[credential]"), (_HEADER, "[credential]"), (_URL, "[url]"), (_BEARER, "[credential]"),
-        (_CREDENTIAL, r"\1[credential]"), (_KEY, "[credential]"), (_EMAIL, "[email]"),
+        (_CREDENTIAL, r"\1[credential]"), (_KEY, "[credential]"), (_GOOGLE_KEY, "[credential]"), (_EMAIL, "[email]"),
         (_INTERNATIONAL_PHONE, "[phone]"), (_PHONE, "[phone]"), (_LOCAL_PHONE, "[phone]"), (_CARD, "[number]"),
     ):
         text = pattern.sub(replacement, text)
@@ -144,12 +160,21 @@ def _cost(value):
 
 def _approved_telemetry(raw):
     raw = raw if isinstance(raw, Mapping) else {}
+    tools = raw.get("tool_names")
     return {
         **{key: _enum(raw.get(key), choices) for key, choices in _TELEMETRY.items()},
         **{key: _count(raw.get(key)) for key in ("retrieval_calls", "model_calls", "input_tokens", "output_tokens")},
         **{key: _milliseconds(raw.get(key)) for key in ("retrieval_ms", "model_ms", "elapsed_ms")},
         "model": _identifier(raw.get("model")),
         "provider_cost_usd": _cost(raw.get("provider_cost_usd")),
+        **{key: raw[key] for key in ("model_reached", "model_called", "model_applied") if type(raw.get(key)) is bool},
+        **{key: _count(raw[key]) for key in ("tool_calls", "tool_rounds", "repair_count", "reasoning_tokens",
+                                             "cached_input_tokens") if key in raw},
+        **{key: _identifier(raw[key]) for key in ("prompt_version", "schema_version", "tool_schema_version") if key in raw},
+        **{key: value for key, prefix in (("provider_request_id", "req_"), ("response_id", "resp_"),
+                                          ("provider_response_id", "resp_"))
+           if (value := _identifier(raw.get(key))) and value.startswith(prefix)},
+        **({"tool_names": [name for name in tools[:20] if _enum(name, _API_TOOLS)]} if isinstance(tools, list) else {}),
     }
 
 
@@ -162,7 +187,15 @@ def _sources(raw):
             continue
         url, revision = _source_url(source.get("url")), _identifier(source.get("revision"))
         if url or revision:
-            sources.append({"offer_id": _identifier(source.get("offer_id")), "url": url, "revision": revision})
+            item = {"offer_id": _identifier(source.get("offer_id")), "url": url, "revision": revision}
+            locator, value = source.get("locator"), source.get("value")
+            if (item["offer_id"] and revision and url and url.startswith("https://store.softline.ru/")
+                    and url == source.get("url") and isinstance(locator, str)
+                    and (locator in _CATALOG_LOCATORS or locator in {"/price", "/currency", "/available", "/offer_id", "/vendor_code"})
+                    and isinstance(value, str) and 0 < len(value) <= 320 and value.isprintable()
+                    and _redact(value, 321) == value and source.get("content_sha256") == digest(value)):
+                item.update(locator=locator, value=value, content_sha256=source["content_sha256"])
+            sources.append(item)
     return sources
 
 
@@ -197,10 +230,14 @@ def _event(question, result, outcome):
     return body
 
 
-def _scope(owner, session_id):
+def _owner_hash(owner):
     if not isinstance(owner, str) or not _OWNER.fullmatch(owner):
         raise ValueError("Journal requires a server-verified owner")
-    return digest("softline-journal:" + owner), str(UUID(str(session_id)))
+    return digest("softline-journal:" + owner)
+
+
+def _scope(owner, session_id):
+    return _owner_hash(owner), str(UUID(str(session_id)))
 
 
 def _erased_scope(owner_hash, session_id):
@@ -267,7 +304,9 @@ class ConsultationJournal:
             )
         """, (self.max_entries,)).rowcount
         from .memory_layers import drop_orphaned_clusters
+        from .request_claims import purge_claims
         drop_orphaned_clusters(db)
+        purge_claims(db, cutoff)
         return expired + overflow
 
     def purge(self):
@@ -357,7 +396,9 @@ class ConsultationJournal:
                 (owner_hash, session_id),
             ).rowcount
             from .memory_layers import drop_orphaned_clusters
+            from .request_claims import erase_claims
             drop_orphaned_clusters(db)
+            erase_claims(db, owner_hash, session_id)
             return deleted
 
     def recent(self, *, limit=50):

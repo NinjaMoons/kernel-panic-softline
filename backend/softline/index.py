@@ -231,6 +231,24 @@ class Catalog:
                               source["revision"])
         return result[0] if result else None
 
+    def exact_identifier(self, identifier: str, namespace: str | None = None) -> tuple[str, list[dict]]:
+        """Read a whole-snapshot key without falling back to names, categories or FTS.
+
+        Two indexed matches suffice to prove a collision. Callers must compare the
+        raw identifier too: normalized keys discard punctuation.
+        """
+        clauses = {"offer_id": "offer_key = ?", "vendor_code": "vendor_key = ?",
+                   None: "(offer_key = ? OR vendor_key = ?)"}
+        key = _key(identifier)
+        if namespace not in clauses or not key:
+            raise ValueError("Invalid identifier or namespace")
+        with self._connect() as db:
+            db.execute("BEGIN")
+            revision = self._manifest(db)["revision"]
+            rows = db.execute("SELECT payload FROM offers WHERE " + clauses[namespace] + " LIMIT 2",
+                              (key, key) if namespace is None else (key,))
+            return revision, _records(rows, revision)
+
     def variants(self, offer_id: str, *, limit: int = 8) -> list[dict]:
         """List only offers that share the explicitly supplied source group."""
         with self._connect() as db:
