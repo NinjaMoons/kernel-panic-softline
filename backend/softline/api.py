@@ -185,6 +185,9 @@ def contest_profile(root: Path):
     def catalog():
         return open_catalog(resolve_snapshot())
 
+    if knowledge is not None:
+        knowledge.catalog_revision = lambda: catalog().manifest()["revision"]
+
     if quote_enabled:
         from .quote import mount_quote
         quote_db = Path(os.getenv("IK5_SOFTLINE_QUOTE_DB") or root / "data" / "softline" / "quote.sqlite3")
@@ -339,7 +342,9 @@ def contest_profile(root: Path):
                 result["actions"] = actions
         if event_scope is not None:
             try:
-                outcome = "manager_request" if knowledge_lookup and result["status"] == "unknown" else None
+                outcome = "manager_request" if result.pop("escalate", None) or (
+                    knowledge_lookup and result["status"] == "unknown"
+                ) else None
                 event = journal.record(*event_scope, body.message, result, outcome=outcome, continuation=continuation)
                 result["journal"] = {"status": "saved", "event_id": event["event_id"]}
             except JournalSessionErased:

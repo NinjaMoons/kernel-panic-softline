@@ -16,7 +16,8 @@ from backend.grounding import COMMERCIAL_CLAIM, UNTRUSTED
 from backend.intent import fold
 from backend.knowledge_intel.adapters import KnowledgeRecord, Revision, SourceRevision
 from backend.knowledge_intel.registry import (
-    StaleReview, active_knowledge, initialize, review, revoke_knowledge, stage_view, store_import,
+    StaleReview, active_knowledge, active_revision, initialize, review, revoke_knowledge, stage_view,
+    store_import,
 )
 from backend.store import Store, rows
 
@@ -94,16 +95,21 @@ class Decision(BaseModel):
 
 
 class FeedbackKnowledge:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, catalog_revision=None):
         self.store = Store(path, Dataset("softline-feedback-v1", {}, []), "protected")
+        self.catalog_revision = catalog_revision or (lambda: None)
         self.store.initialize()
         with self.store.transaction(write=True) as db:
             initialize(db)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS softline_feedback_origins (
-                    revision TEXT PRIMARY KEY, event_id TEXT NOT NULL, source_url TEXT NOT NULL
+                    revision TEXT PRIMARY KEY, event_id TEXT NOT NULL, source_url TEXT NOT NULL,
+                    catalog_revision TEXT
                 )
             """)
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(softline_feedback_origins)")}
+            if "catalog_revision" not in columns:
+                db.execute("ALTER TABLE softline_feedback_origins ADD COLUMN catalog_revision TEXT")
 
     def draft(self, event_id: UUID, answer: str, topic: HelpTopic):
         plain = " ".join(answer.split())
@@ -126,12 +132,21 @@ class FeedbackKnowledge:
         source = SourceRevision.from_record(record)
         revision = sha256(f"{source.revision}\n{topic.source_url}".encode()).hexdigest()
         source = source.model_copy(update={"revision": revision})
+        catalog_revision = self.catalog_revision()
         with self.store.transaction(write=True) as db:
-            entries = store_import(db, [source])
+            store_import(db, [source])
             db.execute("""
-                INSERT INTO softline_feedback_origins VALUES (?,?,?) ON CONFLICT(revision) DO NOTHING
-            """, (revision, str(event_id), topic.source_url))
-        return entries[0]
+                INSERT INTO softline_feedback_origins
+                    (revision, event_id, source_url, catalog_revision)
+                VALUES (?,?,?,?)
+                ON CONFLICT(revision) DO UPDATE SET catalog_revision=excluded.catalog_revision
+            """, (revision, str(event_id), topic.source_url, catalog_revision))
+            expected = active_revision(db, "kb", topic.source_id, self.store.dataset)
+            published = review(
+                db, kind="kb", source_id=topic.source_id, revision=revision,
+                decision="publish", expected_active_revision=expected, dataset=self.store.dataset,
+            )
+        return {**published, "source_url": topic.source_url}
 
     def entries(self):
         with self.store.transaction() as db:
@@ -164,17 +179,18 @@ class FeedbackKnowledge:
         topic = _help_topic(message)
         if topic is None:
             return None
+        current_revision = self.catalog_revision()
         with self.store.transaction() as db:
             article = active_knowledge(db).get(topic.source_id)
             approved = None
-            if article:
+            if article and current_revision:
                 since = (datetime.now(timezone.utc) - REVIEW_TTL).isoformat()
                 approved = db.execute("""
-                    SELECT o.source_url FROM softline_feedback_origins o
+                    SELECT o.source_url, o.catalog_revision FROM softline_feedback_origins o
                     JOIN intel_reviews r USING(revision)
                     WHERE o.revision=? AND r.kind='kb' AND r.source_id=? AND r.decision='publish' AND r.at>=?
-                    AND o.source_url=?
-                """, (article["revision"], topic.source_id, since, topic.source_url)).fetchone()
+                    AND o.source_url=? AND o.catalog_revision=?
+                """, (article["revision"], topic.source_id, since, topic.source_url, current_revision)).fetchone()
         if approved:
             return {
                 "path": "C", "status": "answered", "offers": [],
@@ -222,6 +238,8 @@ def feedback_router(knowledge, journal, access):
             return knowledge.draft(body.event_id, body.answer, topic)
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
+        except StaleReview as error:
+            raise HTTPException(409, str(error)) from None
 
     @router.post("/entries/{revision}")
     def decide(revision: Revision, body: Decision):

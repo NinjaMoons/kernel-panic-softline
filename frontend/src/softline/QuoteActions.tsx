@@ -382,6 +382,8 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
         ? 'Заявка добавлена в локальную очередь. Продолжайте консультацию.'
         : 'Черновик КП сохранён.'}</p>
       <a href={record.document_url} download>Скачать черновик КП</a>
+      {(record.status === 'draft_ready' || record.status === 'agent_closed') &&
+        <a href={record.document_url.replace(/\/document$/, '/invoice')} download>Скачать счёт</a>}
     </>}
     {error && <p role="alert">{error}</p>}
   </section>;
@@ -448,6 +450,19 @@ export function QuoteManager() {
     }
   }
 
+  async function closeQuote(id: string) {
+    setError('');
+    setBusy(true);
+    try {
+      await api(prefix + '/manager/requests/' + id + '/close', {});
+      await refresh();
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function login(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError('');
@@ -476,6 +491,7 @@ export function QuoteManager() {
         {queue.map(item => <details key={item.id} data-quote-request-id={item.id}>
           <summary>{item.lines[0]?.name} · требуется уточнение</summary>
           <QuoteDetails snapshot={item} />
+          <button type="button" onClick={() => void closeQuote(item.id)}>Подтвердить одним нажатием</button>
           {item.requirements && <p>Запрос клиента — {item.requirements}</p>}
           {!!item.history.length && <ul aria-label="История запроса">{item.history.map((entry, i) =>
             <li key={i}>{entry}</li>)}</ul>}

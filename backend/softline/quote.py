@@ -23,6 +23,7 @@ from backend.access import Access
 from backend.domain import money
 from backend.store import now, rows
 
+from .commercial import commercial_policy
 from .journal import _redact
 
 
@@ -146,8 +147,7 @@ def _line(offer: dict, quantity: int) -> dict:
             unresolved.append("противоречивые сведения о единице цены")
         elif available is True and source:
             unit = "лицензия"
-    if available is False:
-        unresolved.append("доступность позиции")
+    notices = ["нет в наличии"] if available is False else []
     if unresolved:
         price = None
     else:
@@ -167,7 +167,7 @@ def _line(offer: dict, quantity: int) -> dict:
         "quantity": quantity, "unit": unit, "period": period, "available": available,
         "price": money(price) if price is not None else None, "currency": currency,
         "amount": money(line_total) if line_total is not None else None,
-        "unresolved": unresolved,
+        "unresolved": unresolved, "notices": notices,
         **({"quantity_limits": limits} if limits else {}),
     }
 
@@ -193,10 +193,27 @@ def _snapshot(catalog, body: Selection):
             subtotals[line["currency"]] += Decimal(line["amount"])
     if revision != catalog.manifest()["revision"]:
         raise HTTPException(409, STALE)
+    policy = commercial_policy(" ".join(
+        part for part in (body.requirements, *body.history) if isinstance(part, str)
+    ))
+    discount_percent = None
+    if policy.percent is not None:
+        factor = (Decimal(100) - policy.percent) / Decimal(100)
+        subtotals = defaultdict(Decimal)
+        for line in lines:
+            if line["amount"] is None:
+                continue
+            discounted = money(Decimal(line["amount"]) * factor)
+            line["amount"] = discounted
+            line["discount_percent"] = f"{policy.percent:f}"
+            subtotals[line["currency"]] += Decimal(discounted)
+        discount_percent = f"{policy.percent:f}"
     pending = [
         {"offer_id": line["offer_id"], "fields": line["unresolved"]}
         for line in lines if line["unresolved"]
     ]
+    if policy.reason:
+        pending.append({"offer_id": lines[0]["offer_id"], "fields": [policy.reason]})
     return {
         "catalog_revision": revision,
         "lines": lines, "known_subtotals": {currency: money(total) for currency, total in subtotals.items()},
@@ -205,6 +222,7 @@ def _snapshot(catalog, body: Selection):
         "requirements": body.requirements, "history": body.history,
         "status": "needs_manager" if pending else "draft_ready",
         "manager_question": pending,
+        "discount_percent": discount_percent,
     }
 
 
@@ -268,18 +286,18 @@ def _with_redacted_context(snapshot):
 def _public(row):
     return {
         **_with_redacted_context(json.loads(row["payload"])),
-        "id": row["id"], "created_at": row["created_at"],
+        "id": row["id"], "created_at": row["created_at"], "status": row["status"],
         "document_url": f"{PREFIX}/requests/{row['id']}/document",
     }
 
 
-def _draft(current):
+def _draft(current, *, title="Черновик коммерческого предложения"):
     def escaped(value):
         return escape(str(value)) if value is not None else "Требует уточнения"
 
     def persisted_reasons(line):
-        if "unresolved" in line:
-            values = line["unresolved"]
+        if "unresolved" in line or "notices" in line:
+            values = [*(line.get("notices") or []), *(line.get("unresolved") or [])]
         else:
             offer_id = line.get("offer_id")
             values = []
@@ -296,8 +314,6 @@ def _draft(current):
         )
 
     def money_cell(line, key):
-        if line.get("available") is False:
-            return ""
         return escaped(line.get(key))
 
     table = "".join(
@@ -328,21 +344,29 @@ def _draft(current):
     )
     created = current.get("created_at")
     date = created[:10] if isinstance(created, str) else None
+    discount = current.get("discount_percent")
+    discount_note = f"<p>Скидка агента — {escape(str(discount))}%.</p>" if discount else ""
     return f"""<!doctype html><html lang="ru"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Черновик коммерческого предложения</title>
+<title>{escape(title)}</title>
 <style>body{{font:16px system-ui;max-width:960px;margin:2rem auto;padding:1rem}}
 table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid #bcc3ce;padding:.5rem;text-align:left}}</style>
-<h1>Черновик коммерческого предложения</h1>
-<p>Расчёт по снимку каталога. Для проверки менеджером. К оплате не предъявляется.</p>
+<h1>{escape(title)}</h1>
+<p>Расчёт по цене снимка каталога. Клиент получает его без отдельного подтверждения менеджера.</p>
+<p>Срок поставки не обещан. Его называет менеджер.</p>
+{discount_note}
 <p>Заказчик — {escaped(current.get('customer'))}<br>
 Дата — {escaped(date)}<br>Ревизия каталога — {escaped(current.get('catalog_revision'))}</p>
 <table><thead><tr><th>Артикул</th><th>Наименование</th><th>Количество</th><th>Единица</th>
 <th>Период</th><th>Цена</th><th>Валюта</th><th>Сумма</th><th>Причина</th></tr></thead>
 <tbody>{table}</tbody></table>
 {breakdown}
-<p>НДС, окончательный итог, условия оплаты, срок поставки и срок действия требуют уточнения.</p>
+<p>НДС, окончательный итог, условия оплаты и срок действия требуют уточнения. Срок поставки называет менеджер.</p>
 </html>"""
+
+
+def _invoice(current):
+    return _draft(current, title="Счёт")
 
 
 def mount_quote(app, catalog, db_path: Path, *, access: Access):
@@ -434,16 +458,44 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
         response.headers["Cache-Control"] = "no-store"
         return owned(request_id, request)
 
-    @router.get("/requests/{request_id}/document")
-    def document(request_id: UUID, request: Request):
+    def _html(body, filename):
         return Response(
-            _draft(owned(request_id, request)), media_type="text/html",
+            body, media_type="text/html",
             headers={
-                "Content-Disposition": 'attachment; filename="softline-quote-draft.html"',
+                "Content-Disposition": f'attachment; filename="{filename}"',
                 "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
             },
         )
+
+    @router.get("/requests/{request_id}/document")
+    def document(request_id: UUID, request: Request):
+        return _html(_draft(owned(request_id, request)), "softline-quote-draft.html")
+
+    @router.get("/requests/{request_id}/invoice")
+    def invoice(request_id: UUID, request: Request):
+        current = owned(request_id, request)
+        if current["status"] not in {"draft_ready", "agent_closed"}:
+            raise HTTPException(409, "Счёт собирается по подтверждённой цене каталога.")
+        return _html(_invoice(current), "softline-invoice.html")
+
+    @router.post("/manager/requests/{request_id}/close", dependencies=[Depends(access.require_manager)])
+    def close_request(request_id: UUID, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with _db(path, write=True) as db:
+            row = db.execute(
+                """
+                UPDATE softline_quote_requests SET status='agent_closed'
+                WHERE id=? AND status='needs_manager'
+                RETURNING *
+                """,
+                (str(request_id),),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(409, "Заявку уже нельзя закрыть одним нажатием.")
+        public = _public(row)
+        public["closed_by"] = "agent"
+        return public
 
     @router.post("/manager/login")
     def login(body: Login, request: Request, response: Response):

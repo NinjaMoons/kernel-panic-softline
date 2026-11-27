@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from . import backup_scope, discovery_goals, file_history, license_devices, mail_scope, pdf_scope, photo_editing
 from .accounting_family import AccountingRequest, accounting_request, matches_primary
 from .budget import BUDGET, budget_amount, unresolved_price_cap
+from .commercial import after_sale_decision, card_attribute, commercial_policy
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
 from .catalog_comparison import (
@@ -1951,6 +1952,61 @@ def _select_windows_desktop(catalog: SearchCatalog, request: WindowsDesktopReque
     return _result(f"Нашёл подтверждённые позиции для {request.canonical}.", scope, "A", "results", rows)
 
 
+_CARD_EXTRA = re.compile(
+    r"\b(?:цен\w*|срок\w*|пользовател\w*|сколько|операционн\w*|редакц\w*|верси\w*)\b"
+)
+
+
+def _card_offer(catalog, sku: str):
+    if offer := catalog.get(sku):
+        return offer
+    rows = catalog.search(sku, limit=8)
+    matched = [
+        row for row in rows
+        if sku in {_clean(_short(row.get(key), 128)) for key in ("offer_id", "vendor_code")}
+    ]
+    return matched[0] if len(matched) == 1 else None
+
+
+def _high_confidence_card(catalog, text: str, state: dict[str, Any]):
+    """Use one catalog field from the named card when both knowledge bases are silent."""
+    label = card_attribute(text)
+    if label is None:
+        return None
+    folded = _clean(text)
+    asks_license = "лиценз" in folded
+    asks_system = "системн" in folded and "требован" in folded
+    if (asks_license and asks_system) or _CARD_EXTRA.search(folded):
+        return None
+    references = list(SKU_REFERENCE.finditer(text))
+    if len(references) != 1:
+        result = _result(
+            "Для правил лицензии или системных требований нужен один артикул. Иначе подключаю менеджера.",
+            state, "C", "unknown",
+        )
+        result["escalate"] = True
+        return result
+    offer = _card_offer(catalog, references[0][1].rstrip("."))
+    attrs = (offer or {}).get("attrs") or {}
+    if label == "Тип лицензии":
+        values = [
+            attrs[key].strip() for key in ("Тип лицензии", "Модель лицензирования")
+            if isinstance(attrs.get(key), str) and attrs[key].strip()
+        ]
+        value = values[0] if len(values) == 1 else None
+    else:
+        raw = attrs.get(label)
+        value = raw.strip() if isinstance(raw, str) else None
+    if offer is None or not value:
+        result = _result(
+            "В карточке нет одного подтверждённого значения. Подключаю менеджера.",
+            state, "C", "unknown",
+        )
+        result["escalate"] = True
+        return result
+    return _result(f"{label} — {value}.", state, "C", "answered", [offer])
+
+
 def consult(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
@@ -2009,6 +2065,23 @@ def _consult_single(
     text = _clean(_short(message, 2400))
     if not text:
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
+    if sale := after_sale_decision(text):
+        result = _result(sale.answer, current, "C", sale.status)
+        result["sources"] = [{
+            "offer_id": "softline-after-sale", "url": sale.source_url, "revision": "help",
+        }]
+        if sale.escalate:
+            result["escalate"] = True
+        return result
+    policy = commercial_policy(text)
+    if policy.deferral or policy.reason:
+        result = _result(policy.answer, current, "C", "unknown")
+        result["escalate"] = True
+        return result
+    if policy.percent is not None:
+        return _result(policy.answer, current, "C", "answered")
+    if card := _high_confidence_card(catalog, text, current):
+        return card
     if correction := SKU_CORRECTION.fullmatch(text):
         old, new = correction["old"].rstrip("."), correction["new"].rstrip(".")
         marked = bool(correction["old_marker"] or correction["new_marker"])

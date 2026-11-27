@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from .feedback import _help_topic
 from .journal import ConsultationJournal, JournalConflict, _OUTCOMES, _PATHS, _json, _scope
+from .memory_layers import harvest_turns
 
 
 _MAX_ATTEMPTS = 3
@@ -218,14 +219,21 @@ class SessionMemory:
             job = self._claim()
             if job is None:
                 break
+            events = ()
             summary, first_at = None, None
             try:
-                events = self._inputs(job)
+                events = self._inputs(job) or ()
                 if events:
                     summary = _summarize(events)
                     first_at = min(row["created_at"] for row in events)
             except (ValueError, TypeError, AttributeError, sqlite3.Error):
                 pass
+            if events:
+                try:
+                    with self.journal._db(write=True) as db:
+                        harvest_turns(db, events)
+                except (ValueError, TypeError, AttributeError, sqlite3.Error, json.JSONDecodeError):
+                    pass
             stats[self._finish(job, summary, first_at)] += 1
         return stats
 

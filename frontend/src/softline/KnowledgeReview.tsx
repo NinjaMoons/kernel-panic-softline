@@ -146,7 +146,7 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
           readOnly={!context.editable} value={answer} onChange={event => setAnswer(event.target.value)} />
       </label>
       <p><a href={context.source_url} target="_blank" rel="noreferrer">Официальная справка Softline</a></p>
-      {acceptedHere && <p role="status">Сервер подтвердил сохранение ответа.</p>}
+      {acceptedHere && <p role="status">Сервер подтвердил сохранение ответа. Следующий клиент получит его сразу, отдельная проверка старшего не нужна.</p>}
       {saveError && <p role="alert">{saveError}</p>}
       <button type="submit" disabled={busy || acceptedHere}>Сохранить черновик ответа</button>
     </form>}

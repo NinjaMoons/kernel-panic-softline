@@ -38,11 +38,13 @@ def _priced(snapshot):
 
 def _withheld(snapshot):
     line = snapshot["lines"][0]
-    assert snapshot["status"] == "needs_manager"
-    assert snapshot["known_subtotals"] == {}
+    assert snapshot["status"] == "draft_ready"
+    assert snapshot["known_subtotals"] == {"RUB": "199.98"}
+    assert snapshot["delivery_terms"] is None
     assert line["available"] is False
-    assert line["price"] is None and line["amount"] is None
-    assert snapshot["manager_question"] == [{"offer_id": "A", "fields": ["доступность позиции"]}]
+    assert line["price"] == "99.99" and line["amount"] == "199.98"
+    assert line["notices"] == ["нет в наличии"]
+    assert snapshot["manager_question"] == []
 
 
 @pytest.mark.parametrize(("start", "flipped", "priced_first"), [
@@ -103,20 +105,21 @@ def test_mixed_draft_keeps_only_confirmed_amounts_for_missing_or_unknown_availab
         preview = client.post(PREFIX + "/preview", json=selection).raise_for_status().json()
         lines = {line["offer_id"]: line for line in preview["lines"]}
         assert lines["OUT"]["available"] is False
-        assert lines["OUT"]["price"] is None and lines["OUT"]["amount"] is None
+        assert lines["OUT"]["price"] == "99.99" and lines["OUT"]["amount"] == "99.99"
+        assert lines["OUT"]["notices"] == ["нет в наличии"]
         assert lines["IN"]["amount"] == "15.20" and lines["OLD"]["amount"] == "5.00"
         assert lines["OLD"]["available"] is None and lines["UNK"]["available"] is None
         assert lines["UNK"]["amount"] == "1.00"
-        assert preview["status"] == "needs_manager"
-        assert preview["known_subtotals"] == {"EUR": "15.20", "RUB": "6.00"}
-        assert preview["manager_question"] == [{"offer_id": "OUT", "fields": ["доступность позиции"]}]
+        assert preview["status"] == "draft_ready"
+        assert preview["known_subtotals"] == {"EUR": "15.20", "RUB": "105.99"}
+        assert preview["manager_question"] == []
         request = {
             **selection, "request_id": str(uuid4()), "confirmed": True,
             "confirmation": preview["confirmation"],
         }
         created = client.post(PREFIX + "/confirm", json=request).raise_for_status().json()
-        assert created["known_subtotals"] == {"EUR": "15.20", "RUB": "6.00"}
-        assert created["lines"][0]["price"] is None and created["lines"][0]["amount"] is None
+        assert created["known_subtotals"] == {"EUR": "15.20", "RUB": "105.99"}
+        assert created["lines"][0]["price"] == "99.99" and created["lines"][0]["amount"] == "99.99"
         assert client.post(PREFIX + "/confirm", json=request).raise_for_status().json() == created
 
 
@@ -144,15 +147,18 @@ def test_same_revision_true_to_false_requires_fresh_confirmation(tmp_path, avail
         assert "Обновите предпросмотр" in stale.json()["detail"]
 
         blocked = client.post(PREFIX + "/preview", json=selection).raise_for_status().json()
-        assert blocked["status"] == "needs_manager"
-        assert blocked["known_subtotals"] == {}
+        assert blocked["status"] == "draft_ready"
+        assert blocked["known_subtotals"] == {"RUB": "199.98"}
         assert blocked["lines"][0]["available"] is False
-        assert blocked["lines"][0]["price"] is None and blocked["lines"][0]["amount"] is None
-        assert blocked["manager_question"] == [{"offer_id": "A", "fields": ["доступность позиции"]}]
+        assert blocked["lines"][0]["price"] == "99.99" and blocked["lines"][0]["amount"] == "199.98"
+        assert blocked["lines"][0]["notices"] == ["нет в наличии"]
+        assert blocked["delivery_terms"] is None
         request["confirmation"] = blocked["confirmation"]
         created = client.post(PREFIX + "/confirm", json=request).raise_for_status().json()
-        assert created["status"] == "needs_manager" and created["known_subtotals"] == {}
-        assert created["lines"][0]["price"] is None and created["lines"][0]["amount"] is None
+        assert created["status"] == "draft_ready" and created["known_subtotals"] == {"RUB": "199.98"}
+        assert created["lines"][0]["price"] == "99.99" and created["lines"][0]["amount"] == "199.98"
+        invoice = client.get(f"{PREFIX}/requests/{created['id']}/invoice")
+        assert invoice.status_code == 200 and "99.99" in invoice.text and "Срок поставки не обещан" in invoice.text
         assert client.post(PREFIX + "/confirm", json=request).raise_for_status().json() == created
         reused = {**request, "request_id": str(uuid4())}
         assert client.post(PREFIX + "/confirm", json=reused).status_code == 409
