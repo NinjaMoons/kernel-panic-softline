@@ -19,6 +19,7 @@ from .catalog_comparison import (
 from .knowledge import store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
 from .mail_scope import MAIL_SERVER
+from .office_family import office_family_detail, office_family_question, office_home_edition, office_home_windows_request
 from .purpose import desktop_guest_detail, desktop_guest_question, discover_purpose, purpose_conflict
 from .recovery import title_has_name
 from .references import PLATFORM, SKU_REFERENCE
@@ -26,6 +27,7 @@ from .scientific import (
     SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, confirms_license_duration,
     discover_scientific_purpose, requested_license_duration,
 )
+from .windows_family import windows_family, windows_server_release_reply, windows_use_case
 
 
 Offer = dict[str, Any]
@@ -2016,6 +2018,42 @@ def _consult_single(
     if discovery_hint:
         discovery_state = current if current["path"] == "B" else _state(None)
         return _discover(catalog, discovery_hint + ". " + text, discovery_state)
+    if not (selected_offer_id or current["selected_offer_id"] or product_hint):
+        office_followup = current["clarification"] == "office_family" and office_family_detail(text)
+        family = None if office_followup else windows_family(text)
+        if current["clarification"] == "windows_family":
+            if current["query"] == "windows server":
+                if release := windows_server_release_reply(text.removeprefix("windows server ")):
+                    no_cal = " без CAL" if NO_CAL.search(current["requirements"]) else ""
+                    return _consult_single(catalog, f"Windows Server {release}{no_cal}")
+            elif current["query"] == "windows" and (use_case := windows_use_case(text)):
+                family = "windows server" if use_case == "server" else "windows desktop"
+        if family:
+            scope = _state({"query": family, "requirements": text, "clarification": "windows_family"})
+            if family == "windows server":
+                prefix = "Подбираю серверную лицензию без CAL. " if NO_CAL.search(text) else ""
+                question = prefix + "Уточните версию и редакцию Windows Server или назначение сервера."
+            elif family == "windows desktop":
+                question = "Какую версию и редакцию Windows вы рассматриваете для рабочих ПК?"
+            else:
+                question = "Windows нужна для рабочих ПК или для сервера?"
+            return _result(question, scope, "A", "clarify")
+        office_request = text
+        if office_followup:
+            office_request = current["requirements"].rstrip(" .!?") + " " + text
+        if question := office_family_question(office_request):
+            scope = _state({"query": "microsoft office", "requirements": office_request, "clarification": "office_family"})
+            if office_home_windows_request(office_request):
+                rows = catalog.search("microsoft office для дома", limit=3, accepts=lambda row: (
+                    row.get("available") is True and office_home_edition(row["name"])
+                    and license_lifecycle(row).kind == "new" and license_devices.fixed_package_size(row) == 1
+                    and license_devices.supports_devices(row, 1) and _documented_catalog_platform(row, "windows")
+                ))
+                if rows:
+                    scope.update(clarification="", candidate_ids=[row["offer_id"] for row in rows])
+                    return _result("Нашёл домашнюю лицензию Microsoft Office для Windows на один ПК.",
+                                   scope, "A", "results", rows)
+            return _result(question, scope, "A", "clarify")
     exact_selection = _short(selected_offer_id, 128)
     if exact_selection and exact_selection not in current["candidate_ids"]:
         return _result("Выберите один из вариантов текущей подборки.", current, "C", "clarify")

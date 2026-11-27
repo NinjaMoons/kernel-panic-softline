@@ -48,7 +48,7 @@ def _continuation_state(raw):
     if state["clarification"] not in {
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
         "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "cal_scope", "purchase_term", "price_cap",
-        "desktop_guest", "mail_scope", "mail_attachment",
+        "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "office_family",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
@@ -69,6 +69,8 @@ def _clarification_actions(state):
         labels = ("Подписка ещё действует", "Подписка просрочена") if state["license_kind"] == "renewal" else (
             "Первичная лицензия", "Продление подписки",
         )
+    elif state["clarification"] == "windows_family" and state["query"] == "windows":
+        labels = "Для рабочих ПК", "Для сервера"
     else:
         return []
     return [{"label": label, "message": label} for label in labels]
