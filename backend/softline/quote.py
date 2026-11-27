@@ -495,6 +495,9 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
             raise HTTPException(409, "Заявку уже нельзя закрыть одним нажатием.")
         public = _public(row)
         public["closed_by"] = "agent"
+        public["zero_touch"] = False
+        public["human_actions"] = 1
+        public["active_seconds"] = None
         return public
 
     @router.post("/manager/login")

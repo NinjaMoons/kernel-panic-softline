@@ -89,7 +89,7 @@ def _product(payload: dict) -> str | None:
     return None
 
 
-def harvest_turns(db, events) -> int:
+def harvest_turns(db, events, *, owner_hash=None, session_id=None) -> int:
     """Cluster questions that name the same product. The caller owns the transaction."""
     db.execute(_SCHEMA)
     facts = []
@@ -121,7 +121,10 @@ def harvest_turns(db, events) -> int:
         product = next((item[1] for item in members if item[1]), None)
         questions = list(dict.fromkeys(item[0] for item in members))
         lexical = " ".join(sorted(set().union(*(item[2] for item in members))))
-        cluster_id = f"{product or 'topic'}:{lexical[:80]}"
+        if owner_hash and session_id:
+            cluster_id = f"session:{owner_hash[:16]}:{session_id}:{product or 'topic'}:{lexical[:40]}"
+        else:
+            cluster_id = f"{product or 'topic'}:{lexical[:80]}"
         db.execute("""
             INSERT INTO softline_memory_clusters
                 (cluster_id, product_id, questions, lexical, ngram)
@@ -134,8 +137,59 @@ def harvest_turns(db, events) -> int:
             cluster_id, product, json.dumps(questions, ensure_ascii=False),
             lexical, " ".join(sorted(_ngrams(" ".join(questions)))),
         ))
+        if owner_hash and session_id:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS softline_memory_cluster_sources (
+                    owner_hash TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    cluster_id TEXT NOT NULL,
+                    PRIMARY KEY (owner_hash, session_id, cluster_id)
+                )
+            """)
+            db.execute(
+                "INSERT OR IGNORE INTO softline_memory_cluster_sources VALUES (?,?,?)",
+                (owner_hash, session_id, cluster_id),
+            )
         written += 1
     return written
+
+
+def drop_orphaned_clusters(db) -> int:
+    """Remove personal clusters whose session no longer has a journal row."""
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='softline_memory_cluster_sources'"
+    ).fetchone()
+    if exists is None:
+        return 0
+    doomed = [
+        row["cluster_id"] for row in db.execute("""
+            SELECT s.cluster_id FROM softline_memory_cluster_sources s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM softline_journal j
+                WHERE j.owner_hash=s.owner_hash AND j.session_id=s.session_id
+            )
+        """)
+    ]
+    if not doomed:
+        return 0
+    db.execute("""
+        DELETE FROM softline_memory_cluster_sources
+        WHERE NOT EXISTS (
+            SELECT 1 FROM softline_journal j
+            WHERE j.owner_hash=softline_memory_cluster_sources.owner_hash
+              AND j.session_id=softline_memory_cluster_sources.session_id
+        )
+    """)
+    removed = 0
+    for cluster_id in doomed:
+        still = db.execute(
+            "SELECT 1 FROM softline_memory_cluster_sources WHERE cluster_id=?", (cluster_id,),
+        ).fetchone()
+        if still is None:
+            removed += db.execute(
+                "DELETE FROM softline_memory_clusters WHERE cluster_id=?", (cluster_id,),
+            ).rowcount
+    return removed
 
 
 def search_clusters(db, query: str, limit: int = 3) -> list[dict]:

@@ -39,7 +39,7 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:.-]{0,159}")
 _TRUSTED_SOURCES = {"store.softline.ru", "docs.softline.com"}
 _PATHS = {"A", "B", "C"}
 _STATUSES = {"answered", "results", "clarify", "unknown"}
-_OUTCOMES = _STATUSES | {"fallback", "error", "manager_request"}
+_OUTCOMES = _STATUSES | {"fallback", "error", "manager_request", "manager_reply"}
 _TELEMETRY = {
     "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge", "question_hint"},
     "model_status": {
@@ -259,46 +259,53 @@ class ConsultationJournal:
                 SELECT number FROM softline_journal ORDER BY number DESC LIMIT -1 OFFSET ?
             )
         """, (self.max_entries,)).rowcount
+        from .memory_layers import drop_orphaned_clusters
+        drop_orphaned_clusters(db)
         return expired + overflow
 
     def purge(self):
         with self._db(write=True) as db:
             return self._purge(db, self._cutoff(self.clock()))
 
-    def record(self, owner, session_id, request_id, question, result=None, *, outcome=None, continuation=None):
-        owner_hash, session_id = _scope(owner, session_id)
+    def _append(self, db, owner_hash, session_id, request_id, question, result, outcome, continuation=None):
         request_id = str(UUID(str(request_id)))
         body = _event(question, result, outcome)
         payload = _json({**body, "_continuation": continuation} if continuation is not None else body)
         fingerprint = digest(_json({key: value for key, value in body.items() if key != "telemetry"}))
         timestamp = self.clock()
         cutoff = self._cutoff(timestamp)
-        with self._db(write=True) as db:
-            erased = db.execute(
-                "SELECT 1 FROM softline_journal_erased WHERE scope_digest = ? AND erased_at >= ?",
-                (_erased_scope(owner_hash, session_id), cutoff),
-            ).fetchone()
-            if erased:
-                raise JournalSessionErased("Journal session was erased")
-            existing = db.execute("""
-                SELECT * FROM softline_journal
-                WHERE owner_hash = ? AND session_id = ? AND request_id = ? AND created_at >= ?
-            """, (owner_hash, session_id, request_id, cutoff)).fetchone()
-            if existing:
-                if existing["fingerprint"] != fingerprint:
-                    raise JournalConflict("Journal request already used")
-                return _public(existing)
-            db.execute("DELETE FROM softline_journal WHERE created_at < ?", (cutoff,))
-            event_id = str(uuid4())
-            db.execute("""
-                INSERT INTO softline_journal (
-                    event_id, owner_hash, session_id, request_id, created_at, fingerprint, payload
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (event_id, owner_hash, session_id, request_id, timestamp, fingerprint, payload))
-            self._purge(db, cutoff)
-            if self.memory is not None:
-                self.memory.enqueue(db, owner_hash, session_id, event_id, timestamp)
+        erased = db.execute(
+            "SELECT 1 FROM softline_journal_erased WHERE scope_digest = ? AND erased_at >= ?",
+            (_erased_scope(owner_hash, session_id), cutoff),
+        ).fetchone()
+        if erased:
+            raise JournalSessionErased("Journal session was erased")
+        existing = db.execute("""
+            SELECT * FROM softline_journal
+            WHERE owner_hash = ? AND session_id = ? AND request_id = ? AND created_at >= ?
+        """, (owner_hash, session_id, request_id, cutoff)).fetchone()
+        if existing:
+            if existing["fingerprint"] != fingerprint:
+                raise JournalConflict("Journal request already used")
+            return _public(existing)
+        db.execute("DELETE FROM softline_journal WHERE created_at < ?", (cutoff,))
+        event_id = str(uuid4())
+        db.execute("""
+            INSERT INTO softline_journal (
+                event_id, owner_hash, session_id, request_id, created_at, fingerprint, payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (event_id, owner_hash, session_id, request_id, timestamp, fingerprint, payload))
+        self._purge(db, cutoff)
+        if self.memory is not None:
+            self.memory.enqueue(db, owner_hash, session_id, event_id, timestamp)
         return {"event_id": event_id, "session_id": session_id, "request_id": request_id, "created_at": timestamp, **body}
+
+    def record(self, owner, session_id, request_id, question, result=None, *, outcome=None, continuation=None):
+        owner_hash, session_id = _scope(owner, session_id)
+        with self._db(write=True) as db:
+            return self._append(
+                db, owner_hash, session_id, request_id, question, result, outcome, continuation,
+            )
 
     def events(self, owner, session_id, *, limit=50):
         owner_hash, session_id = _scope(owner, session_id)
@@ -338,10 +345,13 @@ class ConsultationJournal:
                 if db.execute("SELECT COUNT(*) FROM softline_journal_erased").fetchone()[0] >= self.max_entries:
                     raise sqlite3.OperationalError("Journal erase markers are at capacity")
                 db.execute("INSERT INTO softline_journal_erased VALUES (?, ?)", (scope, timestamp))
-            return db.execute(
+            deleted = db.execute(
                 "DELETE FROM softline_journal WHERE owner_hash = ? AND session_id = ?",
                 (owner_hash, session_id),
             ).rowcount
+            from .memory_layers import drop_orphaned_clusters
+            drop_orphaned_clusters(db)
+            return deleted
 
     def recent(self, *, limit=50):
         """Read redacted recent events after the caller checks manager access."""

@@ -15,6 +15,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend.access import Access
 from backend.metrics import elapsed_ms
+from backend.support_workflow.models import OperatorCommand
+from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
 from .consultation import _state, consult
@@ -22,6 +24,7 @@ from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact
 from .mail_scope import mail_attachment_reply
+from .manager_case import ManagerCases
 from .pdf_scope import pdf_request
 from .planning import local_planner
 from .snapshots import SnapshotError, current_snapshot
@@ -252,10 +255,32 @@ def contest_profile(root: Path):
                 return status
 
         if quote_enabled:
+            cases = ManagerCases(journal)
+
             @app.get("/api/softline/journal/manager/recent", dependencies=[Depends(access.require_manager)])
             def recent_events(response: Response):
                 response.headers["Cache-Control"] = "no-store"
                 return journal.recent()
+
+            @app.get("/api/softline/journal/manager/cases/{event_id}", dependencies=[Depends(access.require_manager)])
+            def open_manager_case(event_id: UUID, response: Response):
+                response.headers["Cache-Control"] = "no-store"
+                try:
+                    return cases.open(event_id)
+                except LookupError as error:
+                    raise HTTPException(404, str(error)) from None
+
+            @app.post("/api/softline/journal/manager/cases/{event_id}/operator", dependencies=[Depends(access.require_manager)])
+            def reply_to_client(event_id: UUID, command: OperatorCommand, response: Response):
+                response.headers["Cache-Control"] = "no-store"
+                try:
+                    return cases.reply(event_id, command)
+                except LookupError as error:
+                    raise HTTPException(404, str(error)) from None
+                except (RevisionConflict, JournalConflict, JournalSessionErased) as error:
+                    raise HTTPException(409, str(error)) from None
+                except InvalidTransition as error:
+                    raise HTTPException(422, str(error)) from None
 
     @app.exception_handler(sqlite3.Error)
     async def unavailable(_request, _error):

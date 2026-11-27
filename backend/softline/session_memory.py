@@ -228,13 +228,21 @@ class SessionMemory:
                     first_at = min(row["created_at"] for row in events)
             except (ValueError, TypeError, AttributeError, sqlite3.Error):
                 pass
-            if events:
+            state = self._finish(job, summary, first_at)
+            stats[state] += 1
+            if state == "done" and events:
                 try:
                     with self.journal._db(write=True) as db:
-                        harvest_turns(db, events)
+                        live = db.execute("""
+                            SELECT 1 FROM softline_journal
+                            WHERE owner_hash=? AND session_id=? AND event_id=?
+                        """, (job["owner_hash"], job["session_id"], job["watermark_event_id"])).fetchone()
+                        if live is not None:
+                            harvest_turns(
+                                db, events, owner_hash=job["owner_hash"], session_id=job["session_id"],
+                            )
                 except (ValueError, TypeError, AttributeError, sqlite3.Error, json.JSONDecodeError):
                     pass
-            stats[self._finish(job, summary, first_at)] += 1
         return stats
 
     @asynccontextmanager

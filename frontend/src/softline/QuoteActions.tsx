@@ -416,6 +416,79 @@ export function QuoteActions({ offer, history = [], enabled = true, linkEpoch = 
   </section>;
 }
 
+type ManagerCard = {
+  revision: number;
+  goal: string | null;
+  unresolved: string | null;
+  verified: Array<{ url: string | null; revision: string | null }>;
+  document_status: 'current' | 'recheck' | 'none';
+  next_step: string;
+  zero_touch: boolean;
+};
+
+function ClientReply({ eventId }: { eventId: string }) {
+  const [card, setCard] = useState<ManagerCard | null>(null);
+  const [text, setText] = useState('');
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const requestId = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    let alive = true;
+    setCard(null);
+    setNotice('');
+    setError('');
+    void api<ManagerCard>(`/api/softline/journal/manager/cases/${eventId}`).then(result => {
+      if (alive) setCard(result);
+    }).catch(problem => {
+      if (alive) setError(errorText(problem));
+    });
+    return () => { alive = false; };
+  }, [eventId]);
+
+  async function send(event: FormEvent) {
+    event.preventDefault();
+    if (!card || busy || !text.trim()) return;
+    if (!requestId.current) requestId.current = crypto.randomUUID();
+    setBusy(true);
+    setError('');
+    try {
+      const saved = await api<{ answer: string; replayed: boolean; zero_touch: boolean }>(
+        `/api/softline/journal/manager/cases/${eventId}/operator`,
+        { request_id: requestId.current, revision: card.revision, action: 'reply', text: text.trim() },
+      );
+      requestId.current = undefined;
+      setText('');
+      setNotice(saved.replayed
+        ? 'Этот ответ уже записан в сессию клиента.'
+        : 'Ответ записан в сессию клиента. Общая справка при этом не публикуется.');
+      const refreshed = await api<ManagerCard>(`/api/softline/journal/manager/cases/${eventId}`);
+      setCard(refreshed);
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!card && !error) return <p role="status">Открываем карточку обращения…</p>;
+  return <form onSubmit={send}>
+    {error && <p role="alert">{error}</p>}
+    {card && <>
+      <p>{card.next_step}</p>
+      <p>Нерешённый вопрос — {card.unresolved}</p>
+      {card.document_status === 'recheck' && <p role="alert">Документ изменился. Прежний вывод нельзя повторить без новой проверки.</p>}
+      {card.verified.map((source, index) => <p key={index}>Проверенный источник — {source.url} · {source.revision}</p>)}
+      <p>Участие человека учитывается отдельно. Это не автоматическое закрытие.</p>
+    </>}
+    <label>Ответ этому клиенту <textarea value={text} maxLength={1200} disabled={busy}
+      onChange={event => setText(event.currentTarget.value)} /></label>
+    <button type="submit" disabled={busy || !card || !text.trim() || card.zero_touch}>Записать в сессию клиента</button>
+    {notice && <p role="status">{notice}</p>}
+  </form>;
+}
+
 export function QuoteManager() {
   const [authenticated, setAuthenticated] = useState(false);
   const [password, setPassword] = useState('');
@@ -539,6 +612,7 @@ export function QuoteManager() {
         <p>{new Date(event.created_at).toLocaleString('ru-RU')} · {event.outcome}</p>
         {event.sources.map((source, i) =>
           <p key={i}>Источник {source.offer_id || 'справка'} · {source.revision || 'версия не указана'}</p>)}
+        {event.outcome === 'manager_request' && <ClientReply eventId={event.event_id} />}
         {knowledgeEnabled && event.outcome === 'manager_request' && <button type="button"
           onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </details>)}
