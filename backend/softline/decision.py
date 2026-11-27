@@ -48,6 +48,9 @@ def build_decision(message: str, result: dict) -> dict:
         unmet.append("защита файлов не доказана почтовым продуктом")
         if verdict == "feasible":
             verdict = "unknown"
+    assessment = result.get("assessment") or {}
+    if assessment.get("verdict") in {"contradicted", "unknown"}:
+        verdict = assessment["verdict"]
     unknowns = []
     if any(not _priced(offer) for offer in offers):
         unknowns.append("цена не подтверждена")
@@ -64,7 +67,7 @@ def build_decision(message: str, result: dict) -> dict:
         "verdict": verdict,
         "empty_shortlist_is_catalog_absence": False,
         "unknown_price_is_zero": False,
-        "next_actions": ["уточнить обязательное условие"] if verdict in {"clarify", "unknown"} else ["подтвердить состав"],
+        "next_actions": ["уточнить обязательное условие"] if verdict in {"clarify", "unknown", "contradicted"} else ["подтвердить состав"],
     }
 
 

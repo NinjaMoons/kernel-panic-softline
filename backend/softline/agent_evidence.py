@@ -357,3 +357,32 @@ class EvidenceTools:
         sources = [{"offer_id": item.evidence.scope.offer_id, **_observation(item)["source"], "value": item.value}
                    for item in facts]
         return {"answer": answer, "status": status, "sources": sources}
+
+
+def assess_rules_selection(catalog, result, needs):
+    """Check a rules answer locally when it actually selected one displayed offer."""
+    if not needs:
+        return
+    rejected = result.get("evaluated_offer_id") if result.get("status") == "unknown" else None
+    offer_id = rejected or (result.get("state") or {}).get("selected_offer_id")
+    if not rejected:
+        rows = result.get("offers") or []
+        if result.get("status") not in {"answered", "results"} or len(rows) != 1 or rows[0].get("offer_id") != offer_id:
+            return
+    if not isinstance(offer_id, str):
+        return
+    revision = catalog.manifest()["revision"]
+    evidence = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
+                             requirements=needs, allowed_offer_ids={offer_id})
+    ref = "catalog:" + offer_id
+    assessment = {"status": "unverified", "ref": ref, "revision": revision, "verdict": "unknown",
+                  "conditions": [{"key": key, "status": "unknown"} for key in needs]}
+    if evidence.search("offer_id:" + offer_id, True)["status"] == "exact_found":
+        if evidence.read(ref, "/name")["status"] == "verified":
+            assessment = evidence.check(ref)
+    if rejected and assessment["verdict"] == "supported":
+        # The rules also check requirements outside the typed seat/OS/term model.
+        assessment["verdict"] = "unknown"
+        assessment["conditions"].append({"key": "other", "status": "unknown"})
+    result["assessment"] = assessment
+    result.setdefault("sources", []).extend(evidence.condition_sources(ref, assessment))

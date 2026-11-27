@@ -19,6 +19,7 @@ from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
+from .agent_evidence import assess_rules_selection
 from .catalog_agent import catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
 from .consultation import _state, consult
@@ -375,6 +376,7 @@ def contest_profile(root: Path):
         mode = "api_agent" if result is not None else "catalog_rules"
         knowledge_lookup = False
         if result is None:
+            needs = agent_requirements(body.message, previous) if agent is not None else {}
             result = knowledge.answer(body.message) if knowledge and not selected else None
             knowledge_lookup = result is not None
             if knowledge_lookup:
@@ -388,10 +390,12 @@ def contest_profile(root: Path):
                     result, mode = enriched, "question_hint"
                 if planner is not None:
                     result, planning = planner.refine(measured, body.message, state, selected, result)
+                if needs:
+                    assess_rules_selection(measured, result, needs)
                 previous_decision = state.get("decision") if isinstance(state, dict) else None
                 apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
             if agent is not None:
-                result["agent_requirements"] = agent_requirements(body.message, previous)
+                result["agent_requirements"] = needs
         continuation = None
         if continuation_enabled and measured is not None and (saved_state := _continuation_state(result["state"])):
             try:

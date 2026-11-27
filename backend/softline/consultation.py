@@ -2420,10 +2420,12 @@ def _consult_single(
             ) or (
                 budget and not _within_budget(selected, budget, count[1] if count else str(devices) if devices else None)
             ):
-                return _result(
+                result = _result(
                     "Выбранная позиция не подтверждает ограничения запроса.",
                     _state({"query": current["query"]}), "C", "unknown",
                 )
+                result["evaluated_offer_id"] = selected["offer_id"]
+                return result
             current["selected_offer_id"] = previous_id
             return _answer_question(referenced_wording if referenced_fact else text, current, selected, exact_field=exact_field)
     if referenced_fact:
