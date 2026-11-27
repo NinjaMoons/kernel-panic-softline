@@ -22,12 +22,13 @@ type QuoteLine = {
   price?: string | null;
   amount: string | null;
   currency: string | null;
+  unresolved?: string[];
 };
 
 /** Server money strings only — never compute or round an amount in the UI. */
 function isPositiveDecimalString(value: unknown): value is string {
   return typeof value === 'string'
-    && /^[0-9]{1,12}(?:\.[0-9]{1,2})?$/.test(value)
+    && /^[0-9]{1,16}(?:\.[0-9]{1,2})?$/.test(value)
     && !/^0+(?:\.0+)?$/.test(value);
 }
 
@@ -35,15 +36,16 @@ function isPositiveDecimalString(value: unknown): value is string {
 function lineAmountBacking(line: QuoteLine): string | null {
   if (!isPositiveDecimalString(line.price)
     || !isPositiveDecimalString(line.amount)
-    || !Number.isFinite(line.quantity)
-    || !(line.quantity > 0)
+    || !Number.isSafeInteger(line.quantity)
+    || line.quantity < 1 || line.quantity > 10000
     || typeof line.unit !== 'string'
-    || !line.unit
+    || !line.unit.trim()
     || typeof line.currency !== 'string'
-    || !line.currency) {
+    || !/^(?:RUB|USD|EUR|CNY)$/.test(line.currency)
+    || line.unresolved?.length) {
     return null;
   }
-  return `${line.quantity} × ${line.price} ${line.currency}`;
+  return `${line.quantity} × ${line.price} ${line.currency} (${line.unit.trim()})`;
 }
 type QuoteSelection = {
   items: { offer_id: string; quantity: number }[];
@@ -90,12 +92,11 @@ function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot }) {
     <ul>{snapshot.lines.map(line => {
       const backing = lineAmountBacking(line);
       return <li key={line.offer_id}>
-      {line.url ? <a href={line.url} target="_blank" rel="noreferrer">{line.name}</a> : line.name}
-      {line.version && ` · ${line.version}`}
-      {' · '}{line.quantity}{line.unit && ` ${line.unit}`}{line.period && ` · ${line.period}`}
-      {backing && <>{' · '}{backing}</>}
-      {' · '}{line.amount ? `${line.amount} ${line.currency}` : 'Сумма требует уточнения'}
-    </li>;
+        {line.url ? <a href={line.url} target="_blank" rel="noreferrer">{line.name}</a> : line.name}
+        {line.version && ` · ${line.version}`}
+        {' · '}{backing ?? `${line.quantity}${line.unit ? ` ${line.unit}` : ''}`}{line.period && ` · ${line.period}`}
+        {' · '}{line.amount ? `${line.amount} ${line.currency}` : 'Сумма требует уточнения'}
+      </li>;
     })}</ul>
     <p>Известная часть — {sums.length
       ? sums.map(([currency, amount]) => `${amount} ${currency}`).join(' · ')
