@@ -46,6 +46,8 @@ type Consultation = {
   answer: string;
   state: unknown;
   offers: Offer[];
+  path?: string;
+  status?: string;
   actions?: { label: string; message: string }[];
   comparison?: CatalogComparison;
   sources?: Source[];
@@ -177,10 +179,11 @@ function OfferCard({ offer, selected, position, onSelect }: {
   </article>;
 }
 
-function AnswerSources({ sources, offers, comparisonOptions }: {
+function AnswerSources({ sources, offers, comparisonOptions, referenceCards }: {
   sources: Source[];
   offers: Offer[];
   comparisonOptions?: CatalogComparison['options'];
+  referenceCards?: boolean;
 }) {
   const references = sources.filter(source => {
     if (!source.offer_id && !sourceUrl(source.url)) return false;
@@ -195,17 +198,20 @@ function AnswerSources({ sources, offers, comparisonOptions }: {
       && source.revision === references[0].revision && sourceUrl(source.url))
     ? comparisonOptions
     : undefined;
+  const catalogCards = Boolean(referenceCards) && !pairedOptions;
   return <details className="sl-sources">
-    <summary>Источники ответа</summary>
+    <summary>{catalogCards ? 'Справочные карточки каталога' : 'Источники ответа'}</summary>
     <ul>
       {references.map((source, index) => {
         const href = sourceUrl(source.url);
         const position = pairedOptions?.[index]?.position;
         const label = source.kind === 'knowledge' ? 'Справка Softline'
           : source.offer_id
-            ? (position !== undefined
-              ? `Вариант ${position} · Каталог · ${source.offer_id}`
-              : `Каталог · ${source.offer_id}`)
+            ? (catalogCards
+              ? `Артикул ${source.offer_id}`
+              : position !== undefined
+                ? `Вариант ${position} · Каталог · ${source.offer_id}`
+                : `Каталог · ${source.offer_id}`)
             : 'Страница источника';
         return <li key={index}>{href ? <a href={href} target="_blank" rel="noreferrer">{label}</a> : label}</li>;
       })}
@@ -222,6 +228,16 @@ function validComparison(comparison?: CatalogComparison): comparison is CatalogC
     && Array.isArray(comparison.fields) && comparison.fields.length > 0
     && comparison.fields.every(field => typeof field?.label === 'string'
       && (field.left === null || typeof field.left === 'string') && (field.right === null || typeof field.right === 'string'));
+}
+
+function hasReferenceCatalogCards(response: Consultation, restored?: boolean) {
+  if (restored || response.path !== 'B' || validComparison(response.comparison)
+    || response.offers.length > 0) return false;
+  if (response.status !== 'clarify' && response.status !== 'unknown') return false;
+  return (response.sources ?? []).some(source => source.kind !== 'knowledge'
+    && typeof source.offer_id === 'string' && source.offer_id
+    && typeof source.revision === 'string' && source.revision
+    && Boolean(sourceUrl(source.url)));
 }
 
 function ComparisonTable({ options, fields }: CatalogComparison) {
@@ -706,7 +722,8 @@ export function SoftlineChat() {
             <AnswerSources sources={response.sources ?? []}
               offers={response.comparison ? [] : response.offers}
               comparisonOptions={!restored && validComparison(response.comparison)
-                ? response.comparison.options : undefined} />
+                ? response.comparison.options : undefined}
+              referenceCards={hasReferenceCatalogCards(response, restored)} />
             {Boolean(response.documentation?.length) && <ul className="sl-sources">
               {response.documentation?.map(reference => {
                 const href = sourceUrl(reference.url);
