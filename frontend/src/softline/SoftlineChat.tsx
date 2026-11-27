@@ -58,7 +58,7 @@ type Consultation = {
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
   journal?: { status: 'saved' | 'unavailable'; event_id?: string; manager_request?: boolean };
-  telemetry?: { model?: string; model_applied?: boolean };
+  telemetry?: { model?: string; model_applied?: boolean; mode?: string };
 };
 
 type Turn = {
@@ -283,6 +283,19 @@ function candidateIds(state: unknown): unknown[] {
 function candidatePosition(state: unknown, offerId: string): number | undefined {
   const index = candidateIds(state).indexOf(offerId);
   return index >= 0 ? index + 1 : undefined;
+}
+
+function AnswerOrigin({ response }: { response: Consultation }) {
+  const info = response.telemetry;
+  if (!info) return null;
+  if (['model_fallback', 'api_degraded', 'open_weight_degraded'].includes(info.mode ?? '')) {
+    return <p className="muted">Ответ подготовлен по локальным данным в резервном режиме.</p>;
+  }
+  if (!response.sources?.some(source => source.revision && sourceUrl(source.url))) return null;
+  if (info.mode === 'reviewed_memory' || info.mode === 'reviewed_knowledge') {
+    return <p className="muted">Использованы сведения, подтверждённые менеджером.</p>;
+  }
+  return info.model_applied ? <p className="muted">Факты сверены с источниками.</p> : null;
 }
 
 function hasComparableOffers(turn?: Turn): boolean {
@@ -882,9 +895,7 @@ export function SoftlineChat() {
                 return href && <li key={href}><a href={href} target="_blank" rel="noreferrer">{reference.title}</a></li>;
               })}
             </ul>}
-            {response.telemetry?.model_applied && <p className="muted">
-              Факты сверены с источниками.
-            </p>}
+            <AnswerOrigin response={response} />
           </div>
         </div>)}
         {sending && <p className="sl-wait" role="status">Ищем по каталогу…</p>}
