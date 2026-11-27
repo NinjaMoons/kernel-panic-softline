@@ -391,7 +391,7 @@ def contest_profile(root: Path):
         mode = "reviewed_memory" if memory_answer else "api_agent" if result is not None else "catalog_rules"
         knowledge_lookup = False
         if result is None:
-            needs = agent_requirements(body.message, previous) if agent is not None else {}
+            needs = agent_requirements(body.message, previous)
             result = knowledge.answer(body.message) if knowledge and not selected else None
             knowledge_lookup = result is not None
             if knowledge_lookup:

@@ -385,7 +385,16 @@ def assess_rules_selection(catalog, result, needs):
         assessment["verdict"] = "unknown"
         assessment["conditions"].append({"key": "other", "status": "unknown"})
     result["assessment"] = assessment
-    result.setdefault("sources", []).extend(evidence.condition_sources(ref, assessment))
+    checked = evidence.condition_sources(ref, assessment)
+    result.setdefault("sources", []).extend(checked)
+    labels = {"seats": "число пользователей", "devices": "число устройств", "term_months": "срок в месяцах"}
+    for condition in assessment["conditions"]:
+        key = condition["key"]
+        if condition["status"] == "contradicted" and key in labels:
+            source = next((s for s in checked if s["locator"] == condition.get("field")), None)
+            if source:
+                result["answer"] += (f"\nЗапрошенное условие ({labels[key]} — {needs[key]}) не выполняется. "
+                                     f"В карточке указано «{source['value']}».")
 
 
 def cite_rules_fact(catalog, result, message):
