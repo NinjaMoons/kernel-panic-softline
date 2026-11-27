@@ -17,6 +17,8 @@ type Entry = {
   status: 'draft' | 'published' | 'rejected' | 'superseded';
   source_url: string;
   record: { title: string; body: string };
+  memory_candidate?: boolean;
+  frequency?: number;
 };
 
 export function KnowledgeReview({ eventId }: { eventId?: string }) {
@@ -30,6 +32,8 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const [refreshError, setRefreshError] = useState('');
   const [acceptedSave, setAcceptedSave] = useState<{ eventId: string; answer: string; notice: string } | null>(null);
   const [saveFailure, setSaveFailure] = useState<{ eventId: string; answer: string; detail: string }>();
+  const [questions, setQuestions] = useState<Record<string, string>>({});
+  const [notices, setNotices] = useState<Record<string, string>>({}); 
   const deciding = useRef(false);
   const saving = useRef(false);
   const refreshSequence = useRef(0);
@@ -122,16 +126,25 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
     setBusy(true);
     setError('');
     try {
+      // Правка формулировки уходит только при публикации автоматически предложенного черновика.
+      const edited = questions[entry.revision]?.trim();
+      const question = action === 'publish' && entry.memory_candidate && edited && edited !== entry.record.title
+        ? edited : undefined;
       await api(prefix + '/entries/' + entry.revision, {
         action, expected_active_revision: entry.expected_active_revision,
+        ...(question ? { question } : {}),
       });
       setConflictDetail('');
+      setNotices(previous => ({ ...previous, [entry.revision]: {
+        publish: 'Ответ опубликован. Его можно отозвать.', reject: 'Черновик отклонён.', revoke: 'Ответ отозван.',
+      }[action] }));
       await refresh();
     } catch (problem) {
       if (problem instanceof ApiError && problem.status === 409) {
         setConflictDetail(errorText(problem));
         await refresh();
       } else {
+        // 422 и прочие ошибки: правка остаётся на экране (questions не очищается).
         setError(errorText(problem));
       }
     } finally {
@@ -159,17 +172,25 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
     </form>}
     {records.map(entry => <article key={entry.revision} className="sl-selection">
       <h3>{entry.record.title}</h3>
+      {entry.memory_candidate && entry.status === 'draft' && <p className="muted" data-memory-candidate="true">
+        Предложено автоматически · встретилось {entry.frequency ?? 1} раз · черновик, проверьте перед публикацией</p>}
       <p>{entry.record.body}</p>
       <p><a href={entry.source_url} target="_blank" rel="noreferrer">Официальный источник</a>
         {' · '}{entry.revision.slice(0, 12)} · {{
           draft: 'Черновик', published: 'Опубликован', rejected: 'Отклонён', superseded: 'Снят',
         }[entry.status]}</p>
+      {entry.memory_candidate && entry.status === 'draft' && <label>Формулировка вопроса
+        <input type="text" maxLength={300} disabled={decisionsLocked}
+          value={questions[entry.revision] ?? entry.record.title}
+          onChange={event => setQuestions(previous => ({ ...previous, [entry.revision]: event.target.value }))} />
+      </label>}
       {entry.status === 'draft' && <div className="sl-offer-actions">
         <button type="button" disabled={decisionsLocked}
           onClick={() => void decide(entry, 'publish')}>Опубликовать проверенный ответ</button>
         <button type="button" className="secondary" disabled={decisionsLocked}
           onClick={() => void decide(entry, 'reject')}>Отклонить</button>
       </div>}
+      {notices[entry.revision] && <p role="status">{notices[entry.revision]}</p>}
       {entry.status === 'published' && <button type="button" className="secondary" disabled={decisionsLocked}
         onClick={() => void decide(entry, 'revoke')}>Отозвать ответ</button>}
     </article>)}
