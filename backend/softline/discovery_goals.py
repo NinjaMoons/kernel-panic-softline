@@ -17,6 +17,26 @@ _JOIN = re.compile(r"\b(?:и|плюс|а\s+также)\s+(?:отдельн\w*\s+
 _NEGATED = re.compile(r"\b(?:без|кроме|исключая|не\s+(?:нуж\w*|ищ\w*|предлаг\w*))\s*$")
 _SHARED = re.compile(r"^(?:для|на|под|без|с\s+бюджетом|не\s+дороже)\b")
 _PICK = re.compile(r"^(?:давайте\s+)?(?P<order>сначала|теперь|потом|следом)\s+")
+_WANTED_ACTION = re.compile(
+    r"\b(?:хочу|хотим|надо|нужно|требуется|чем|где)\s+(?:научиться\s+)?"
+    r"(?P<action>[а-яё]{2,}(?:ть|ти|чь)(?:ся|сь)?)\b", re.I,
+)
+_PURPOSE_CLAUSE = re.compile(
+    r"\b(?:программ[ау]|приложени[ея]|средство|инструмент|систем[ау]|решение|софт|по)"
+    r"[\s,]+(?:для того,?\s+)?чтобы\s+\S", re.I,
+)
+_TRANSACTION = re.compile(r"купить|покупать|заказать|оплатить|продлить|приобрести|скачать|заплатить")
+
+
+def activity_scope(text: str) -> str | None:
+    """After an empty lookup, distinguish a declared software goal from an unqualified activity."""
+    if _PURPOSE_CLAUSE.search(text):
+        return "software"
+    match = _WANTED_ACTION.search(text)
+    if (match and not _TRANSACTION.fullmatch(match["action"])
+            and not re.search(r"\bне\s+$", text[:match.start()]) and re.search(r"\w", text[match.end():])):
+        return "unspecified"
+    return None
 
 
 def pair(text: str) -> dict[str, str]:

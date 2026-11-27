@@ -2210,6 +2210,12 @@ def _consult_single(
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
+        if current["clarification"] == "software_scope" and not change:
+            if re.fullmatch(r"да[.!]?", follow_up):
+                return _discover(catalog, "", current)
+            if re.fullmatch(r"нет(?:[, ]+(?:(?:мне|нам) )?(?:нужна услуга|нужен (?:мастер|специалист)))?[.!]?", follow_up):
+                return _result("Понял. Я помогаю подбирать программное обеспечение.",
+                               _state({"path": "B"}), "B", "unknown")
         if not change and current["clarification"] == "mail_scope" and current["requirements"]:
             correction = _PLATFORM_CORRECTION_PREFIX.sub("", follow_up, count=1)
             if refined := mail_scope.refine_windows_server(correction, current["requirements"]):
@@ -2571,6 +2577,14 @@ def _consult_single(
             return _result("Не удалось подтвердить позицию по этому названию или артикулу.", _state(None), "C", "unknown")
         if not strict_item and not requested_license and not rejected_name and (DISCOVERY.search(text) or topics):
             return _discover(catalog, text, _state(None))
+        if not (strict_item or name or product_hint or rejected_name or requested_license):
+            scope = discovery_goals.activity_scope(text)
+            if scope == "software" or (scope and required_platforms):
+                return _discover(catalog, text, _state(None))
+            if scope:
+                state = _state({"path": "B", "requirements": text, "clarification": "software_scope"})
+                return _result("Вы подбираете программу для этой задачи? Если да, укажите операционную систему "
+                               "или число пользователей.", state, "B", "clarify")
         return _result(
             "Точного варианта в каталоге не найдено. Уточните название, артикул или задачу.",
             _state({"path": "A", "query": remembered_query, "license_kind": requested_license}), "A", "clarify",
