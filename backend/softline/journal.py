@@ -267,7 +267,8 @@ def _manager_context(result, sources):
     if not isinstance(questions, list):
         return context
     known = {"цена", "валюта", "единица для выбранного количества", "противоречивые сведения о единице цены",
-             "купон", "скидка", "отсрочка"}
+             "купон", "скидка", "отсрочка", "ОС", "число пользователей", "число устройств",
+             "срок лицензии", "тип лицензии"}
     for entry in questions[:24]:
         if not isinstance(entry, Mapping) or not isinstance(entry.get("fields"), list):
             continue
