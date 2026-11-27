@@ -296,9 +296,9 @@ def _replace_pointer(source: Path, target: Path):
 
 def refresh_catalog(
     directory: Path | str, *, source: Path | None = None, baseline_index: Path | None = None,
-    limits: RefreshLimits = RefreshLimits(),
+    limits: RefreshLimits = RefreshLimits(), compact: bool = False,
 ) -> RefreshResult:
-    """Refresh from the official feed or an explicitly authorized local file."""
+    """Refresh from the official feed or a local file, optionally compacting new indexes."""
     root = Path(directory).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with _refresh_lock(root), TemporaryDirectory(prefix=".refresh-", dir=root) as temp:
@@ -328,7 +328,7 @@ def refresh_catalog(
             else:
                 candidate = staging / "candidate.sqlite3"
                 with closing(_validated_offers(artifact, limits, previous_count)) as offers:
-                    built = build_index(candidate, offers, revision=revision)
+                    built = build_index(candidate, offers, revision=revision, compact=compact)
                 count = built["count"]
                 digest = _index_digest(candidate, _closed_index(candidate))
                 index = root / _filename(revision, digest)

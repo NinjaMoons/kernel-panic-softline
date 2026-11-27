@@ -25,6 +25,7 @@ def main(argv=None) -> int:
     parser.add_argument("--snapshot-dir", type=Path, default=os.getenv("IK5_SOFTLINE_SNAPSHOT_DIR"))
     parser.add_argument("--source", type=Path, help="Explicitly authorized local XML or gzip file")
     parser.add_argument("--baseline-index", type=Path, help="Optional old index for the first update's count guard")
+    parser.add_argument("--compact", action="store_true", help="Use compact storage when building a new index")
     parser.add_argument("--min-offers", type=int, default=RefreshLimits().min_offers)
     args = parser.parse_args(argv)
     if args.snapshot_dir is None:
@@ -32,7 +33,7 @@ def main(argv=None) -> int:
     try:
         result = refresh_catalog(
             args.snapshot_dir, source=args.source, baseline_index=args.baseline_index,
-            limits=RefreshLimits(min_offers=args.min_offers),
+            limits=RefreshLimits(min_offers=args.min_offers), compact=args.compact,
         )
     except (ValueError, OSError) as error:
         print(f"Catalog refresh rejected: {error}", file=sys.stderr)
