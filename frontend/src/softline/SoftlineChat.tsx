@@ -322,6 +322,8 @@ export function SoftlineChat() {
   const inFlight = useRef(false);
   const journalReady = useRef(false);
   const [historyVersion, setHistoryVersion] = useState(0);
+  const [lateWaiting, setLateWaiting] = useState(false);
+  const lateWatch = useRef(0);
   const sessionId = useRef<string>();
   const pendingRequest = useRef<{ id?: string; message: string; offerId?: string }>();
   const epoch = useRef(0);
@@ -578,6 +580,13 @@ export function SoftlineChat() {
         setDialogueErased(true);
         return;
       }
+      if (reason instanceof ApiError && reason.status === 0 && journalEnabled
+        && pendingRequest.current?.id && isSessionUuid(sessionId.current)) {
+        // Сервер мог сохранить ответ после обрыва: ждём его в журнале с тем же request_id.
+        setError('');
+        watchLateAnswer(pendingRequest.current.id, sessionId.current, message, token);
+        return;
+      }
       setError(reason instanceof ApiError && reason.status === 503
         ? 'Поиск временно недоступен. Повторите попытку после загрузки каталога.'
         : errorText(reason));
@@ -590,12 +599,55 @@ export function SoftlineChat() {
     }
   }
 
+  function watchLateAnswer(requestId: string, session: string, message: string, token: number) {
+    const run = ++lateWatch.current;
+    const deadline = Date.now() + 150000;
+    setLateWaiting(true);
+    const alive = () => run === lateWatch.current && token === epoch.current
+      && sessionId.current === session && pendingRequest.current?.id === requestId;
+    const stop = (failure?: string) => {
+      if (run !== lateWatch.current) return;
+      setLateWaiting(false);
+      if (failure) setError(failure);
+    };
+    const tick = async () => {
+      if (!alive()) return stop();
+      if (Date.now() > deadline) {
+        return stop('Ответ пока не получен. Повторите отправку: тот же запрос не будет продублирован.');
+      }
+      if (document.visibilityState === 'visible' && !inFlight.current) {
+        try {
+          const events = await api<JournalEvent[]>(`/api/softline/journal/sessions/${session}`, undefined, 4000);
+          if (!alive()) return stop();
+          const hit = Array.isArray(events) ? events.find(event => event?.request_id === requestId
+            && event.outcome !== 'manager_reply' && event.actor_role !== 'manager'
+            && typeof event.answer === 'string' && event.answer !== '') : undefined;
+          if (hit) {
+            setTurns(previous => [...previous, { message, restored: true,
+              response: { answer: hit.answer as string, state: undefined, offers: [] as [] } }]);
+            pendingRequest.current = undefined;
+            setDraft('');
+            setError('');
+            setHistoryVersion(value => value + 1);
+            return stop();
+          }
+        } catch (reason) {
+          if (reason instanceof ApiError && [401, 404, 409].includes(reason.status)) return stop();
+        }
+      }
+      window.setTimeout(() => void tick(), 4000);
+    };
+    window.setTimeout(() => void tick(), 4000);
+  }
+
   function reset(options?: { keepDraft?: boolean }) {
     discardQuoteReceiptLink();
     setQuoteReceiptId(undefined);
     setQuoteLinkEpoch(value => value + 1);
     const keptDraft = options?.keepDraft ? draft : '';
     epoch.current += 1;
+    lateWatch.current += 1;
+    setLateWaiting(false);
     inFlight.current = false;
     sessionId.current = undefined;
     pendingRequest.current = undefined;
@@ -716,6 +768,8 @@ export function SoftlineChat() {
         version={historyVersion} onSelect={id => void restoreSession(id, true)} />}
       {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       {erased && <p className="muted" role="status">Сохранённая история удалена.</p>}
+      {lateWaiting && <p className="muted" role="status" data-late-wait="pending">
+        Ответ ещё готовится. Он появится в этом диалоге, повторно отправлять запрос не нужно.</p>}
       {memoryLabel && <p className="sl-memory-status" role="status" data-memory-state={memory?.state}>{memoryLabel}</p>}
       {memorySession && memory && isSessionUuid(memory.watermark_event_id) && <SessionFinishControls
         key={`${memorySession.id}:${memory.watermark_event_id}`}
@@ -807,7 +861,7 @@ export function SoftlineChat() {
               })}
             </ul>}
             {response.telemetry?.model_applied && <p className="muted">
-              План поиска выбран локальной моделью {response.telemetry.model}. Факты сверены с источниками.
+              Факты сверены с источниками.
             </p>}
           </div>
         </div>)}
