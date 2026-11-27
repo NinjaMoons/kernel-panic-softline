@@ -1,4 +1,4 @@
-"""Move a verified Softline SQLite snapshot without rebuilding the index."""
+"""Move or compact a verified Softline SQLite snapshot."""
 
 import argparse
 import hashlib
@@ -10,6 +10,9 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
+from zlib import error as DecompressionError
+
+from backend.softline.index import _decode_offer_payload, build_index
 
 
 INDEX = "catalog.sqlite3"
@@ -133,6 +136,55 @@ def restore(bundle: Path, index: Path, *, expected_sha256: str) -> dict:
     return {**metadata, "index_bytes": size, "index_sha256": digest, "bundle_sha256": expected_sha256}
 
 
+def _canonical_offers(db):
+    for offer_id, stored in db.execute("SELECT offer_id, payload FROM offers ORDER BY rowid"):
+        offer = _decode_offer_payload(stored)
+        if not isinstance(offer, dict) or offer.get("offer_id") != offer_id:
+            raise ValueError("Catalog payload does not match its offer ID")
+        yield offer
+
+
+def _check_source(index: Path, identity: tuple[int, int, int], expected_sha256: str):
+    if any(index.with_name(index.name + suffix).exists() for suffix in ("-wal", "-journal")):
+        raise ValueError("Compact a closed, immutable catalog snapshot")
+    with index.open("rb") as stream:
+        observed = hashlib.file_digest(stream, "sha256").hexdigest()
+    if _identity(index.stat()) != identity or observed != expected_sha256:
+        raise ValueError("Source catalog SHA-256 does not match")
+
+
+def compact_index(index: Path, output: Path, *, expected_sha256: str) -> dict:
+    """Build a smaller SQLite file from verified rows while retaining the XML revision."""
+    if SHA256.fullmatch(expected_sha256) is None:
+        raise ValueError("Expected a trusted source index SHA-256")
+    index, output = index.resolve(), output.absolute()
+    if output.exists():
+        raise FileExistsError(f"Output already exists: {output}")
+    identity = _identity(index.stat())
+    if not 0 < identity[1] <= INDEX_LIMIT:
+        raise ValueError("Catalog size is outside the bundle limit")
+    _check_source(index, identity, expected_sha256)
+    metadata = _index_manifest(index)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".catalog-compact-", dir=output.parent) as temporary:
+        staged = Path(temporary) / INDEX
+        with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as source:
+            built = build_index(staged, _canonical_offers(source), revision=metadata["revision"], compact=True)
+            if built != metadata:
+                raise ValueError("Compact catalog metadata does not match its source")
+            with closing(sqlite3.connect(staged.as_uri() + "?mode=ro", uri=True)) as candidate:
+                pairs = zip(_canonical_offers(source), _canonical_offers(candidate), strict=True)
+                if any(original != copied for original, copied in pairs):
+                    raise ValueError("Compact catalog rows do not match their source")
+        _check_source(index, identity, expected_sha256)
+        with staged.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        size = staged.stat().st_size
+        os.link(staged, output)
+    return {**metadata, "source_index_sha256": expected_sha256, "source_index_bytes": identity[1],
+            "index_bytes": size, "index_sha256": digest}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -143,13 +195,19 @@ def main(argv=None) -> int:
     restore_cmd.add_argument("--bundle", required=True, type=Path)
     restore_cmd.add_argument("--sha256", required=True)
     restore_cmd.add_argument("--index", required=True, type=Path)
+    compact_cmd = commands.add_parser("compact")
+    compact_cmd.add_argument("--index", required=True, type=Path)
+    compact_cmd.add_argument("--sha256", required=True, help="Trusted SHA-256 of the source SQLite file")
+    compact_cmd.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "pack":
             report = pack(args.index, args.output)
-        else:
+        elif args.command == "restore":
             report = restore(args.bundle, args.index, expected_sha256=args.sha256)
-    except (BadZipFile, OSError, sqlite3.Error, ValueError, RuntimeError) as problem:
+        else:
+            report = compact_index(args.index, args.output, expected_sha256=args.sha256)
+    except (BadZipFile, OSError, sqlite3.Error, ValueError, RuntimeError, DecompressionError) as problem:
         parser.error(str(problem))
     print(json.dumps(report, sort_keys=True))
     return 0
