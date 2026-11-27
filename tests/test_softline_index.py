@@ -27,9 +27,10 @@ def example_offers():
     ]
 
 
-def test_search_recovers_ids_names_cyrillic_and_product_variants(tmp_path):
+@pytest.mark.parametrize("compact", [False, True])
+def test_search_recovers_ids_names_cyrillic_and_product_variants(tmp_path, compact):
     path = tmp_path / "catalog.sqlite"
-    source = build_index(path, iter(example_offers()), revision="synthetic@one")
+    source = build_index(path, iter(example_offers()), revision="synthetic@one", compact=compact)
     catalog = Catalog(path)
     assert source == catalog.manifest()
     assert source["count"] == 3
@@ -90,7 +91,25 @@ def test_exact_title_normalization_precedes_lexical_rank_and_optional_grouping(t
     assert {row["group_id"] for row in catalog.search("Почтовый сервер", diversify=True)} == {"1", "other"}
 
 
-def test_like_fallback_when_sqlite_has_no_fts5(tmp_path, monkeypatch):
+def test_compact_storage_roundtrips_full_unicode_payload_and_keeps_tiny_rows_plain(tmp_path):
+    plain_path, compact_path = tmp_path / "plain.sqlite3", tmp_path / "compact.sqlite3"
+    large = dict(example_offers()[0], description="Подтверждённые характеристики. " * 1000)
+    small = {"offer_id": "a"}
+    rows = [large, small]
+    build_index(plain_path, rows, revision="same-feed")
+    build_index(compact_path, rows, revision="same-feed", compact=True)
+    plain, compact = Catalog(plain_path), Catalog(compact_path)
+    assert compact.get(large["offer_id"]) == plain.get(large["offer_id"])
+    assert compact.get("a") == plain.get("a")
+    assert compact.manifest() == plain.manifest()
+    with compact._connect() as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.execute("SELECT typeof(payload) FROM offers WHERE offer_id=?", (large["offer_id"],)).fetchone()[0] == "blob"
+        assert db.execute("SELECT typeof(payload) FROM offers WHERE offer_id='a'").fetchone()[0] == "text"
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_like_fallback_when_sqlite_has_no_fts5(tmp_path, monkeypatch, compact):
     class SQLiteWithoutFTS(sqlite3.Connection):
         def execute(self, sql, parameters=()):
             if sql.startswith("CREATE VIRTUAL TABLE"):
@@ -101,6 +120,6 @@ def test_like_fallback_when_sqlite_has_no_fts5(tmp_path, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: original(*a, factory=SQLiteWithoutFTS, **kw))
 
     path = tmp_path / "catalog.sqlite"
-    assert build_index(path, example_offers(), revision="fallback")["search_mode"] == "sqlite-like"
+    assert build_index(path, example_offers(), revision="fallback", compact=compact)["search_mode"] == "sqlite-like"
     assert Catalog(path).search("MailCore Pro")[0]["offer_id"] == "seed-2"
     assert Catalog(path).search("elka")[0]["offer_id"] == "seed-3"

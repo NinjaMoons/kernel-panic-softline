@@ -6,6 +6,7 @@ import re
 import sqlite3
 import tempfile
 import unicodedata
+import zlib
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from html import unescape
@@ -92,8 +93,25 @@ def _create_search(db: sqlite3.Connection) -> str:
     return "fts5"
 
 
-def _write_snapshot(db: sqlite3.Connection, offers: Iterable[Mapping], revision: str) -> dict:
+def _offer_payload(row: Mapping, compact: bool) -> str | bytes:
+    payload = json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if compact:
+        raw = payload.encode("utf-8")
+        compressed = zlib.compress(raw, level=1)
+        if len(compressed) < len(raw):
+            return compressed
+    return payload
+
+
+def _decode_offer_payload(payload: str | bytes) -> dict:
+    """Decode either a legacy JSON row or a compact snapshot row."""
+    return json.loads(zlib.decompress(payload) if isinstance(payload, bytes) else payload)
+
+
+def _write_snapshot(db: sqlite3.Connection, offers: Iterable[Mapping], revision: str, compact: bool) -> dict:
     db.executescript(_SCHEMA)
+    if compact:
+        db.execute("PRAGMA user_version = 3")
     db.execute("PRAGMA cache_size = -16384")
     mode = _create_search(db)
     count = 0
@@ -108,7 +126,7 @@ def _write_snapshot(db: sqlite3.Connection, offers: Iterable[Mapping], revision:
             (offer_id, _key(offer_id), _key(_field(row, "vendor_code")),
              _name_key(_field(row, "name")),
              _field(row, "category_id") or None, _field(row, "group_id") or None,
-             json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)),
+             _offer_payload(payload, compact)),
         )
         fields = _search_fields(row)
         if mode == "fts5":
@@ -131,7 +149,7 @@ def _write_snapshot(db: sqlite3.Connection, offers: Iterable[Mapping], revision:
     return {"revision": revision, "count": count, "search_mode": mode}
 
 
-def build_index(path: Path | str, offers: Iterable[Mapping], *, revision: str) -> dict:
+def build_index(path: Path | str, offers: Iterable[Mapping], *, revision: str, compact: bool = False) -> dict:
     """Publish a complete index on success; a bad stream leaves the previous version usable."""
     if not revision.strip():
         raise ValueError("Catalog source revision is required")
@@ -142,7 +160,7 @@ def build_index(path: Path | str, offers: Iterable[Mapping], *, revision: str) -
     pending = Path(name)
     try:
         with closing(sqlite3.connect(pending)) as db:
-            result = _write_snapshot(db, offers, revision)
+            result = _write_snapshot(db, offers, revision, compact)
         os.replace(pending, path)
         return result
     finally:
@@ -164,7 +182,7 @@ def _match(terms: list[str], *, prefix: bool) -> str:
 
 
 def _records(rows: Iterable[sqlite3.Row], revision: str) -> list[dict]:
-    return [dict(json.loads(row[0]), source_revision=revision) for row in rows]
+    return [dict(_decode_offer_payload(row[0]), source_revision=revision) for row in rows]
 
 
 def _group_candidates(rows: Iterable[dict], limit: int) -> list[dict]:
