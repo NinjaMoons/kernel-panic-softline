@@ -28,6 +28,10 @@ _NO_SUBSCRIPTION = re.compile(r"\bбез\s+(?:подписк\w*|абонентс
 _SUBSCRIPTION = re.compile(r"\b(?:подписк\w*|subscription|csp)\b")
 _PERPETUAL = re.compile(r"\b(?:бессрочн\w*|perpetual)\b")
 _DEPLOYMENT_FIELDS = {"тип развертывания", "способ развертывания", "развертывание", "тип установки"}
+MDAEMON_LOCAL_DOCUMENTATION = (
+    {"title": "MDaemon Email Server — локальное развёртывание", "url": "https://mdaemon.com/pages/mdaemon-on-premise-email"},
+    {"title": "MDaemon Email Server — системные требования", "url": "https://mdaemon.com/pages/mdaemon-system-requirements"},
+)
 _ATTACHMENT = re.compile(r"\b(?:вложени\w*|attachments?)\b")
 _ATTACHMENT_RISK = re.compile(r"\b(?:опасн\w*|вредоносн\w*|заражен\w*|dangerous|malicious|unsafe|malware)\b")
 _ATTACHMENT_CHECK = re.compile(
@@ -168,9 +172,8 @@ def new_server_candidate(row: Mapping, request: str) -> bool:
     product = _text(row.get("name"))
     item_type = _text(attrs.get("Тип лицензии"))
     evidence = " ".join((product, _text(attrs.get("Версия")), item_type))
-    if row.get("available") is not True or not MAIL_SERVER.search(
-        " ".join((product, _text(row.get("category"))))
-    ) or _SECONDARY.search(evidence):
+    is_mail_server = MAIL_SERVER.search(" ".join((product, _text(row.get("category"))))) or "mdaemon messaging server" in product
+    if row.get("available") is not True or not is_mail_server or _SECONDARY.search(evidence):
         return False
     if _FREE.search(request):
         if item_type not in {"бесплатная лицензия", "free license"} or str(row.get("price")) not in {"0", "0.0", "0.00"}:

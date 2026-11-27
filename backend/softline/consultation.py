@@ -1194,14 +1194,33 @@ def _discover_local_backup(catalog: SearchCatalog, text: str, state: dict[str, A
     )
 
 
+def _mdaemon_local_reference(catalog: SearchCatalog, text: str, state: dict[str, Any], seats: int) -> dict[str, Any] | None:
+    request = mail_scope.without_deployment_refinement(text)
+    rows = catalog.search("mdaemon messaging server", limit=2, accepts=lambda row: (
+        _MDAEMON.search(_clean(row["name"])) and not _MDAEMON_OTHER.search(_clean(row["name"]))
+        and mail_scope.new_server_candidate(row, request) and _mail_seat_tier(row) == seats
+        and _documented_catalog_platform(row, "windows")
+    ))
+    if len(rows) != 1:
+        return None
+    result = _result(
+        f"Вендор подтверждает локальную установку MDaemon Email Server на Windows. В каталоге есть первичная лицензия "
+        f"MDaemon на {seats} пользователей. Для артикула конкретная сборка не указана. Какая версия Windows Server установлена?",
+        state, "B", "clarify", rows, documentation=mail_scope.MDAEMON_LOCAL_DOCUMENTATION,
+    )
+    result["offers"] = []
+    return result
+
+
 def _discover_mail_server(catalog: SearchCatalog, text: str, state: dict[str, Any]) -> dict[str, Any]:
     local = mail_scope.self_hosted_request(text)
     name = "почтовый сервер для установки на своём сервере" if local else "почтовый сервер"
     platforms = set(PLATFORM.findall(text))
     platform = next(iter(platforms)) if len(platforms) == 1 else None
     label = "macOS" if platform == "macos" else platform.title() if platform else ""
-    state.update(query="почтовый сервер", clarification="mail_scope")
-    if _license_request(text)[1] in {"renewal", "ambiguous"}:
+    _, kind = _license_request(text)
+    state.update(query="почтовый сервер", clarification="mail_scope", license_kind=kind if kind in LICENSE_LABELS else None)
+    if kind in {"renewal", "ambiguous"}:
         return _result("Уточните действующий почтовый сервер и тип лицензии для продления.", state, "B", "clarify")
     devices, ambiguous_devices = license_devices.requested_devices(text)
     if devices or ambiguous_devices or _unclear_count(text):
@@ -1229,6 +1248,11 @@ def _discover_mail_server(catalog: SearchCatalog, text: str, state: dict[str, An
         )):
             rows.setdefault(row["offer_id"], row)
     if not rows:
+        if (local and platform in {"windows", "windows server"} and state["license_kind"] == "new"
+                and not (budget or duration or DOMESTIC.search(text) or _MDAEMON.search(text)
+                         or _named_spans(text)[0] or requires_exact_item(text))):
+            if reference := _mdaemon_local_reference(catalog, text, state, int(count[1])):
+                return reference
         return _result(
             f"В каталоге пока не подтверждён {name} под {label} на {count[1]} пользователей "
             "с указанными условиями. Можно уточнить требования или проверить конкретный артикул.",
