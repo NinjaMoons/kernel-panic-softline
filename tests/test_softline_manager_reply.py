@@ -62,7 +62,9 @@ def test_manager_reply_returns_to_the_same_client_and_stays_personal(monkeypatch
         assert replay["replayed"] is True and replay["event_id"] == posted["event_id"]
         assert replay["human_actions"] == 1
         restored = buyer.get(f"{JOURNAL}/sessions/{session}").raise_for_status().json()
-        assert any(item["answer"] == command["text"] and item["outcome"] == "manager_reply" for item in restored)
+        reply = next(item for item in restored if item["outcome"] == "manager_reply")
+        assert reply["answer"] == command["text"]
+        assert reply["actor_role"] == "manager" and reply["addressee_session_id"] == session
         hidden = stranger.get(f"{JOURNAL}/sessions/{session}").raise_for_status().json()
         assert all(item.get("answer") != command["text"] for item in hidden)
         buyer.post(CONSULT, json={

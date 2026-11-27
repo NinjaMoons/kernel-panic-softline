@@ -38,6 +38,7 @@ _OWNER = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:.-]{0,159}")
 _TRUSTED_SOURCES = {"store.softline.ru", "docs.softline.com"}
 _PATHS = {"A", "B", "C"}
+_ACTORS = {"client", "manager"}
 _STATUSES = {"answered", "results", "clarify", "unknown"}
 _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request", "manager_reply"}
 _TELEMETRY = {
@@ -178,7 +179,7 @@ def _event(question, result, outcome):
         [_identifier(row.get("offer_id")) for row in offers[:12] if isinstance(row, Mapping)]
         if isinstance(offers, list) else []
     )
-    return {
+    body = {
         "question": _redact(question, 2000),
         "answer": _redact(result.get("answer"), 3000) or None,
         "path": _enum(result.get("path"), _PATHS),
@@ -188,6 +189,12 @@ def _event(question, result, outcome):
         "sources": _sources(result.get("sources")),
         "telemetry": telemetry,
     }
+    actor = _enum(result.get("actor_role"), _ACTORS)
+    addressee = _identifier(result.get("addressee_session_id"))
+    if actor and addressee:
+        body["actor_role"] = actor
+        body["addressee_session_id"] = addressee
+    return body
 
 
 def _scope(owner, session_id):

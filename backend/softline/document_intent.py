@@ -18,6 +18,7 @@ Subject = Literal["activation", "access_email"]
 Reason = Literal[
     "platform_missing", "plan_missing", "plan_ambiguous", "subject_missing",
     "subject_ambiguous", "unsupported_subject", "private_state", "failed_flow",
+    "access_recovery",
 ]
 
 _PLATFORM = re.compile(r"softline\s+подписк")
@@ -32,7 +33,18 @@ _PRIVATE = re.compile(
     r"|заказ\w*\s*(?:№|#|номер)"
     r"|\bне\s+(?:приш|поступ)"
 )
-_FAILED = re.compile(r"не\s+(?:активир|сработ)|почему\s+не")
+_FAILED = re.compile(
+    r"не\s+(?:активир|сработ|получается|удалось|удается)"
+    r"|не\s+включа(?:ется|ются)"
+    r"|почему\s+не"
+    r"|ошибк\w{0,8}\s+активац"
+    r"|сбой\w{0,8}\s+активац"
+)
+_RECOVERY = re.compile(
+    r"сброс\w{0,6}\s+парол|сбросить\s+парол"
+    r"|восстанов\w{0,8}\s+(?:парол|доступ)"
+    r"|забыл\w{0,3}\s+парол|смен\w{0,4}\s+парол|reset\s+password"
+)
 _UNSUPPORTED = re.compile(r"цен[аыу]|стоимость|возврат|продлен|совместим|отмен|скидк")
 
 
@@ -51,7 +63,8 @@ def _abstain(reason: Reason, *, platform: bool, plan: Plan | None = None, subjec
 
 
 def classify_document_intent(query: str) -> DocumentIntent:
-    """Classify one already-normalized utterance. Search results cannot override this."""
+    """Classify one utterance. Search results cannot override this."""
+    query = " ".join(query.casefold().replace("ё", "е").split())
     platform = bool(
         _PLATFORM.search(query)
         or _COMMERCIAL_PLATFORM.search(query)
@@ -59,13 +72,16 @@ def classify_document_intent(query: str) -> DocumentIntent:
     )
     if not platform:
         return _abstain("platform_missing", platform=False)
-    if _PRIVATE.search(query):
-        return _abstain("private_state", platform=True)
-    if _FAILED.search(query):
-        return _abstain("failed_flow", platform=True)
-    if _UNSUPPORTED.search(query):
-        return _abstain("unsupported_subject", platform=True)
     plans = [name for name, pattern in (("commercial", _COMMERCIAL), ("trial", _TRIAL)) if pattern.search(query)]
+    plan: Plan | None = plans[0] if len(plans) == 1 else None
+    if _PRIVATE.search(query):
+        return _abstain("private_state", platform=True, plan=plan)
+    if _UNSUPPORTED.search(query):
+        return _abstain("unsupported_subject", platform=True, plan=plan)
+    if _RECOVERY.search(query):
+        return _abstain("access_recovery", platform=True, plan=plan)
+    if _FAILED.search(query):
+        return _abstain("failed_flow", platform=True, plan=plan)
     if len(plans) != 1:
         return _abstain("plan_ambiguous" if plans else "plan_missing", platform=True)
     subjects = [name for name, pattern in (("activation", _ACTIVATION), ("access_email", _EMAIL)) if pattern.search(query)]
@@ -85,14 +101,25 @@ def subscription_document(query: str) -> dict | None:
     if intent.disposition != "answerable" or intent.plan is None or intent.subject is None:
         if intent.reason == "private_state":
             return None
+        sources: list[dict] = []
         if intent.reason == "failed_flow":
-            answer = "Общая справка об обычной активации не подтверждает, что произошло с этим обращением."
+            answer = "Справка описывает обычную активацию и не подтверждает причину этого сбоя. Вопрос остаётся открытым."
+            if intent.plan is not None:
+                anchor = anchor_for(intent.plan, "activation")
+                excerpt = resolve_anchor(anchor.evidence, None) if anchor is not None else None
+                if anchor is not None and excerpt == anchor.value:
+                    sources = [_source(anchor)]
+        elif intent.reason == "access_recovery":
+            answer = (
+                "Письмо с первым доступом не описывает восстановление пароля. "
+                "Подтверждённой инструкции нет, вопрос остаётся открытым."
+            )
         else:
             answer = (
                 "Справка «Softline Подписки» не даёт один ответ на эту формулировку. "
                 "Нужны тип подписки, коммерческая или пробная, и один предмет: активация или письмо с доступом."
             )
-        return {"answer": answer, "path": "C", "status": "unknown", "offers": [], "sources": []}
+        return {"answer": answer, "path": "C", "status": "unknown", "offers": [], "sources": sources}
     anchor = anchor_for(intent.plan, intent.subject)
     if anchor is None:
         return {"answer": "Подтверждённый фрагмент справки сейчас недоступен.", "path": "C", "status": "unknown", "offers": [], "sources": []}
@@ -104,10 +131,14 @@ def subscription_document(query: str) -> dict | None:
         "path": "C",
         "status": "answered",
         "offers": [],
-        "sources": [{
-            "offer_id": None,
-            "url": anchor.evidence.url,
-            "revision": anchor.evidence.revision,
-            "locator": anchor.evidence.locator,
-        }],
+        "sources": [_source(anchor)],
+    }
+
+
+def _source(anchor) -> dict:
+    return {
+        "offer_id": None,
+        "url": anchor.evidence.url,
+        "revision": anchor.evidence.revision,
+        "locator": anchor.evidence.locator,
     }

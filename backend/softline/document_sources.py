@@ -91,23 +91,20 @@ def build_document_anchor(row: dict) -> SourceAnchor:
 
 
 def reread_document(ref: EvidenceRef) -> str | None:
-    """Return the excerpt only when the packaged bytes still match the reference."""
+    """Return the excerpt only when every source and scope field still matches the anchor."""
     if not isinstance(ref.scope, DocumentScope) or ref.status != "verified":
         return None
     row = _BY_SOURCE.get(ref.source_id)
-    if row is None or ref.url != row["url"] or ref.locator != row["locator"] or ref.revision != REVISION:
+    if row is None:
         return None
-    excerpt = row["excerpt"]
-    if content_digest(excerpt) != ref.content_sha256:
+    expected = build_document_anchor(row).evidence
+    if ref.source_id != expected.source_id or ref.url != expected.url or ref.locator != expected.locator:
         return None
-    scope = ref.scope
-    if scope.document_id != row["document_id"] or scope.assertion_id != row["assertion_id"]:
+    if ref.revision != expected.revision or ref.content_sha256 != expected.content_sha256:
         return None
-    if scope.purchase_kind != row["purchase_kind"] or scope.offer_id is not None:
+    if ref.scope != expected.scope:
         return None
-    if scope.observed_at != OBSERVED_AT:
-        return None
-    return excerpt
+    return row["excerpt"]
 
 
 def anchor_for(purchase_kind: str, subject: str) -> SourceAnchor | None:

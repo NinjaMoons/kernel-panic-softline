@@ -75,6 +75,26 @@ def _document_status(sources) -> str:
     return "current"
 
 
+def _carried_continuation(journal: ConsultationJournal, db, owner_hash: str, session_id: str):
+    row = db.execute("""
+        SELECT payload FROM softline_journal
+        WHERE owner_hash=? AND session_id=? AND created_at>=?
+        ORDER BY number DESC LIMIT 1
+    """, (owner_hash, session_id, journal._cutoff(journal.clock()))).fetchone()
+    if row is None:
+        return None
+    value = json.loads(row["payload"]).get("_continuation")
+    return value if isinstance(value, dict) else None
+
+
+def _reply_result(body: dict, text: str, session_id: str) -> dict:
+    return {
+        "path": "C", "status": "answered", "answer": text,
+        "sources": body.get("sources") or [],
+        "actor_role": "manager", "addressee_session_id": session_id,
+    }
+
+
 def _waiting(journal: ConsultationJournal, created_at: str) -> int:
     start = datetime.fromisoformat(created_at)
     current = datetime.fromisoformat(journal.clock())
@@ -166,8 +186,9 @@ class ManagerCases:
             if case["reply_request_id"] == request_id:
                 event = self.journal._append(
                     db, row["owner_hash"], row["session_id"], command.request_id, body.get("question") or "",
-                    {"path": "C", "status": "answered", "answer": command.text, "sources": body.get("sources") or []},
+                    _reply_result(body, command.text, row["session_id"]),
                     "manager_reply",
+                    _carried_continuation(self.journal, db, row["owner_hash"], row["session_id"]),
                 )
                 return _metrics(case, event, replayed=True)
             if case["revision"] != command.revision:
@@ -179,8 +200,9 @@ class ManagerCases:
                 raise RevisionConflict("Применимый документ изменился. Прежний вывод нужно проверить заново.")
             event = self.journal._append(
                 db, row["owner_hash"], row["session_id"], command.request_id, body.get("question") or "",
-                {"path": "C", "status": "answered", "answer": command.text, "sources": body.get("sources") or []},
+                _reply_result(body, command.text, row["session_id"]),
                 "manager_reply",
+                _carried_continuation(self.journal, db, row["owner_hash"], row["session_id"]),
             )
             waiting = _waiting(self.journal, row["created_at"])
             correction = 1 if case["reply_request_id"] else 0

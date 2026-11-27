@@ -40,14 +40,13 @@ function lineAmountBacking(line: QuoteLine): string | null {
     || !isPositiveDecimalString(line.amount)
     || !Number.isSafeInteger(line.quantity)
     || line.quantity < 1 || line.quantity > 10000
-    || typeof line.unit !== 'string'
-    || !line.unit.trim()
     || typeof line.currency !== 'string'
     || !/^(?:RUB|USD|EUR|CNY)$/.test(line.currency)
     || line.unresolved?.length) {
     return null;
   }
-  return `${line.quantity} × ${line.price} ${line.currency} (${line.unit.trim()})`;
+  const unit = typeof line.unit === 'string' && line.unit.trim() ? ` (${line.unit.trim()})` : '';
+  return `${line.quantity} × ${line.price} ${line.currency}${unit}`;
 }
 type QuoteSelection = {
   items: { offer_id: string; quantity: number }[];
@@ -101,27 +100,31 @@ function lineNotices(line: QuoteLine): string[] {
 
 function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot | RequestRecord }) {
   const sums = Object.entries(snapshot.known_subtotals);
-  const discount = serverLabel(snapshot.discount_percent);
+  const requestedDiscount = serverLabel(snapshot.discount_percent);
+  const unpriced = snapshot.lines.some(line => !serverLabel(line.amount));
   return <>
     <ul>{snapshot.lines.map(line => {
       const backing = lineAmountBacking(line);
       const notices = lineNotices(line);
-      const lineDiscount = serverLabel(line.discount_percent) ?? discount;
+      const appliedDiscount = serverLabel(line.discount_percent);
+      const priced = Boolean(serverLabel(line.amount));
       const basis = backing
-        ? (lineDiscount ? `цена каталога ${backing}` : backing)
+        ? (appliedDiscount && priced ? `цена каталога ${backing}` : backing)
         : `${line.quantity}${line.unit ? ` ${line.unit}` : ''}`;
       return <li key={line.offer_id}>
         {line.url ? <a href={line.url} target="_blank" rel="noreferrer">{line.name}</a> : line.name}
         {line.version && ` · ${line.version}`}
         {notices.map(notice => <span key={notice}>{` · ${notice}`}</span>)}
         {' · '}{basis}{line.period && ` · ${line.period}`}
-        {lineDiscount && ` · скидка ${lineDiscount}%`}
+        {appliedDiscount && priced && ` · скидка ${appliedDiscount}%`}
+        {!appliedDiscount && !priced && requestedDiscount && ` · запрошена скидка ${requestedDiscount}%, не применена`}
         {' · '}{line.amount
-          ? `${lineDiscount ? 'сумма ' : ''}${line.amount} ${line.currency ?? ''}`.trim()
+          ? `${appliedDiscount && priced ? 'сумма ' : ''}${line.amount} ${line.currency ?? ''}`.trim()
           : 'Сумма требует уточнения'}
       </li>;
     })}</ul>
-    {discount && <p>Скидка {discount}% учтена в суммах сервера. Цена каталога показана отдельно.</p>}
+    {requestedDiscount && !unpriced && <p>Скидка {requestedDiscount}% учтена в суммах сервера. Цена каталога показана отдельно.</p>}
+    {requestedDiscount && unpriced && <p>Запрошена скидка {requestedDiscount}%. На строках без суммы она не показана как применённая.</p>}
     <p>Известная часть — {sums.length
       ? sums.map(([currency, amount]) => `${amount} ${currency}`).join(' · ')
       : 'сумм пока нет'}.</p>
@@ -607,7 +610,7 @@ export function QuoteManager() {
       <button type="button" className="secondary" onClick={() => void refreshJournal()}>Загрузить записи</button>
       {journal?.length === 0 && <p>Записей пока нет.</p>}
       {journal?.map(event => <details key={event.event_id}>
-        <summary>{event.question}</summary>
+        <summary>{event.outcome === 'manager_reply' ? 'Ответ менеджера' : event.question}</summary>
         <p>{event.answer || 'Ответ не был сформирован.'}</p>
         <p>{new Date(event.created_at).toLocaleString('ru-RU')} · {event.outcome}</p>
         {event.sources.map((source, i) =>

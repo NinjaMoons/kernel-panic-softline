@@ -57,7 +57,13 @@ type Consultation = {
   telemetry?: { model?: string; model_applied?: boolean };
 };
 
-type Turn = { message: string; response: Consultation; restored?: boolean };
+type Turn = {
+  message: string;
+  response: Consultation;
+  restored?: boolean;
+  manager?: boolean;
+  managerEventId?: string;
+};
 type SessionContinuation = {
   event_id: string;
   state: Record<string, unknown>;
@@ -362,8 +368,9 @@ export function SoftlineChat() {
         setPendingSelection(undefined);
         void refreshMemory(saved, token);
         const newest = events[0];
+        const clientEvent = events.find(event => event.outcome !== 'manager_reply' && event.actor_role !== 'manager') ?? newest;
         if (!sessionContinuationEnabled || typeof newest?.event_id !== 'string'
-          || typeof newest.question !== 'string' || !newest.question.trim()) return;
+          || typeof clientEvent?.question !== 'string' || !clientEvent.question.trim()) return;
         const continuation = await api<SessionContinuation | null>(`${sessionPath}/continuation`, undefined, 4000);
         if (token !== epoch.current || sessionId.current !== saved || continuation?.event_id !== newest.event_id) return;
         const context = continuation.state;
@@ -381,6 +388,50 @@ export function SoftlineChat() {
       }
     })();
   }, [journalEnabled, sessionMemoryEnabled, sessionContinuationEnabled]);
+
+  useEffect(() => {
+    if (!journalEnabled || restoring) return;
+    let stopped = false;
+    const pull = () => {
+      if (stopped || document.visibilityState !== 'visible' || inFlight.current) return;
+      const id = sessionId.current;
+      if (!isSessionUuid(id)) return;
+      void (async () => {
+        try {
+          const events = await api<JournalEvent[]>(`/api/softline/journal/sessions/${id}`, undefined, 4000);
+          if (stopped || sessionId.current !== id || inFlight.current) return;
+          const replies = events.filter((event): event is JournalEvent & { event_id: string; answer: string } =>
+            (event.outcome === 'manager_reply' || event.actor_role === 'manager')
+            && typeof event.event_id === 'string'
+            && typeof event.answer === 'string'
+            && event.answer.trim() !== '');
+          if (!replies.length) return;
+          setTurns(previous => {
+            const known = new Set(previous.flatMap(turn => turn.managerEventId ? [turn.managerEventId] : []));
+            const added = replies.filter(event => !known.has(event.event_id)).reverse();
+            if (!added.length) return previous;
+            return [...previous, ...added.map(event => ({
+              message: '',
+              manager: true,
+              managerEventId: event.event_id,
+              response: { answer: event.answer, state: undefined, offers: [] as [] },
+            }))];
+          });
+        } catch {
+          // An open tab retries on the next tick. Reload still restores the reply.
+        }
+      })();
+    };
+    document.addEventListener('visibilitychange', pull);
+    window.addEventListener('focus', pull);
+    const timer = window.setInterval(pull, 5000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', pull);
+      window.removeEventListener('focus', pull);
+    };
+  }, [journalEnabled, restoring]);
 
   useEffect(() => {
     const log = transcript.current;
@@ -669,9 +720,10 @@ export function SoftlineChat() {
           </button>)}
         </div>}
         {restoring && <p className="sl-wait" role="status">Загружаем сохранённую историю…</p>}
-        {turns.map(({ message, response, restored }, index) => <div className="sl-turn" key={index}>
-          <p className="sl-user-message">{message}</p>
+        {turns.map(({ message, response, restored, manager }, index) => <div className="sl-turn" key={index}>
+          {message ? <p className="sl-user-message">{message}</p> : null}
           <div className="sl-answer">
+            {manager && <p>Ответ менеджера</p>}
             {validComparison(response.comparison) ? <>
               <ComparisonTable {...response.comparison} />
               {index === turns.length - 1 && canRefineComparison && <div
@@ -765,7 +817,7 @@ export function SoftlineChat() {
         </div>
       </form>
       {showQuote && <Suspense fallback={null}>
-        <QuoteActions offer={selection} history={turns.filter(turn => !turn.restored).map(turn => turn.message).slice(-8)}
+        <QuoteActions offer={selection} history={turns.filter(turn => !turn.restored && !turn.manager && turn.message).map(turn => turn.message).slice(-8)}
           enabled linkEpoch={quoteLinkEpoch} onReceipt={setQuoteReceiptId} />
       </Suspense>}
     </section>
