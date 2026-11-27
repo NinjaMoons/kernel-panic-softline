@@ -22,7 +22,7 @@ from .mail_scope import MAIL_SERVER
 from .office_family import office_family_detail, office_family_question, office_home_edition, office_home_windows_request
 from .purpose import desktop_guest_detail, desktop_guest_question, discover_purpose, purpose_conflict
 from .recovery import title_has_name
-from .references import PLATFORM, SKU_REFERENCE
+from .references import PLATFORM, SKU_CORRECTION, SKU_REFERENCE
 from .scientific import (
     SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, confirms_license_duration,
     discover_scientific_purpose, requested_license_duration,
@@ -1904,6 +1904,22 @@ def _consult_single(
     text = _clean(_short(message, 2400))
     if not text:
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
+    if correction := SKU_CORRECTION.fullmatch(text):
+        old, new = correction["old"].rstrip("."), correction["new"].rstrip(".")
+        marked = bool(correction["old_marker"] or correction["new_marker"])
+        explicit = bool(correction["old_marker"] and correction["new_marker"])
+        active_id = selected_offer_id if selected_offer_id in current["candidate_ids"] else current["selected_offer_id"]
+        active = catalog.get(active_id) if active_id and not explicit else None
+        replaces_selection = bool(active and old in {
+            _clean(_short(active.get(key), 128)) for key in ("offer_id", "vendor_code")
+        })
+        if marked or replaces_selection:
+            question = correction["question"] or ""
+            if not new or old == new or (not explicit and not replaces_selection) or SKU_REFERENCE.search(question):
+                return _result("Уточните один новый артикул.", _state(None), "A", "unknown")
+            text = message = f"артикул {new}. {question}" if question else f"артикул {new}"
+            current = _state(None)
+            selected_offer_id = None
     if not product_hint and not discovery_hint:
         if comparison := comparison_positions(text, len(current["candidate_ids"])):
             return _compare_candidates(catalog, current, comparison)
@@ -2180,7 +2196,12 @@ def _consult_single(
     fact_question = bool(exact_field or other_fact_question)
     compatibility_question = fact_question and (FACTS[4][1].search(text) or _exact_sku_platform_ask(text))
     previous_id = exact_selection or current["selected_offer_id"]
-    context_question = (facts or "подробнее" in text) and not query and not requested_license
+    referenced_wording = _SELECTED_CARD_REFERENCE.sub(" ", text)
+    referenced_fact = (
+        referenced_wording != text and FACT_QUESTION.search(text) and not requires_exact_item(text)
+        and not _named_spans(referenced_wording)[0]
+    )
+    context_question = referenced_fact or ((facts or "подробнее" in text) and not query and not requested_license)
     change_subject = re.search(r"\b(?:теперь|другой продукт)\b", text) and query
     if previous_id and (exact_selection or context_question) and not domestic_analogue and not change_subject:
         selected = catalog.get(previous_id)
@@ -2211,7 +2232,12 @@ def _consult_single(
                     _state({"query": current["query"]}), "C", "unknown",
                 )
             current["selected_offer_id"] = previous_id
-            return _answer_question(text, current, selected, exact_field=exact_field)
+            return _answer_question(referenced_wording if referenced_fact else text, current, selected, exact_field=exact_field)
+    if referenced_fact:
+        if previous_id:
+            current.update(selected_offer_id=None, candidate_ids=[])
+        current["clarification"] = "selected_catalog_fact"
+        return _result("Выберите карточку или укажите название либо артикул нужной позиции.", current, "C", "clarify")
     if context_question and current["candidate_ids"] and not domestic_analogue:
         rows = [row for offer_id in current["candidate_ids"] if (row := catalog.get(offer_id))]
         return _result("Выберите позицию, чтобы уточнить её характеристики.", current, "C", "clarify", rows)
