@@ -711,6 +711,7 @@ def _answer_selected_catalog_fact(
         return _result(f'В записи каталога не подтверждена совместимость выбранной позиции с {target}.', state, "C", "unknown")
     labels = target if isinstance(target, tuple) else (target,)
     confirmed, missing = [], []
+    version_anchor = None
     for label in labels:
         value = view["attrs"].get(label)
         if label == "Цена":
@@ -718,6 +719,15 @@ def _answer_selected_catalog_fact(
             value = prices[0] if prices else None
         if label == "Версия" and value and view["version"] and _clean(view["version"]) != _clean(value):
             value = None
+        elif (labels == ("Версия",) and not value and view["version"]
+              and _clean(view["version"]) not in VERSION_PLACEHOLDER):
+            from .enrichment_sources import build_anchor
+            anchor = build_anchor(offer, "/version")
+            manifest = getattr(catalog, "manifest", None)
+            if (anchor and anchor.value == view["version"] and callable(manifest)
+                    and anchor.evidence.revision == manifest().get("revision")):
+                version_anchor = anchor
+                value = anchor.value
         if value and has_source and (label not in {"Версия", "Редакция"} or _clean(value) not in VERSION_PLACEHOLDER):
             confirmed.append(f"{label} — {value.rstrip('.')}.")
         else:
@@ -725,7 +735,11 @@ def _answer_selected_catalog_fact(
     answer = f'{view["name"]}. По записи каталога. ' + " ".join(confirmed) if confirmed else ""
     if missing:
         answer = (answer + " " if answer else "") + f"В записи каталога не подтверждено: {', '.join(missing)}."
-    return _result(answer, state, "C", "unknown" if missing else "answered", [offer] if has_source else ())
+    result = _result(answer, state, "C", "unknown" if missing else "answered", [offer] if has_source else ())
+    if version_anchor is not None and result["sources"]:
+        result["sources"][0].update(locator=version_anchor.evidence.locator, value=version_anchor.value,
+                                    content_sha256=version_anchor.evidence.content_sha256)
+    return result
 
 
 def _unclear_item(text: str) -> bool:
