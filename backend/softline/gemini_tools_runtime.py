@@ -9,7 +9,7 @@ import re
 import httpx
 
 from backend.metrics import Rates, Usage
-from backend.softline.responses_runtime import NativeCall, ResponseTurn, ResponsesError, function_tool
+from backend.softline.responses_runtime import NativeCall, ResponseTurn, ResponsesError, function_tool, transport_error
 from backend.softline.run_budget import BudgetStop
 
 
@@ -119,10 +119,8 @@ class GeminiTools:
         try:
             with httpx.Client(timeout=self.timeout, follow_redirects=False, transport=self._transport) as client:
                 response = client.post(url, json=body, headers={"x-goog-api-key": self._key})
-        except httpx.TimeoutException:
-            raise ResponsesError("timeout") from None
-        except httpx.RequestError:
-            raise ResponsesError("transport") from None
+        except httpx.RequestError as exc:
+            raise transport_error(exc) from None
         request_id = _id(response.headers.get("x-goog-request-id") or response.headers.get("x-request-id"))
         try:
             payload = response.json()
@@ -131,7 +129,7 @@ class GeminiTools:
         if not response.is_success:
             status = {400: "invalid_request", 401: "invalid_key", 403: "permission_denied", 404: "model_not_found",
                       408: "timeout", 429: "quota_or_rate_limit"}.get(response.status_code, "provider_http_error")
-            raise ResponsesError(status, request_id)
+            raise ResponsesError(status, request_id, phase="http_5xx" if response.is_server_error else None)
         if not isinstance(payload, dict):
             raise ResponsesError("invalid_response", request_id)
         metadata = payload.get("usageMetadata")

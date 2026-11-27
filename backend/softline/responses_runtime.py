@@ -18,11 +18,22 @@ _NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 class ResponsesError(RuntimeError):
     """Safe error category. Never include provider bodies, prompts or request headers."""
 
-    def __init__(self, kind: str, request_id: str | None = None, usage: Usage | None = None):
+    def __init__(self, kind: str, request_id: str | None = None, usage: Usage | None = None, *, phase=None):
         super().__init__(kind)
         self.kind = kind
         self.request_id = request_id
         self.usage = usage
+        self.phase = phase
+
+
+def transport_error(exc: httpx.RequestError) -> ResponsesError:
+    """Keep network stage for diagnosis without storing error text, URLs or headers."""
+    stages = ((httpx.ConnectTimeout, "connect_timeout"), (httpx.ReadTimeout, "read_timeout"),
+              (httpx.WriteTimeout, "write_timeout"), (httpx.PoolTimeout, "pool_timeout"),
+              (httpx.RemoteProtocolError, "remote_protocol"), (httpx.ProxyError, "proxy"),
+              (httpx.ConnectError, "connect"), (httpx.ReadError, "read"), (httpx.WriteError, "write"))
+    stage = next((name for cls, name in stages if isinstance(exc, cls)), "network")
+    return ResponsesError("timeout" if isinstance(exc, httpx.TimeoutException) else "transport", phase=stage)
 
 
 def _schema(node: dict):
@@ -203,15 +214,14 @@ class OpenAIResponses:
         try:
             with httpx.Client(transport=self._transport, timeout=self.timeout, follow_redirects=False) as client:
                 response = client.post(_URL, json=body, headers={"Authorization": "Bearer " + self._key})
-        except httpx.TimeoutException:
-            raise ResponsesError("timeout") from None
-        except httpx.RequestError:
-            raise ResponsesError("transport") from None
+        except httpx.RequestError as exc:
+            raise transport_error(exc) from None
         request_id = _identifier(response.headers.get("x-request-id"))
         try:
             payload = response.json()
         except ValueError:
             payload = None
         if not response.is_success:
-            raise ResponsesError(_http_failure(response, payload), request_id)
+            raise ResponsesError(_http_failure(response, payload), request_id,
+                                 phase="http_5xx" if response.is_server_error else None)
         return _parse_turn(payload, request_id)

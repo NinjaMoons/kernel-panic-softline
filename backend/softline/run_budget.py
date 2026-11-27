@@ -18,6 +18,7 @@ _MAX_PREFLIGHT = 1
 _UNSET = object()
 _R617_TOTAL = 150
 _R617_SOURCE = "https://github.com/NinjaMoons/kernel-panic/issues/28#issuecomment-7228850766"
+_R619_SOURCE = "https://github.com/NinjaMoons/kernel-panic/issues/28#issuecomment-7229163391"
 # Exact unresolved reservations named in the owner's decision, expressed in nano-USD.
 _R617_HOLDS = {155_640_000: "openai", 5_230_500: "gemini"}
 # Including framing this stays under the 272k-token short-context tariff.
@@ -146,6 +147,9 @@ class RunBudget:
             db.execute("""CREATE TABLE IF NOT EXISTS model_run_r617_effects (
                 attempt_id TEXT PRIMARY KEY, effect_key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS model_run_r617_retired (effect_key TEXT PRIMARY KEY)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS model_run_r619 (
+                id INTEGER PRIMARY KEY CHECK(id=1), source TEXT NOT NULL, activated_utc TEXT NOT NULL,
+                accounted INTEGER NOT NULL)""")
             active = db.execute("SELECT effective_cap FROM model_run_r617 WHERE id=1").fetchone()
             ceiling = _R617_TOTAL if active else _MAX_TOTAL
             total = _cap(ceiling if total_usd is _UNSET else total_usd, ceiling)
@@ -206,6 +210,25 @@ class RunBudget:
     def r617_status(self) -> dict | None:
         with closing(self._connect()) as db:
             return self._r617_status(db)
+
+    def activate_r619(self) -> dict:
+        """Extend the existing R6.17 decision to Gemini without changing any cap or receipt."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._r617_status(db):
+                raise BudgetStop("r617_activation_required")
+            decision = db.execute("SELECT source, activated_utc, accounted FROM model_run_r619 WHERE id=1").fetchone()
+            if not decision:
+                accounted = db.execute("SELECT COALESCE(sum(charge),0) FROM model_run_attempts").fetchone()[0]
+                decision = (_R619_SOURCE, _now_utc(), accounted)
+                db.execute("INSERT INTO model_run_r619 VALUES(1,?,?,?)", decision)
+                db.execute("DROP TRIGGER r617_require_effect")
+                db.execute("""CREATE TRIGGER r617_require_effect BEFORE INSERT ON model_run_attempts
+                    WHEN (NEW.provider IS NOT 'openai' AND NEW.provider IS NOT 'gemini') OR NOT EXISTS (
+                        SELECT 1 FROM model_run_r617_effects WHERE attempt_id=NEW.id)
+                    BEGIN SELECT RAISE(ABORT, 'r619_authorized_reservation_required'); END""")
+            return {"revision": "R6.19", "source": decision[0], "activated_utc": decision[1],
+                    "accounted_at_activation_usd": Decimal(decision[2]) / _NANOS}
 
     @staticmethod
     def _r617_status(db):
@@ -272,7 +295,9 @@ class RunBudget:
                 COALESCE(SUM(preflight * charge),0), MAX(status='over_bound') FROM model_run_attempts""").fetchone()
             active = db.execute("SELECT effective_cap FROM model_run_r617 WHERE id=1").fetchone()
             if active:
-                if provider != "openai":
+                if provider != "openai" and not (
+                    provider == "gemini" and db.execute("SELECT id FROM model_run_r619 WHERE id=1").fetchone()
+                ):
                     raise BudgetStop("r617_openai_only")
                 key_hash = _effect_key(operation_key)
                 wire = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))

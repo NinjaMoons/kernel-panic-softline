@@ -44,6 +44,8 @@ _ACTORS = {"client", "manager"}
 _STATUSES = {"answered", "results", "clarify", "unknown"}
 _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request", "manager_reply"}
 _TELEMETRY = {
+    "provider_error_phase": {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout",
+                             "remote_protocol", "proxy", "connect", "read", "write", "network", "http_5xx"},
     "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge", "reviewed_memory", "question_hint",
              "api_agent", "api_degraded", "open_weight_agent", "open_weight_degraded"},
     "model_status": {

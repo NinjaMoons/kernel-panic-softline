@@ -337,6 +337,8 @@ class CatalogAgent:
                         trace["input_tokens"] += exc.usage.prompt_tokens
                         trace["output_tokens"] += exc.usage.completion_tokens
                     known = trace["provider_cost_usd"]
+                    if exc.phase:
+                        trace["provider_error_phase"] = exc.phase
                     trace.update(model_status=exc.kind, provider_request_id=exc.request_id,
                                  provider_cost_usd=str(Decimal(known) + estimate)
                                  if known is not None and estimate is not None else None)
