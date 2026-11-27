@@ -640,7 +640,9 @@ export function QuoteManager() {
           onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </details>)}
     </section>}
+    {authenticated && journalEnabled && <PilotMetrics />}
     {authenticated && knowledgeEnabled && <KnowledgeReview eventId={draftEvent} />}
   </main>;
 }
 import { KnowledgeReview } from './KnowledgeReview';
+import { PilotMetrics } from './PilotMetrics';

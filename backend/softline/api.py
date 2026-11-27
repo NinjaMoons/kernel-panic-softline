@@ -59,7 +59,7 @@ def _continuation_state(raw):
         return None
     if state["clarification"] not in {
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
-        "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "cal_scope", "purchase_term", "price_cap",
+        "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "software_scope", "cal_scope", "purchase_term", "price_cap",
         "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "windows_desktop",
         "office_family", "pdf_scope", "accounting_family",
     }:
@@ -295,6 +295,12 @@ def contest_profile(root: Path):
 
         if quote_enabled:
             cases = ManagerCases(journal)
+
+            @app.get("/api/softline/journal/manager/metrics", dependencies=[Depends(access.require_manager)])
+            def retained_metrics(response: Response):
+                from .pilot_metrics import pilot_metrics
+                response.headers["Cache-Control"] = "no-store"
+                return pilot_metrics(journal)
 
             @app.get("/api/softline/journal/manager/recent", dependencies=[Depends(access.require_manager)])
             def recent_events(response: Response):

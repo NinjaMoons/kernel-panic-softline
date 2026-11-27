@@ -1,0 +1,56 @@
+import { useState } from 'react';
+import { api, errorText } from '../api';
+
+const modeLabels = {
+  catalog: 'Поиск по каталогу', cloud_model: 'Облачная модель', local_model: 'Локальная модель',
+  reviewed: 'Проверенные знания', fallback: 'Резервный режим', other: 'Режим не определён',
+};
+type Metrics = {
+  from: string; through: string; consultations: number; manager_requests: number; manager_replies: number;
+  priced_turns: number; unknown_cost_turns: number; known_provider_usd: string | null;
+  mean_per_priced_turn_usd: string | null; modes: Record<keyof typeof modeLabels, number>;
+};
+
+export function PilotMetrics() {
+  const [snapshot, setSnapshot] = useState<Metrics>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function refresh() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      setSnapshot(await api<Metrics>('/api/softline/journal/manager/metrics'));
+    } catch (exc) {
+      setSnapshot(undefined);
+      setError(errorText(exc));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const date = (stamp: string) => new Date(stamp).toLocaleDateString('ru-RU');
+  return <section className="panel pad" aria-label="Показатели пилота">
+    <h2>Показатели пилота</h2>
+    <button type="button" className="secondary" disabled={busy} onClick={() => void refresh()}>
+      {busy ? 'Загружаем…' : snapshot ? 'Обновить показатели' : 'Загрузить показатели'}
+    </button>
+    {error && <p role="alert">{error}</p>}
+    {snapshot && <>
+      <p>Сохранённые обращения с {date(snapshot.from)} по {date(snapshot.through)}.</p>
+      <dl>
+        <dt>Сообщения клиентов</dt><dd>{snapshot.consultations}</dd>
+        <dt>Передано менеджеру</dt><dd>{snapshot.manager_requests}</dd>
+        <dt>Ответы менеджеров</dt><dd>{snapshot.manager_replies}</dd>
+        <dt>Оценка вызовов провайдера</dt>
+        <dd>{snapshot.known_provider_usd === null ? 'Нет данных' : snapshot.known_provider_usd + ' USD'}</dd>
+        <dt>В среднем на обращение с известной стоимостью</dt>
+        <dd>{snapshot.mean_per_priced_turn_usd === null ? 'Нет данных' : snapshot.mean_per_priced_turn_usd + ' USD'}</dd>
+      </dl>
+      <p>Известна стоимость {snapshot.priced_turns} обращений. Без оценки — {snapshot.unknown_cost_turns}.
+        {' '}Инфраструктура и рабочее время в сумму не входят.</p>
+      <ul aria-label="Режимы ответов">{(Object.keys(modeLabels) as (keyof typeof modeLabels)[])
+        .filter(mode => snapshot.modes[mode] > 0)
+        .map(mode => <li key={mode}>{modeLabels[mode]} — {snapshot.modes[mode]}</li>)}</ul>
+    </>}
+  </section>;
+}
