@@ -28,7 +28,7 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const [conflictDetail, setConflictDetail] = useState('');
   const [entriesStale, setEntriesStale] = useState(false);
   const [refreshError, setRefreshError] = useState('');
-  const [acceptedSave, setAcceptedSave] = useState<{ eventId: string; answer: string } | null>(null);
+  const [acceptedSave, setAcceptedSave] = useState<{ eventId: string; answer: string; notice: string } | null>(null);
   const [saveFailure, setSaveFailure] = useState<{ eventId: string; answer: string; detail: string }>();
   const deciding = useRef(false);
   const saving = useRef(false);
@@ -89,9 +89,16 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
     setSaveFailure(undefined);
     let posted = false;
     try {
-      await api(prefix + '/drafts', { event_id: eventId, answer: submitted });
+      const receipt = await api<{ status?: string; revision?: string } | null>(
+        prefix + '/drafts', { event_id: eventId, answer: submitted },
+      );
       posted = true;
-      setAcceptedSave({ eventId, answer: submitted });
+      let notice = 'Запрос принят. Статус публикации уточните в списке ответов.';
+      if (typeof receipt?.revision === 'string' && receipt.revision.trim()) {
+        if (receipt.status === 'published') notice = 'Ответ опубликован в базе знаний. Версия ' + receipt.revision;
+        if (receipt.status === 'draft') notice = 'Ответ сохранён как черновик. Версия ' + receipt.revision;
+      }
+      setAcceptedSave({ eventId, answer: submitted, notice });
       await refresh();
     } catch (problem) {
       if (!posted) setSaveFailure({ eventId, answer: submitted, detail: errorText(problem) });
@@ -146,9 +153,9 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
           readOnly={!context.editable} value={answer} onChange={event => setAnswer(event.target.value)} />
       </label>
       <p><a href={context.source_url} target="_blank" rel="noreferrer">Официальная справка Softline</a></p>
-      {acceptedHere && <p role="status">Сервер подтвердил сохранение ответа. Следующий клиент получит его сразу, отдельная проверка старшего не нужна.</p>}
+      {acceptedHere && <p role="status">{acceptedSave?.notice}</p>}
       {saveError && <p role="alert">{saveError}</p>}
-      <button type="submit" disabled={busy || acceptedHere}>Сохранить черновик ответа</button>
+      <button type="submit" disabled={busy || acceptedHere}>Опубликовать ответ в базе знаний</button>
     </form>}
     {records.map(entry => <article key={entry.revision} className="sl-selection">
       <h3>{entry.record.title}</h3>
