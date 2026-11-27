@@ -2,6 +2,7 @@
 
 import re
 import sqlite3
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
@@ -20,6 +21,40 @@ _SEATS = "/attrs/К-во пользователей"
 _LICENSE = "/attrs/Тип лицензии"
 _EXTRA = {"/price", "/currency", "/available", "/offer_id", "/vendor_code"}
 PUBLIC_CATALOG_FIELDS = tuple(sorted(set(_ALLOWED) | _EXTRA))
+
+_MONEY_TERM = r"(?:цен[аыеу]|стоимост[ьи]|прайс\w*)"
+_PRICE_REQUEST = re.compile(rf"\b{_MONEY_TERM}\b|\bсколько\s+(?:он[аои]?\s+)?(?:стоит|стоят|будет\s+стоить)\b")
+_SKIP_MONEY = r"(?:нуж\w*|важ\w*|интерес\w*|требу\w*|надо|указыва\w*|называ\w*|показыва\w*|сообща\w*|уточня\w*)"
+_DECLINED_PRICE = re.compile(
+    rf"\bбез\s+(?:(?:указания|отображения|учета)\s+)?{_MONEY_TERM}\b|\bне\s+{_SKIP_MONEY}\s+(?:\w+\s+)?{_MONEY_TERM}\b"
+    rf"|\b{_MONEY_TERM}\s+(?:\w+\s+){{0,2}}не\s+{_SKIP_MONEY}\b"
+    r"|\bтолько\s+(?:о\s+)?наличи\w*\b")
+_STOCK_REQUEST = re.compile(r"\b(?:наличи[еяию]|остат(?:ок|ки|ка)|доступност[ьи]|доступен|доступн[аоы]|"
+                           r"в\s+продаже|на\s+складе|есть\s+ли\s+(?:он[аои]?\s+)?у\s+вас)\b")
+_DELIVERY = re.compile(r"\b(?:поставк\w*|доставк\w*|достав(?:ят|ить|ите)|постав(?:ят|ить|ите))\b")
+_DATES = re.compile(r"\b(?:когда|срок\w*|дат[ауы]|успе\w*|сегодня|завтра)\b")
+_FREIGHT_COST = re.compile(rf"\b(?:{_MONEY_TERM}|сколько\s+стоит)\s+доставк\w*\b")
+_PRODUCT_CODE = re.compile(r"(?<![\w-])[A-Z0-9]+(?:[-_][A-Z0-9]+)+(?![\w-])")
+
+
+class _StockInquiry(NamedTuple):
+    price: bool
+    stock: bool
+    delivery: bool
+    freight: bool
+
+
+def _stock_inquiry(message):
+    """Requested commercial facts; catalog availability cannot verify a delivery commitment."""
+    text = message.casefold().replace("ё", "е")
+    freight = bool(_FREIGHT_COST.search(text))
+    delivery = bool(_DELIVERY.search(text) and (_DATES.search(text) or re.search(
+        r"подтвержд\w*|подтверд\w*|возможн\w*|гаранти\w*|(?:доступн[аоы]?|можно|можете)\s+ли", text)))
+    stock = bool(_STOCK_REQUEST.search(text)) or delivery
+    if not freight and not stock:
+        return None
+    price = bool(_PRICE_REQUEST.search(_FREIGHT_COST.sub(" ", text)) and not _DECLINED_PRICE.search(text))
+    return _StockInquiry(price, stock, delivery, freight)
 _WINDOWS_EDITION = re.compile(
     r"(?:только )?(windows (?:server )?\d+(?:\.\d+)*)(?: (?:pro|professional|home|enterprise|education|"
     r"standard|datacenter|ltsc|ltsb|x64|x86|домашняя|профессиональная|корпоративная))*"
@@ -355,10 +390,19 @@ class EvidenceTools:
         anchor = self._reads.get((ref, field))
         return bool(anchor and value == anchor.value and self.check(ref)["status"] == "checked")
 
-    def rendered_fact(self, ref: str, field: str, value: str) -> dict | None:
+    def rendered_fact(self, ref: str, field: str, value: str, *, question: str = "") -> dict | None:
         """Render only the same verified anchors the provider was permitted to observe."""
         if not self.verified(ref, field, value):
             return None
+        inquiry = _stock_inquiry(question) if question else None
+        if inquiry is not None and (field in {"/available", "/price", "/currency"} or inquiry.price):
+            codes = {m[1].rstrip(".").casefold() for m in SKU_REFERENCE.finditer(question.casefold())}
+            codes.update(m[0].casefold() for m in _PRODUCT_CODE.finditer(question.upper()) if any(ch.isalpha() for ch in m[0]))
+            if len(codes) > 3 or any((row := _exact_offer(self.catalog, code)) is None
+                                     or "catalog:" + row["offer_id"] != ref for code in codes):
+                return {"status": "clarify", "answer": "Уточните артикул позиции, цену или наличие которой нужно проверить.",
+                        "sources": []}
+            return self._render_stock_inquiry(ref, inquiry)
         facts = [self._reads[ref, field]]
         status = "answered"
         if field == "/price":
@@ -385,6 +429,39 @@ class EvidenceTools:
         sources = [{"offer_id": item.evidence.scope.offer_id, **_observation(item)["source"], "value": item.value}
                    for item in facts]
         return {"answer": answer, "status": status, "sources": sources}
+
+    def _render_stock_inquiry(self, ref, inquiry):
+        # verified() has rechecked every read against the same current offer and snapshot.
+        # Never look up a sibling under another ref or expose currency-less amounts.
+        price, currency, stock = (self._reads.get((ref, key)) for key in ("/price", "/currency", "/available"))
+        facts, phrases, missing = [], [], []
+        if inquiry.price:
+            if price and currency:
+                facts.extend((price, currency))
+                phrases.append(f"Цена по каталогу — {price.value} {currency.value}.")
+            else:
+                missing.append("цена" if not price else "валюта")
+                phrases.append("Цена с валютой по доступным сведениям не подтверждена.")
+        if inquiry.stock and stock:
+            facts.append(stock)
+            availability = "доступная" if stock.value == "true" else "недоступная"
+            phrases.append(f"В каталоге позиция отмечена как {availability}.")
+        elif inquiry.stock:
+            phrases.append("Наличие по каталогу не подтверждено.")
+            missing.append("наличие")
+        if inquiry.delivery:
+            phrases.append("Возможность и срок поставки не подтверждены.")
+            missing.append("поставка")
+        if inquiry.freight:
+            phrases.append("Стоимость доставки не подтверждена.")
+            if "поставка" not in missing:
+                missing.append("поставка")
+        if missing:
+            phrases.append("Передаю вопрос менеджеру. Ответ появится здесь.")
+        sources = [{"offer_id": anchor.evidence.scope.offer_id, **_observation(anchor)["source"], "value": anchor.value}
+                   for anchor in facts]
+        return {"answer": " ".join(phrases), "status": "unknown" if missing else "answered",
+                "sources": sources, "missing_fields": missing}
 
 
 def assess_rules_selection(catalog, result, needs):

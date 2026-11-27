@@ -552,7 +552,7 @@ class CatalogAgent:
                                          "Передаю вопрос менеджеру. Ответ появится здесь.", _state(None), "B", "unknown")
                         result.update(escalate=True, agent_requirements=needs)
                     else:
-                        result = self._finish(answer, evidence, needs, assessments, drafts, handoff)
+                        result = self._finish(answer, evidence, needs, assessments, drafts, handoff, question=message)
                     if result is None:
                         trace["model_status"] = "unverified_plan"
                         break
@@ -617,7 +617,7 @@ class CatalogAgent:
         return None, trace
 
     @staticmethod
-    def _finish(answer, evidence, needs, assessments, drafts, handoff):
+    def _finish(answer, evidence, needs, assessments, drafts, handoff, *, question=""):
         state = _state(None)
         pending = any(draft["status"] == "needs_manager" for draft in drafts.values())
         uncertain = [ref for ref, draft in drafts.items() if draft["status"] == "quantity_required"]
@@ -673,9 +673,14 @@ class CatalogAgent:
                              state, "A", "results", [row])
             result["quote_calculation"] = drafts[answer.ref]
         elif answer.action in {"fact", "recommend"} and answer.ref in assessments:
-            fact = evidence.rendered_fact(answer.ref, answer.field, answer.value)
+            fact = evidence.rendered_fact(answer.ref, answer.field, answer.value,
+                                          question=question if answer.action == "fact" else "")
             if fact is None:
                 return None
+            if fact["status"] == "clarify":
+                result = _result(fact["answer"], state, "C", "clarify")
+                result["agent_requirements"] = needs
+                return result
             row = evidence.rows[answer.ref]
             state.update(candidate_ids=[row["offer_id"]], selected_offer_id=row["offer_id"])
             current = evidence.check(answer.ref)
@@ -692,7 +697,11 @@ class CatalogAgent:
             if fact["status"] == "unknown":
                 result["escalate"] = True
                 result["manager_offer_ids"] = [row["offer_id"]]
-                if answer.field == "/price":
+                if fact.get("missing_fields"):
+                    result["manager_question"] = [{"offer_id": row["offer_id"], "fields": fact["missing_fields"]}]
+                    if current["verdict"] == "supported":
+                        current = {**current, "verdict": "unknown"}
+                elif answer.field == "/price":
                     result["manager_question"] = [{"offer_id": row["offer_id"], "fields": ["валюта"]}]
             result["assessment"] = current
             sources = {s["locator"]: s for s in fact["sources"]}
