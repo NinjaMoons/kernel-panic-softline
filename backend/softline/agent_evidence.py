@@ -42,19 +42,22 @@ class _StockInquiry(NamedTuple):
     stock: bool
     delivery: bool
     freight: bool
+    indicative_supply: bool
 
 
 def _stock_inquiry(message):
     """Requested commercial facts; catalog availability cannot verify a delivery commitment."""
     text = message.casefold().replace("ё", "е")
     freight = bool(_FREIGHT_COST.search(text))
-    delivery = bool(_DELIVERY.search(text) and (_DATES.search(text) or re.search(
-        r"подтвержд\w*|подтверд\w*|возможн\w*|гаранти\w*|(?:доступн[аоы]?|можно|можете)\s+ли", text)))
-    stock = bool(_STOCK_REQUEST.search(text)) or delivery
+    supply = bool(_DELIVERY.search(text))
+    delivery = supply and bool(_DATES.search(text) or re.search(r"подтвержд\w*|подтверд\w*|гаранти\w*", text))
+    stock = bool(_STOCK_REQUEST.search(text))
+    indicative_supply = supply and not (stock or delivery or freight)
+    stock = stock or supply
     if not freight and not stock:
         return None
     price = bool(_PRICE_REQUEST.search(_FREIGHT_COST.sub(" ", text)) and not _DECLINED_PRICE.search(text))
-    return _StockInquiry(price, stock, delivery, freight)
+    return _StockInquiry(price, stock, delivery, freight, indicative_supply)
 _WINDOWS_EDITION = re.compile(
     r"(?:только )?(windows (?:server )?\d+(?:\.\d+)*)(?: (?:pro|professional|home|enterprise|education|"
     r"standard|datacenter|ltsc|ltsb|x64|x86|домашняя|профессиональная|корпоративная))*"
@@ -402,7 +405,12 @@ class EvidenceTools:
                                      or "catalog:" + row["offer_id"] != ref for code in codes):
                 return {"status": "clarify", "answer": "Уточните артикул позиции, цену или наличие которой нужно проверить.",
                         "sources": []}
-            return self._render_stock_inquiry(ref, inquiry)
+            if inquiry.indicative_supply and inquiry.price and (price := self._reads.get((ref, "/price"))):
+                # A general supply enquiry can receive an indicative price and the feed's
+                # availability. A date, freight price or guaranteed delivery requires follow-up.
+                field, value = "/price", price.value
+            else:
+                return self._render_stock_inquiry(ref, inquiry)
         facts = [self._reads[ref, field]]
         status = "answered"
         if field == "/price":
@@ -428,7 +436,10 @@ class EvidenceTools:
             answer = f"{label}: {display}."
         sources = [{"offer_id": item.evidence.scope.offer_id, **_observation(item)["source"], "value": item.value}
                    for item in facts]
-        return {"answer": answer, "status": status, "sources": sources}
+        result = {"answer": answer, "status": status, "sources": sources}
+        if status == "unknown" and field == "/price":
+            result["missing_fields"] = ["валюта"]
+        return result
 
     def _render_stock_inquiry(self, ref, inquiry):
         # verified() has rechecked every read against the same current offer and snapshot.
