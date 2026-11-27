@@ -13,7 +13,7 @@ export type EvidenceSource = {
 const CONFIRMED = new Set(['supported', 'confirmed']);
 const LABELS: Record<string, string> = {
   platform: 'Операционная система', os: 'Операционная система', users: 'Число пользователей',
-  seats: 'Число пользователей', devices: 'Число устройств', term_months: 'Срок, мес.', other: 'Другое условие', version: 'Версия', edition: 'Редакция', price: 'Цена', term: 'Срок действия',
+  license_kind: 'Тип лицензии', seats: 'Число пользователей', devices: 'Число устройств', term_months: 'Срок, мес.', other: 'Другое условие', version: 'Версия', edition: 'Редакция', price: 'Цена', term: 'Срок действия',
   license: 'Тип лицензии', deployment: 'Развёртывание',
 };
 const VERDICTS: Record<string, string> = {
