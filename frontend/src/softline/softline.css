@@ -181,6 +181,11 @@
   font-weight: 450;
 }
 
+.sl-comparison-actions button {
+  font-size: .8rem;
+  padding: .45rem .64rem;
+}
+
 .sl-offers {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));

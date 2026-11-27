@@ -68,6 +68,11 @@ const offerQuestions = [
   { label: 'Срок лицензии', message: 'Какой срок действия выбранной лицензии?' },
   { label: 'Цена в каталоге', message: 'Сколько стоит выбранная позиция в каталоге?' },
 ];
+const comparisonAspects = [
+  { label: 'ОС', aspect: 'по ОС' },
+  { label: 'Срок действия', aspect: 'по сроку действия' },
+  { label: 'Тип лицензии', aspect: 'по типу лицензии' },
+] as const;
 
 function isErasedDialogue(reason: unknown): reason is ApiError {
   return reason instanceof ApiError && reason.status === 409 && reason.message === erasedDialogueDetail;
@@ -248,6 +253,11 @@ function hasComparableOffers(turn?: Turn): boolean {
   const [left, right] = turn.response.offers;
   const ids = candidateIds(turn.response.state);
   return ids.length === 2 && left.offer_id !== right.offer_id && ids.includes(left.offer_id) && ids.includes(right.offer_id);
+}
+
+function comparisonAspectMessage(options: CatalogComparison['options'], aspect: string) {
+  const [left, right] = options;
+  return `Сравните варианты ${left.position} и ${right.position} ${aspect}`;
 }
 
 export function SoftlineChat() {
@@ -569,6 +579,8 @@ export function SoftlineChat() {
   const canErase = journalEnabled && isSessionUuid(sessionId.current) && turns.length > 0;
   const latestTurn = turns.at(-1);
   const canCompare = hasComparableOffers(latestTurn) && !busy && !dialogueErased && !draft.trim();
+  const canRefineComparison = Boolean(latestTurn && !latestTurn.restored
+    && validComparison(latestTurn.response.comparison)) && !busy && !dialogueErased && !draft.trim();
   const questionOfferId = selection && selection.offer_id === explicitSelection
     && candidatePosition(state, selection.offer_id) !== undefined ? selection.offer_id : undefined;
   const showQuote = Boolean(latestTurn?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
@@ -634,8 +646,22 @@ export function SoftlineChat() {
         {turns.map(({ message, response, restored }, index) => <div className="sl-turn" key={index}>
           <p className="sl-user-message">{message}</p>
           <div className="sl-answer">
-            {validComparison(response.comparison) ? <ComparisonTable {...response.comparison} />
-              : response.answer ? <p>{response.answer}</p> : <p className="muted">Ответ в журнале не сохранён.</p>}
+            {validComparison(response.comparison) ? <>
+              <ComparisonTable {...response.comparison} />
+              {index === turns.length - 1 && canRefineComparison && <div
+                className="sl-chat-actions sl-comparison-actions" role="group"
+                aria-label="Уточнения сравнения">
+                {comparisonAspects.map(({ label, aspect }) => {
+                  const message = comparisonAspectMessage(response.comparison!.options, aspect);
+                  return <button type="button" className="secondary" key={aspect}
+                    onClick={() => {
+                      if (inFlight.current) return;
+                      setDraft(message);
+                      void send(message, 'goal');
+                    }}>{label}</button>;
+                })}
+              </div>}
+            </> : response.answer ? <p>{response.answer}</p> : <p className="muted">Ответ в журнале не сохранён.</p>}
             {index === turns.length - 1 && !busy && !dialogueErased && !draft.trim() && actions.length > 0
               && <div className="sl-chat-actions" role="group" aria-label="Уточнения для подбора">
                 {actions.map(({ label, message: reply }) => <button type="button" className="secondary"
