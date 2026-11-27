@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 import re
+import sqlite3
 
 from backend.knowledge_intel.adapters import KnowledgeRecord, SourceRevision
 from backend.knowledge_intel.registry import StaleReview, active_revision, review, store_import
@@ -29,6 +30,43 @@ def _current_source(candidate, catalog):
             or _redact(anchor.value, 321) != anchor.value):
         return None
     return anchor
+
+
+def _field_label(locator):
+    from .memory_layers import _FIELDS
+    known = _FIELDS.get(locator)
+    return known[0] if known else str(locator).rsplit("/", 1)[-1]
+
+
+def _standing(source, catalog):
+    """matches: the retained field is the live card. changed: the card is still readable but this evidence is not. unavailable: the card cannot be read."""
+    try:
+        if _current_source({"source": source}, catalog) is not None:
+            return "matches"
+        row = catalog.get(source["offer_id"])
+    except (sqlite3.Error, OSError, TypeError, ValueError, KeyError):
+        return "unavailable"
+    if not isinstance(row, dict) or not _catalog_card_url(row.get("url"), row.get("offer_id")):
+        return "unavailable"
+    return "changed"
+
+
+def _catalog_fact(item, catalog):
+    source = item["source"]
+    return {
+        "sku": source["offer_id"],
+        "field": source["locator"],
+        "field_label": _field_label(source["locator"]),
+        "catalog_revision": source["revision"],
+        "status": _standing(source, catalog),
+        "disagreement": "conflicting_source" in item["conflicts"],
+    }
+
+
+_STALE = {
+    "changed": "Свидетельство устарело: поле каталога изменилось. Черновик не публикуется. Актуальная замена требует новой проверки.",
+    "unavailable": "Источник каталога недоступен. Черновик не публикуется.",
+}
 
 
 class ReviewedMemory:
@@ -65,8 +103,21 @@ class ReviewedMemory:
                                 "source_url": item["source"]["url"], "status": "draft",
                                 "blockers": [{"code": conflict} for conflict in item["conflicts"]],
                                 "expected_active_revision": active_revision(db, "kb", source_id, self.knowledge.store.dataset),
-                                "memory_candidate": True, "frequency": item["frequency"]})
+                                "memory_candidate": True, "frequency": item["frequency"],
+                                "catalog_fact": _catalog_fact(item, self.catalog())})
             return pending
+
+    def fact_for_stored(self, cluster_id, offer_id, catalog_revision):
+        """Provenance for a retained review. Older rows stay readable when the cluster is gone."""
+        found = self._candidates(cluster_id) if cluster_id else []
+        if found:
+            return _catalog_fact(found[0], self.catalog())
+        if not offer_id and not catalog_revision:
+            return None
+        return {
+            "sku": offer_id or "", "field": "", "field_label": "",
+            "catalog_revision": catalog_revision or "", "status": "unavailable", "disagreement": False,
+        }
 
     def decide_candidate(self, cluster_id, decision):
         from .memory_layers import catalog_question_field
@@ -75,9 +126,11 @@ class ReviewedMemory:
             return None
         candidate = candidates[0]
         source = candidate["source"]
-        # An older retained value may still be listed as a conflict. Only the live catalog field can be published.
-        if decision.action == "publish" and _current_source(candidate, self.catalog()) is None:
-            raise StaleReview("Поле каталога изменилось. Обновите кандидат.")
+        # Historical disagreement stays on the fact. Only a stale or unreadable card blocks publication.
+        if decision.action == "publish":
+            standing = _standing(source, self.catalog())
+            if standing != "matches":
+                raise StaleReview(_STALE[standing])
         title = decision.question or candidate["question"]
         if decision.question and (catalog_question_field(title, source["offer_id"]) != source["locator"]
                                   or _redact(title, len(title)) != title):

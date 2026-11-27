@@ -152,16 +152,25 @@ class FeedbackKnowledge:
 
     def entries(self):
         pending = self.reviewed_memory.pending() if self.reviewed_memory else []
+        origin_columns = ""
+        if self.reviewed_memory:
+            origin_columns = ", o.cluster_id, o.offer_id, o.catalog_revision AS origin_catalog_revision"
         with self.store.transaction() as db:
-            candidates = rows(db, """
-                SELECT s.*, o.source_url FROM intel_sources s
+            candidates = rows(db, f"""
+                SELECT s.*, o.source_url{origin_columns} FROM intel_sources s
                 JOIN softline_feedback_origins o USING(revision)
                 WHERE s.kind='kb' ORDER BY s.last_seen DESC, s.revision LIMIT 40
             """)
-            return pending + [
-                {**stage_view(db, item, self.store.dataset), "source_url": item["source_url"]}
-                for item in candidates
-            ]
+            stored = []
+            for item in candidates:
+                view = {**stage_view(db, item, self.store.dataset), "source_url": item["source_url"]}
+                if self.reviewed_memory and str(item["source_id"]).startswith("sl-field-"):
+                    fact = self.reviewed_memory.fact_for_stored(
+                        item.get("cluster_id"), item.get("offer_id"), item.get("origin_catalog_revision"))
+                    if fact:
+                        view["catalog_fact"] = fact
+                stored.append(view)
+            return pending + stored
 
     def decide(self, revision: str, decision: Decision):
         if self.reviewed_memory:

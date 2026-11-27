@@ -11,6 +11,15 @@ type ReviewContext = {
   editable: boolean;
 };
 
+type CatalogFact = {
+  sku: string;
+  field: string;
+  field_label: string;
+  catalog_revision: string;
+  status: 'matches' | 'changed' | 'unavailable';
+  disagreement: boolean;
+};
+
 type Entry = {
   revision: string;
   expected_active_revision: string | null;
@@ -19,7 +28,37 @@ type Entry = {
   record: { title: string; body: string };
   memory_candidate?: boolean;
   frequency?: number;
+  catalog_fact?: CatalogFact;
 };
+
+function provenanceText(entry: Entry): string {
+  const fact = entry.catalog_fact;
+  if (!fact) return '';
+  const field = fact.field_label || fact.field;
+  const standing = {
+    matches: 'совпадает с текущим источником',
+    changed: 'источник изменился',
+    unavailable: 'источник недоступен',
+  }[fact.status] ?? fact.status;
+  const place = [
+    fact.sku ? `Артикул ${fact.sku}` : '',
+    field ? `поле ${field}` : '',
+    fact.catalog_revision ? `ревизия ${fact.catalog_revision}` : '',
+    standing,
+  ].filter(Boolean).join(' · ');
+  const lines = [place + '.'];
+  if (fact.disagreement) {
+    lines.push(fact.status === 'matches'
+      ? 'Историческое расхождение: другая выгрузка той же ревизии сохранена рядом. Каталог при этом не заменён.'
+      : 'Историческое расхождение относится к той же ревизии. Устаревшим считается только несовпадение с текущим источником.');
+  }
+  if (fact.status !== 'matches') {
+    lines.push(entry.status === 'draft'
+      ? 'Устаревший черновик не публикуется. Актуальная замена требует новой проверки.'
+      : 'Прежняя запись остаётся доступной для чтения.');
+  }
+  return lines.join(' ');
+}
 
 export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const [answer, setAnswer] = useState('');
@@ -181,6 +220,10 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
       {entry.memory_candidate && entry.status === 'draft' && <p className="muted" data-memory-candidate="true">
         Предложено автоматически · встретилось {entry.frequency ?? 1} раз · черновик, проверьте перед публикацией</p>}
       <p>{entry.record.body}</p>
+      {entry.catalog_fact && <p className="muted" data-catalog-sku={entry.catalog_fact.sku}
+        data-catalog-field={entry.catalog_fact.field} data-catalog-revision={entry.catalog_fact.catalog_revision}
+        data-catalog-status={entry.catalog_fact.status}
+        data-catalog-disagreement={entry.catalog_fact.disagreement ? 'true' : 'false'}>{provenanceText(entry)}</p>}
       <p><a href={entry.source_url} target="_blank" rel="noreferrer">Официальный источник</a>
         {' · '}{entry.revision.slice(0, 12)} · {{
           draft: 'Черновик', published: 'Опубликован', rejected: 'Отклонён', superseded: 'Снят',
@@ -191,7 +234,7 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
           onChange={event => setQuestions(previous => ({ ...previous, [entry.revision]: event.target.value }))} />
       </label>}
       {entry.status === 'draft' && <div className="sl-offer-actions">
-        <button type="button" disabled={decisionsLocked}
+        <button type="button" disabled={decisionsLocked || (entry.catalog_fact != null && entry.catalog_fact.status !== 'matches')}
           onClick={() => void decide(entry, 'publish')}>Опубликовать проверенный ответ</button>
         <button type="button" className="secondary" disabled={decisionsLocked}
           onClick={() => void decide(entry, 'reject')}>Отклонить</button>
