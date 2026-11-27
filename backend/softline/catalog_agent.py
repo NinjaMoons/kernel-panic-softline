@@ -14,7 +14,8 @@ from backend.metrics import Rates
 from .agent_clarification import choose_clarification
 from .agent_requirements import patch_requirements
 from .consultation import _result, _state
-from .journal import JournalConflict, _redact
+from .enrichment_sources import _store_url
+from .journal import JournalConflict, _catalog_card_url, _identifier, _redact, _source_url
 from .local_discovery import LocalDiscovery
 from .responses_runtime import OpenAIResponses, ResponsesError, function_tool
 from .run_budget import BudgetStop, RunBudget
@@ -144,6 +145,76 @@ def catalog_agent_from_env():
                                effort=os.getenv("IK5_SOFTLINE_REASONING", "medium")) if key else None
     return CatalogAgent(provider, RunBudget(Path(os.environ["IK5_SOFTLINE_RUN_BUDGET_DB"])),
                         Rates.from_env(), policy)
+
+
+_HANDOFF_QUESTIONS = (
+    ("platform", "ОС"),
+    ("seats", "количество пользователей/устройств"),
+    ("devices", "количество пользователей/устройств"),
+    ("term_months", "срок лицензии"),
+)
+
+
+def _handoff_question_labels(conditions):
+    if not isinstance(conditions, list):
+        return []
+    failed = set()
+    for condition in conditions:
+        if not isinstance(condition, dict) or condition.get("status") not in {"unknown", "contradicted"}:
+            continue
+        key = condition.get("key")
+        if isinstance(key, str):
+            failed.add(key)
+    labels = []
+    for key, label in _HANDOFF_QUESTIONS:
+        if key in failed and label not in labels:
+            labels.append(label)
+    return labels
+
+
+def _accepted_handoff_source(row):
+    if not isinstance(row, dict):
+        return None
+    offer_id, revision, url = row.get("offer_id"), row.get("source_revision"), row.get("url")
+    if _identifier(offer_id) != offer_id or _identifier(revision) != revision or not _store_url(url):
+        return None
+    kept = _source_url(url)
+    if kept is None:
+        kept = _catalog_card_url(url, offer_id)
+    if kept != url or not url.startswith("https://store.softline.ru/"):
+        return None
+    return offer_id, url, revision
+
+
+def _grounded_manager_handoff(evidence, assessments):
+    """Bind one server-checked ref. Model text and an unresolved choice stay unbound."""
+    rows = getattr(evidence, "rows", None)
+    if not isinstance(rows, dict) or not isinstance(assessments, dict) or not hasattr(evidence, "check"):
+        return None
+    verified = []
+    for ref, saved in assessments.items():
+        if not isinstance(ref, str) or not isinstance(saved, dict) or saved.get("status") != "checked" or ref not in rows:
+            continue
+        current = evidence.check(ref)
+        if (not isinstance(current, dict) or current.get("status") != "checked"
+                or current.get("revision") != getattr(evidence, "revision", None)):
+            continue
+        verified.append((ref, current))
+    if len(verified) != 1:
+        return None
+    ref, current = verified[0]
+    source = _accepted_handoff_source(rows.get(ref))
+    labels = _handoff_question_labels(current.get("conditions"))
+    if source is None or not labels:
+        return None
+    offer_id, url, revision = source
+    if rows[ref].get("offer_id") != offer_id:
+        return None
+    return {
+        "manager_offer_ids": [offer_id],
+        "manager_question": [{"offer_id": offer_id, "fields": labels}],
+        "sources": [{"offer_id": offer_id, "url": url, "revision": revision}],
+    }
 
 
 def _draft(catalog, row):
@@ -319,6 +390,10 @@ class CatalogAgent:
                 result["manager_question"] = [item for draft in drafts.values() for item in draft["manager_question"]]
                 result["sources"] = [{"offer_id": row["offer_id"], "url": row["url"], "revision": row["source_revision"]}
                                      for row in selected]
+            elif grounded := _grounded_manager_handoff(evidence, assessments):
+                result["manager_offer_ids"] = grounded["manager_offer_ids"]
+                result["manager_question"] = grounded["manager_question"]
+                result["sources"] = grounded["sources"]
         elif answer.action == "clarify":
             focus = choose_clarification(list(assessments.values()))
             question = {
