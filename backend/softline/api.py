@@ -16,6 +16,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from backend.access import Access
 from backend.metrics import elapsed_ms
 
+from .accounting_family import accounting_request
 from .consultation import _state, consult
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
@@ -50,7 +51,8 @@ def _continuation_state(raw):
     if state["clarification"] not in {
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
         "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "cal_scope", "purchase_term", "price_cap",
-        "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "windows_desktop", "office_family", "pdf_scope",
+        "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "windows_desktop",
+        "office_family", "pdf_scope", "accounting_family",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
@@ -79,6 +81,10 @@ def _clarification_actions(state):
         )
     elif state["clarification"] == "windows_family" and state["query"] == "windows":
         labels = "Для рабочих ПК", "Для сервера"
+    elif state["clarification"] == "accounting_family" and (
+        (accounting := accounting_request(state["requirements"])) and accounting.generic
+    ):
+        labels = "1С:Бухгалтерия", "1С:Предприятие"
     elif state["clarification"] == "windows_desktop":
         request = windows_desktop_request(state["requirements"])
         if not request or not request.version:

@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from . import backup_scope, discovery_goals, file_history, license_devices, mail_scope, pdf_scope, photo_editing
+from .accounting_family import AccountingRequest, accounting_request, matches_primary
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
@@ -1889,6 +1890,22 @@ def _discover_pdf(catalog: SearchCatalog, request: pdf_scope.PdfRequest, require
     return body
 
 
+def _select_accounting_primary(
+    catalog: SearchCatalog, request: AccountingRequest, requirements: str,
+) -> dict[str, Any]:
+    scope = _state({"query": request.query, "requirements": requirements, "clarification": "accounting_family"})
+    if request.generic:
+        return _result("Нужна «1С:Бухгалтерия» для учёта или лицензия платформы «1С:Предприятие»? "
+                       "Если знаете редакцию, добавьте её к названию.", scope, "A", "clarify")
+    rows = catalog.search(request.query, limit=6, accepts=lambda row: matches_primary(row, request))
+    if not rows:
+        return _result("В текущем каталоге не подтверждена доступная основная лицензия 1С для этих условий. "
+                       "Можно проверить точный артикул.", scope, "A", "unknown")
+    scope["candidate_ids"] = [row["offer_id"] for row in rows]
+    return _result("Нашёл основные лицензии 1С по запросу. В карточках указаны редакции и условия поставки.",
+                   scope, "A", "results", rows)
+
+
 def _select_windows_desktop(catalog: SearchCatalog, request: WindowsDesktopRequest) -> dict[str, Any]:
     scope = _state({"query": request.canonical.casefold(), "requirements": request.canonical,
                     "clarification": "windows_desktop"})
@@ -2128,6 +2145,14 @@ def _consult_single(
         discovery_state = current if current["path"] == "B" else _state(None)
         return _discover(catalog, discovery_hint + ". " + text, discovery_state)
     if not (selected_offer_id or product_hint or requires_exact_item(text)):
+        if accounting := accounting_request(text):
+            return _select_accounting_primary(catalog, accounting, text)
+        if current["clarification"] == "accounting_family":
+            previous_accounting = accounting_request(current["requirements"])
+            if previous_accounting and previous_accounting.generic:
+                accounting_detail = f"{previous_accounting.query} {text}"
+                if accounting := accounting_request(accounting_detail):
+                    return _select_accounting_primary(catalog, accounting, accounting_detail)
         if request := windows_desktop_request(text):
             return _select_windows_desktop(catalog, request)
         if current["clarification"] == "windows_desktop" and (reply := windows_desktop_reply(text)):
