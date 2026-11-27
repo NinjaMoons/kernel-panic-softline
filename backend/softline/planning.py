@@ -3,6 +3,7 @@
 import os
 import re
 from threading import BoundedSemaphore
+from time import monotonic
 from typing import Literal
 
 import httpx
@@ -15,6 +16,7 @@ from .backup_scope import excludes_cloud, requires_free
 from .consultation import (
     BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration, consult, requires_exact_item,
 )
+from .journal import _redact
 from .license_devices import requested_devices
 from .photo_editing import perpetual_only
 from .references import SKU_REFERENCE
@@ -81,9 +83,12 @@ def _adapt(plan: Plan, message: str, state, selected_offer_id):
 
 
 class LocalPlanner:
+    COOLDOWN_SECONDS = 15.0
+
     def __init__(self, provider):
         self.provider = provider
         self.capacity = BoundedSemaphore(1)
+        self.retry_after = 0.0
 
     def refine(self, catalog, message, state, selected_offer_id, baseline):
         if (
@@ -113,8 +118,13 @@ class LocalPlanner:
             return baseline, {}
         if requires_exact_item(text) and SKU_REFERENCE.search(text):
             return baseline, {}
+        if _redact(message, len(message)) != message:
+            return baseline, {"model_status": "private_input"}
         if not self.capacity.acquire(blocking=False):
             return baseline, {"model_status": "busy"}
+        if monotonic() < self.retry_after:
+            self.capacity.release()
+            return baseline, {"model_status": "cooldown"}
         gateway = GuardedGateway(self.provider, max_calls=1, max_retries=0)
         trace = {
             "mode": "model_fallback", "model": gateway.model, "model_status": "invalid",
@@ -146,7 +156,15 @@ class LocalPlanner:
                 return candidate, trace
             trace["model_status"] = "unconfirmed"
             return baseline, trace
-        except (httpx.HTTPError, ValueError, TypeError):
+        except httpx.TimeoutException:
+            self.retry_after = monotonic() + self.COOLDOWN_SECONDS
+            trace["model_status"] = "timeout"
+            return baseline, trace
+        except httpx.HTTPError:
+            self.retry_after = monotonic() + self.COOLDOWN_SECONDS
+            trace["model_status"] = "provider_or_schema_error"
+            return baseline, trace
+        except (ValueError, TypeError):
             trace["model_status"] = "provider_or_schema_error"
             return baseline, trace
         finally:

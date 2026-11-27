@@ -42,7 +42,10 @@ _STATUSES = {"answered", "results", "clarify", "unknown"}
 _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request"}
 _TELEMETRY = {
     "mode": {"catalog_rules", "local_model", "model_fallback", "reviewed_knowledge", "question_hint"},
-    "model_status": {"busy", "ok", "invalid", "provider_or_schema_error", "unverified_plan", "clarify", "unconfirmed"},
+    "model_status": {
+        "busy", "cooldown", "timeout", "private_input", "ok", "invalid", "provider_or_schema_error",
+        "unverified_plan", "clarify", "unconfirmed",
+    },
     "model_action": {"discover", "find_product", "inspect_offer", "clarify"},
     "model_tool": {"discover", "find_product", "inspect_offer"},
 }
