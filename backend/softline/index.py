@@ -20,6 +20,16 @@ if TYPE_CHECKING:
 
 _WORDS = re.compile(r"[^\W_]+")
 _HTML = re.compile(r"<[^>]*>")
+# Only conversational framing is removable. Product features, editions and units are not.
+_DISCOVERY_FILLER = frozenset((
+    "я мы мне нам вы у вас для в во на по с и а что чтобы ли есть как пожалуйста "
+    "ищу ищем нужен нужна нужны нужно хочу хотим найти подберите подскажите "
+    "покажите порекомендуйте какой какая какие какое такой такая такое "
+    "продукт продукты продукту программу программа программы решение решения приложение софт"
+).split())
+_NO_DISCOVERY = re.compile(r"\b(?:не|без|кроме|или|sku|артикул\w*|код|part number)\b|\d|\w[-_:/\.]\w", re.I)
+_CASE_ENDING = re.compile(r"(?:иями|ого|его|ому|ему|ыми|ими|ами|ями|ая|яя|ую|юю|ый|ий|ой|ей|ое|ее|ые|ие|"
+                         r"ых|их|ов|ев|ам|ям|ах|ях|ом|ем|ии|а|я|ы|и|у|ю|о|е)$")
 _CYRILLIC = str.maketrans(dict(zip(
     "абвгдежзийклмнопрстуфхцчшщъыьэюя",
     ("a", "b", "v", "g", "d", "e", "zh", "z", "i", "i", "k", "l", "m", "n",
@@ -172,6 +182,23 @@ def _term_options(word: str) -> tuple[str, ...]:
     return (word, alias) if alias and alias != word else (word,)
 
 
+def _discovery_word(word: str) -> str:
+    """A conservative shared Russian case stem, also checked against actual row words."""
+    if len(word) < 5 or not re.fullmatch("[а-я]+", word):
+        return word
+    stem = _CASE_ENDING.sub("", word)
+    return stem if len(stem) >= 4 else word
+
+
+def _discovery_terms(text: str) -> list[str]:
+    if _NO_DISCOVERY.search(text):
+        return []
+    words = list(dict.fromkeys(_words(text)))
+    terms = list(dict.fromkeys(_discovery_word(word) for word in words if word not in _DISCOVERY_FILLER))
+    # One popular word is too little evidence for relaxing an unsuccessful lookup.
+    return terms if 2 <= len(terms) <= 12 and words != terms else []
+
+
 def _match(terms: list[str], *, prefix: bool) -> str:
     clauses = []
     for word in terms:
@@ -299,27 +326,35 @@ class Catalog:
                 ), source["revision"])
                 if names:
                     return _eligible(names, limit, diversify, accepts)
-            if source["search_mode"] == "sqlite-like":
-                groups = [tuple(f"%{token}%" for token in _term_options(term)) for term in terms]
-                where = " AND ".join(
-                    "(" + " OR ".join("s.search_text LIKE ?" for _ in options) + ")"
-                    for options in groups
-                )
-                rows = db.execute(
-                    "SELECT o.payload FROM offer_search s JOIN offers o ON o.rowid = s.rowid WHERE " + where
-                    + filter_sql + " ORDER BY o.offer_id LIMIT ?",
-                    (*(option for group in groups for option in group), *category_args, candidate_limit),
-                )
-                result = _records(rows, source["revision"])
+            def lexical(query_terms, *, prefix, window):
+                if source["search_mode"] == "sqlite-like":
+                    groups = [_term_options(term) for term in query_terms]
+                    where = " AND ".join(
+                        "(" + " OR ".join("s.search_text LIKE ?" for _ in group) + ")" for group in groups)
+                    patterns = (f"%{option}%" for group in groups for option in group)
+                    rows = db.execute(
+                        "SELECT o.payload FROM offer_search s JOIN offers o ON o.rowid = s.rowid WHERE " + where
+                        + filter_sql + " ORDER BY o.offer_id LIMIT ?", (*patterns, *category_args, window))
+                else:
+                    rows = db.execute("SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
+                                      "WHERE offer_search MATCH ?" + filter_sql
+                                      + " ORDER BY bm25(offer_search, 9, 4, 7, 2, 0.8, 3), o.offer_id LIMIT ?",
+                                      (_match(query_terms, prefix=prefix), *category_args, window))
+                return _records(rows, source["revision"])
+
+            result = lexical(terms, prefix=False, window=candidate_limit)
+            if not result and source["search_mode"] == "fts5" and any(len(term) >= 4 for term in terms):
+                result = lexical(terms, prefix=True, window=candidate_limit)
+            if result:
                 return _eligible(result, limit, diversify, accepts)
-            sql = (
-                "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
-                "WHERE offer_search MATCH ?" + filter_sql
-                + " ORDER BY bm25(offer_search, 9, 4, 7, 2, 0.8, 3), o.offer_id LIMIT ?"
-            )
-            result = _records(db.execute(sql, (_match(terms, prefix=False), *category_args, candidate_limit)),
-                              source["revision"])
-            if not result and any(len(term) >= 4 for term in terms):
-                result = _records(db.execute(sql, (_match(terms, prefix=True), *category_args, candidate_limit)),
-                                  source["revision"])
-            return _eligible(result, limit, diversify, accepts)
+
+            concepts = _discovery_terms(text[:400])
+            if not concepts:
+                return []
+            candidates = lexical(concepts, prefix=True, window=max(40, candidate_limit))
+            # SQL prefix matching only proposes candidates. Bind every term to a
+            # whole catalog word after the same normalization to reject prefix collisions.
+            wanted = set(concepts)
+            matched = (row for row in candidates if wanted.issubset(
+                _discovery_word(word) for field in _search_fields(row) for word in field.split()))
+            return _eligible(matched, limit, diversify, accepts)
