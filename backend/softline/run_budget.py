@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -14,6 +15,11 @@ from backend.metrics import Rates, Usage
 _NANOS = 1_000_000_000
 _MAX_TOTAL = 5
 _MAX_PREFLIGHT = 1
+_UNSET = object()
+_R617_TOTAL = 150
+_R617_SOURCE = "https://github.com/NinjaMoons/kernel-panic/issues/28#issuecomment-7228850766"
+# Exact unresolved reservations named in the owner's decision, expressed in nano-USD.
+_R617_HOLDS = {155_640_000: "openai", 5_230_500: "gemini"}
 # Including framing this stays under the 272k-token short-context tariff.
 _MAX_BODY_BYTES = 256 * 1024
 _FRAME_ALLOWANCE = 256
@@ -27,6 +33,12 @@ _RECEIPT_COLUMNS = ("provider", "model", "started_utc", "finished_utc", "provide
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _effect_key(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 256 or value.strip() != value or not value.isprintable():
+        raise BudgetStop("operation_key_required")
+    return sha256(value.encode("utf-8")).hexdigest()
 
 
 def _receipt_id(provider, value):
@@ -116,20 +128,35 @@ class RunBudget:
     contains billing data and provider correlation metadata, never model bodies.
     """
 
-    def __init__(self, path: Path | str, *, total_usd=Decimal("5"), preflight_usd=Decimal("1")):
+    def __init__(self, path: Path | str, *, total_usd=_UNSET, preflight_usd=Decimal("1")):
         if not str(path).strip() or str(path) == ":memory:":
             raise BudgetStop("persistent_path_required")
         self.path = Path(path).resolve()
-        total = _cap(total_usd, _MAX_TOTAL)
-        preflight = min(total, _cap(preflight_usd, _MAX_PREFLIGHT))
+        preflight = _cap(preflight_usd, _MAX_PREFLIGHT)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute("""CREATE TABLE IF NOT EXISTS model_run_r617 (
+                id INTEGER PRIMARY KEY CHECK(id=1), source TEXT NOT NULL, activated_utc TEXT NOT NULL,
+                previous_cap INTEGER NOT NULL, authorized_cap INTEGER NOT NULL,
+                effective_cap INTEGER NOT NULL CHECK(effective_cap BETWEEN 0 AND authorized_cap),
+                accounted INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS model_run_r617_legacy (
+                attempt_id TEXT PRIMARY KEY, reserved INTEGER NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS model_run_r617_effects (
+                attempt_id TEXT PRIMARY KEY, effect_key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS model_run_r617_retired (effect_key TEXT PRIMARY KEY)""")
+            active = db.execute("SELECT effective_cap FROM model_run_r617 WHERE id=1").fetchone()
+            ceiling = _R617_TOTAL if active else _MAX_TOTAL
+            total = _cap(ceiling if total_usd is _UNSET else total_usd, ceiling)
+            if active and total_usd is not _UNSET:
+                db.execute("UPDATE model_run_r617 SET effective_cap=min(effective_cap, ?) WHERE id=1", (total,))
             db.execute("""CREATE TABLE IF NOT EXISTS model_run_caps (
                 id INTEGER PRIMARY KEY CHECK(id=1), total INTEGER NOT NULL, preflight INTEGER NOT NULL)""")
             # New processes cannot raise the original owner's lower ceiling.
             db.execute("""INSERT INTO model_run_caps VALUES(1, ?, ?) ON CONFLICT(id) DO UPDATE SET
-                total=min(total, excluded.total), preflight=min(preflight, excluded.preflight)""", (total, preflight))
+                total=min(total, excluded.total), preflight=min(preflight, excluded.preflight)""",
+                       (min(total, _MAX_TOTAL * _NANOS), min(total, preflight)))
             db.execute("""CREATE TABLE IF NOT EXISTS model_run_attempts (
                 id TEXT PRIMARY KEY, preflight INTEGER NOT NULL, input_rate TEXT NOT NULL,
                 output_rate TEXT NOT NULL, charge INTEGER NOT NULL, status TEXT NOT NULL,
@@ -142,6 +169,58 @@ class RunBudget:
 
     def _connect(self):
         return sqlite3.connect(self.path, timeout=10)
+
+    def activate_r617(self, *, retired_operation_keys=()) -> dict:
+        """Apply the named owner decision once to its original ledger. No sends or settlements."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM model_run_r617 WHERE id=1").fetchone():
+                rows = db.execute("""SELECT id, charge, provider, status FROM model_run_attempts
+                                     WHERE status NOT IN ('settled', 'over_bound')""").fetchall()
+                if (len(rows) != len(_R617_HOLDS) or {r[1] for r in rows} != _R617_HOLDS.keys()
+                        or any(provider not in (None, _R617_HOLDS[charge]) or status not in
+                               ("usage_unknown", "held", "in_flight") or
+                               (status == "in_flight" and self._sender_alive(attempt))
+                               for attempt, charge, provider, status in rows)):
+                    raise BudgetStop("r617_history_mismatch")
+                prior = db.execute("SELECT total FROM model_run_caps WHERE id=1").fetchone()[0]
+                accounted = db.execute("SELECT COALESCE(sum(charge),0) FROM model_run_attempts").fetchone()[0]
+                cap = _R617_TOTAL * _NANOS
+                db.execute("INSERT INTO model_run_r617 VALUES(1, ?, ?, ?, ?, ?, ?)",
+                           (_R617_SOURCE, _now_utc(), prior, cap, cap, accounted))
+                db.executemany("INSERT INTO model_run_r617_legacy VALUES(?,?)",
+                               [(attempt, charge) for attempt, charge, _, _ in rows])
+                if isinstance(retired_operation_keys, str):
+                    raise BudgetStop("invalid_retired_operations")
+                keys = {_effect_key(key) for key in retired_operation_keys}
+                keys.update(_effect_key(row[0]) for row in rows)
+                db.executemany("INSERT INTO model_run_r617_retired VALUES(?)", [(key,) for key in keys])
+                # Old binaries must not admit an untracked send after activation, even if
+                # both historical unknowns later receive a genuine provider settlement.
+                db.execute("""CREATE TRIGGER r617_require_effect BEFORE INSERT ON model_run_attempts
+                    WHEN NEW.provider IS NOT 'openai' OR NOT EXISTS (
+                        SELECT 1 FROM model_run_r617_effects WHERE attempt_id=NEW.id)
+                    BEGIN SELECT RAISE(ABORT, 'r617_authorized_reservation_required'); END""")
+            return self._r617_status(db)
+
+    def r617_status(self) -> dict | None:
+        with closing(self._connect()) as db:
+            return self._r617_status(db)
+
+    @staticmethod
+    def _r617_status(db):
+        row = db.execute("""SELECT source, activated_utc, previous_cap, authorized_cap, effective_cap, accounted,
+            (SELECT preflight FROM model_run_caps WHERE id=1) FROM model_run_r617 WHERE id=1""").fetchone()
+        if row is None:
+            return None
+        held = [Decimal(amount) / _NANOS for amount, in db.execute(
+            "SELECT reserved FROM model_run_r617_legacy ORDER BY reserved DESC")]
+        source, when, previous, authorized, cap, accounted, preflight = row
+        return {"revision": "R6.17", "source": source, "activated_utc": when,
+                "previous_cap_usd": Decimal(previous) / _NANOS, "authorized_cap_usd": Decimal(authorized) / _NANOS,
+                "effective_cap_usd": Decimal(cap) / _NANOS, "preflight_cap_usd": Decimal(preflight) / _NANOS,
+                "accounted_at_activation_usd": Decimal(accounted) / _NANOS, "legacy_reserved_usd": held,
+                "reserved_at_activation_usd": sum(held)}
 
     def _lock_path(self, attempt: str) -> Path:
         return self.path.with_name(f"{self.path.name}.{attempt}.inflight")
@@ -172,7 +251,7 @@ class RunBudget:
                 pass
 
     def reserve(self, payload: dict, *, max_output_tokens: int, rates: Rates | None, preflight: bool = False,
-                provider: str | None = None, model: str | None = None) -> str:
+                provider: str | None = None, model: str | None = None, operation_key: str | None = None) -> str:
         if not isinstance(rates, Rates) or not all(
             isinstance(rate, Decimal) and rate.is_finite() and 0 < rate <= 1_000_000_000
             for rate in (rates.input_usd, rates.output_usd)
@@ -191,12 +270,26 @@ class RunBudget:
             total, phase_cap = db.execute("SELECT total, preflight FROM model_run_caps WHERE id=1").fetchone()
             used, phase_used, over = db.execute("""SELECT COALESCE(SUM(charge),0),
                 COALESCE(SUM(preflight * charge),0), MAX(status='over_bound') FROM model_run_attempts""").fetchone()
-            pending = db.execute("""SELECT id, status FROM model_run_attempts
-                                  WHERE status NOT IN ('settled','over_bound')""")
-            for other_id, status in pending:
-                # Legacy 'held' rows have no proof their sender is still active.
-                if status != "in_flight" or not self._sender_alive(other_id):
-                    raise BudgetStop("unresolved_usage")
+            active = db.execute("SELECT effective_cap FROM model_run_r617 WHERE id=1").fetchone()
+            if active:
+                if provider != "openai":
+                    raise BudgetStop("r617_openai_only")
+                key_hash = _effect_key(operation_key)
+                wire = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                body_hash = sha256(wire.encode("utf-8")).hexdigest()
+                duplicate = db.execute("""SELECT 1 FROM model_run_r617_retired WHERE effect_key=?
+                    UNION ALL SELECT 1 FROM model_run_r617_effects e JOIN model_run_attempts a ON a.id=e.attempt_id
+                    WHERE e.effect_key=? OR (e.payload_hash=? AND a.status NOT IN ('settled','over_bound')) LIMIT 1""",
+                                       (key_hash, key_hash, body_hash)).fetchone()
+                if duplicate:
+                    raise BudgetStop("duplicate_operation")
+                total = active[0]
+            else:
+                pending = db.execute("""SELECT id, status FROM model_run_attempts
+                                      WHERE status NOT IN ('settled','over_bound')""")
+                for other_id, status in pending:
+                    if status != "in_flight" or not self._sender_alive(other_id):
+                        raise BudgetStop("unresolved_usage")
             if over or used + charge > total:
                 raise BudgetStop("run_budget_exhausted")
             if preflight and phase_used + charge > phase_cap:
@@ -205,6 +298,8 @@ class RunBudget:
             _SEND_LOCKS[self._lock_path(attempt)] = witness
             try:
                 witness.execute("BEGIN EXCLUSIVE")
+                if active:
+                    db.execute("INSERT INTO model_run_r617_effects VALUES(?,?,?)", (attempt, key_hash, body_hash))
                 db.execute("""INSERT INTO model_run_attempts(
                     id, preflight, input_rate, output_rate, charge, status, provider, model, started_utc)
                     VALUES(?, ?, ?, ?, ?, 'in_flight', ?, ?, ?)""",
@@ -256,7 +351,7 @@ class RunBudget:
             # estimate separately from the SQLite integer admission counter.
             db.execute("""UPDATE model_run_attempts SET charge=?, status=?, prompt_tokens=?,
                 completion_tokens=?, estimate=? WHERE id=?""", (
-                min(actual, _MAX_TOTAL * _NANOS + 1), "settled" if actual <= held else "over_bound",
+                min(actual, _R617_TOTAL * _NANOS + 1), "settled" if actual <= held else "over_bound",
                 usage.prompt_tokens, usage.completion_tokens, str(cost), attempt_id))
             return cost
 

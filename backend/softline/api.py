@@ -356,7 +356,7 @@ def contest_profile(root: Path):
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
         return {"offers": catalog().search(q, limit=limit)}
 
-    def build_turn(body, previous, started, check_active=None):
+    def build_turn(body, previous, started, check_active=None, billing_operation=None):
         state = body.state if agent is None else (previous or {}).get("state")
         selected = body.selected_offer_id
         if agent is not None and selected is not None:
@@ -380,7 +380,8 @@ def contest_profile(root: Path):
             measured = TimedCatalog(catalog())
             try:
                 result, planning = agent.run(measured, body.message, previous, selected,
-                                             quote_enabled=quote_enabled, check_active=check_active)
+                                             quote_enabled=quote_enabled, check_active=check_active,
+                                             billing_operation=billing_operation)
             except JournalConflict:
                 raise
             except Exception:
@@ -455,6 +456,7 @@ def contest_profile(root: Path):
             result, continuation, knowledge_lookup = build_turn(
                 body, claim.previous_result if claim else None, started,
                 check_active=(lambda: claims.check_active(claim)) if claim else None,
+                billing_operation=uuid5(NAMESPACE_URL, "|".join(claim.key)).hex if claim else None,
             )
             if event_scope is None:
                 return result

@@ -281,7 +281,8 @@ class CatalogAgent:
             return False
         return self.policy.approves(message, revision)
 
-    def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None):
+    def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None,
+            billing_operation=None):
         from .agent_evidence import EvidenceTools
         from .journal import _tool_observation
 
@@ -308,7 +309,7 @@ class CatalogAgent:
         handoff = False
         started = perf_counter()
         try:
-            for _ in range(MAX_STEPS):
+            for step in range(MAX_STEPS):
                 if check_active is not None:
                     check_active()
                 if not self._approved(message, catalog.manifest()["revision"]):
@@ -317,7 +318,8 @@ class CatalogAgent:
                 body = self.provider.build_request(PROMPT, inputs, TOOLS, text_format=FORMAT)
                 attempt = None if local else self.budget.reserve(
                     body, max_output_tokens=self.provider.max_output_tokens, rates=self.rates,
-                    provider=self.provider_name, model=getattr(self.provider, "model", None))
+                    provider=self.provider_name, model=getattr(self.provider, "model", None),
+                    operation_key=f"consult:{billing_operation}:{step}" if billing_operation else None)
                 trace["model_calls"] += 1
                 try:
                     turn = self.provider.step(body)

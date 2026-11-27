@@ -63,7 +63,8 @@ _TELEMETRY = {
     "reasoning": {"low", "medium", "high"},
     "budget_reason": {"unresolved_usage", "unknown_rates", "run_budget_exhausted", "preflight_budget_exhausted", "oversize_request",
                       "unbounded_request", "invalid_cap", "invalid_phase", "persistent_path_required",
-                      "unknown_attempt", "conflicting_usage"},
+                      "unknown_attempt", "conflicting_usage", "duplicate_operation", "operation_key_required",
+                      "r617_openai_only"},
 }
 _API_TOOLS = {"search", "read", "check", "draft", "handoff"}
 _TOOL_STATUSES = {
