@@ -22,6 +22,10 @@ CASES = {
     "draft": ("Подготовьте черновик КП на одну лицензию DEMO-ORBIT.",),
 }
 VERSIONS = {"a": "7.14", "b": "8.26"}
+R617_LICENSE_QUESTIONS = {
+    "A": "Нужна первичная лицензия для новой покупки. Подходит артикул DEMO-ORBIT?",
+    "B": "Мне требуется новая лицензия для первого приобретения. Подойдёт артикул DEMO-DEVICE?",
+}
 FIELDS = ("/name", "/version", "/offer_id", "/price", "/currency", "/available",
           "/attrs/Операционная система", "/attrs/Срок действия", "/attrs/Тип лицензии",
           "/attrs/К-во пользователей", "/attrs/К-во устройств", "/attrs/Единица лицензирования")
@@ -49,7 +53,7 @@ def rows(arm):
     ]
 
 
-def generate(directory: Path):
+def generate(directory: Path, *, r617_license=False):
     directory.mkdir(parents=True, exist_ok=False)
     questions = sorted({sha256(q.encode("utf-8")).hexdigest() for turns in CASES.values() for q in turns})
     for arm in VERSIONS:
@@ -57,16 +61,22 @@ def generate(directory: Path):
         target.mkdir()
         offers = rows(arm)
         build_index(target / "catalog.sqlite3", offers, revision=revision(arm))
+        approved = questions
+        if r617_license and arm == "a":
+            approved = sorted(set(questions) | {sha256(text.encode()).hexdigest() for text in R617_LICENSE_QUESTIONS.values()})
+            (target / "r617-license-questions.json").write_text(
+                json.dumps(R617_LICENSE_QUESTIONS, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         policy = {"revision": revision(arm), "offer_ids": [r["offer_id"] for r in offers],
-                  "fields": list(FIELDS), "question_hashes": questions}
+                  "fields": list(FIELDS), "question_hashes": approved}
         (target / "outbound.json").write_text(json.dumps(policy, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="New directory; existing directories are preserved")
+    parser.add_argument("--r617-license", action="store_true", help="Include the two new public license questions in arm A only")
     args = parser.parse_args()
-    generate(args.output)
+    generate(args.output, r617_license=args.r617_license)
     print(f"Created two synthetic catalogs and outbound manifests ({len(CASES)} development dialogues).")
 
 
