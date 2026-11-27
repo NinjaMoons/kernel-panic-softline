@@ -177,7 +177,11 @@ function OfferCard({ offer, selected, position, onSelect }: {
   </article>;
 }
 
-function AnswerSources({ sources, offers }: { sources: Source[]; offers: Offer[] }) {
+function AnswerSources({ sources, offers, comparisonOptions }: {
+  sources: Source[];
+  offers: Offer[];
+  comparisonOptions?: CatalogComparison['options'];
+}) {
   const references = sources.filter(source => {
     if (!source.offer_id && !sourceUrl(source.url)) return false;
     return !source.url || !offers.some(offer =>
@@ -185,13 +189,24 @@ function AnswerSources({ sources, offers }: { sources: Source[]; offers: Offer[]
   });
   const revision = sources.find(source => source.revision)?.revision;
   if (!references.length && !revision) return null;
+  const pairedOptions = comparisonOptions?.length === 2 && sources.length === 2 && references.length === 2
+    && references[0].offer_id !== references[1].offer_id && references[0].revision
+    && references.every(source => source.kind !== 'knowledge' && source.offer_id
+      && source.revision === references[0].revision && sourceUrl(source.url))
+    ? comparisonOptions
+    : undefined;
   return <details className="sl-sources">
     <summary>Источники ответа</summary>
     <ul>
       {references.map((source, index) => {
         const href = sourceUrl(source.url);
+        const position = pairedOptions?.[index]?.position;
         const label = source.kind === 'knowledge' ? 'Справка Softline'
-          : source.offer_id ? `Каталог · ${source.offer_id}` : 'Страница источника';
+          : source.offer_id
+            ? (position !== undefined
+              ? `Вариант ${position} · Каталог · ${source.offer_id}`
+              : `Каталог · ${source.offer_id}`)
+            : 'Страница источника';
         return <li key={index}>{href ? <a href={href} target="_blank" rel="noreferrer">{label}</a> : label}</li>;
       })}
       {revision && <li>{sources.some(source => source.kind === 'knowledge') ? 'Версия справки' : 'Ревизия каталога'} {revision}</li>}
@@ -688,7 +703,10 @@ export function SoftlineChat() {
                 void send(message, 'goal');
               }}>Сравнить варианты</button>
             </div>}
-            <AnswerSources sources={response.sources ?? []} offers={response.comparison ? [] : response.offers} />
+            <AnswerSources sources={response.sources ?? []}
+              offers={response.comparison ? [] : response.offers}
+              comparisonOptions={!restored && validComparison(response.comparison)
+                ? response.comparison.options : undefined} />
             {Boolean(response.documentation?.length) && <ul className="sl-sources">
               {response.documentation?.map(reference => {
                 const href = sourceUrl(reference.url);
