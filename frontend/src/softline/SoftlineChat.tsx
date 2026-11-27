@@ -745,6 +745,10 @@ export function SoftlineChat() {
           {message ? <p className="sl-user-message">{message}</p> : null}
           <div className="sl-answer">
             {manager && <p>Ответ менеджера</p>}
+            {!manager && response.status === 'unknown' && response.journal?.status === 'saved'
+              && /ответ менеджера/i.test(response.answer) && !turns.slice(index + 1).some(turn => turn.manager)
+              && <p className="muted" role="status" data-manager-wait="pending">
+                Вопрос передан менеджеру. Ответ появится в этом чате, страницу обновлять не нужно.</p>}
             {validComparison(response.comparison) ? <>
               <ComparisonTable {...response.comparison} />
               {index === turns.length - 1 && canRefineComparison && <div
