@@ -624,8 +624,26 @@ export function SoftlineChat() {
             && event.outcome !== 'manager_reply' && event.actor_role !== 'manager'
             && typeof event.answer === 'string' && event.answer !== '') : undefined;
           if (hit) {
-            setTurns(previous => [...previous, { message, restored: true,
-              response: { answer: hit.answer as string, state: undefined, offers: [] as [] } }]);
+            // Полный исходный ответ: основание, offers, state, действия. Нет маршрута или записи — только текст из журнала.
+            let full: Consultation | undefined;
+            try {
+              const receipt = await api<Consultation>(
+                `/api/softline/journal/sessions/${session}/requests/${requestId}`, undefined, 4000);
+              if (receipt && typeof receipt.answer === 'string' && Array.isArray(receipt.offers)) full = receipt;
+            } catch { /* старая база: используем чтение журнала */ }
+            if (!alive()) return stop();
+            if (full) {
+              setTurns(previous => [...previous, { message, response: full! }]);
+              setState(full.state);
+              const chosen = selectedId(full.state);
+              setSelection(full.offers.find(offer => offer.offer_id === chosen) ?? null);
+              setExplicitSelection(undefined);
+              setPendingSelection(undefined);
+              if (full.journal?.status === 'saved') void refreshMemory(session, token);
+            } else {
+              setTurns(previous => [...previous, { message, restored: true,
+                response: { answer: hit.answer as string, state: undefined, offers: [] as [] } }]);
+            }
             pendingRequest.current = undefined;
             setDraft('');
             setError('');

@@ -2,17 +2,18 @@
 // Необязательный ответ сервера. Без assessment прежний ответ рисуется как раньше (компонент не вызывается).
 import type { ReactNode } from 'react';
 
-export type AssessmentCondition = { key: string; status: string; field?: string | null };
+export type AssessmentCondition = { key: string; status: string; field?: string | null; content_sha256?: string | null };
 export type Assessment = { verdict?: string; conditions: AssessmentCondition[] };
 export type EvidenceSource = {
   offer_id?: string | null; url?: string | null; revision?: string | null; locator?: string | null; value?: string | null;
+  field?: string | null; content_sha256?: string | null;
 };
 
 // Контракт Astra: supported | contradicted | unknown; ранее ожидавшееся confirmed тоже принимается.
 const CONFIRMED = new Set(['supported', 'confirmed']);
 const LABELS: Record<string, string> = {
   platform: 'Операционная система', os: 'Операционная система', users: 'Число пользователей',
-  seats: 'Число пользователей', other: 'Другое условие', version: 'Версия', edition: 'Редакция', price: 'Цена', term: 'Срок действия',
+  seats: 'Число пользователей', devices: 'Число устройств', term_months: 'Срок, мес.', other: 'Другое условие', version: 'Версия', edition: 'Редакция', price: 'Цена', term: 'Срок действия',
   license: 'Тип лицензии', deployment: 'Развёртывание',
 };
 const VERDICTS: Record<string, string> = {
@@ -40,6 +41,12 @@ function safeUrl(value?: string | null) {
 }
 
 function evidence(condition: AssessmentCondition, sources: EvidenceSource[]) {
+  if (condition.field) {
+    // Точное соответствие поля и, если сервер его отдал, хеша значения. Иначе значение не показываем.
+    const exact = sources.find(source => source.value && (source.field ?? source.locator) === condition.field
+      && (!condition.content_sha256 || source.content_sha256 === condition.content_sha256));
+    if (exact || condition.content_sha256) return exact;
+  }
   const names = [condition.field, condition.key].filter(Boolean).map(v => String(v).toLowerCase());
   return sources.find(source => source.value && source.locator
     && names.some(name => source.locator!.toLowerCase().includes(name)));
