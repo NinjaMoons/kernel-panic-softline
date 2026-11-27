@@ -75,7 +75,8 @@ class ReviewedMemory:
             return None
         candidate = candidates[0]
         source = candidate["source"]
-        if decision.action == "publish" and (candidate["conflicts"] or _current_source(candidate, self.catalog()) is None):
+        # An older retained value may still be listed as a conflict. Only the live catalog field can be published.
+        if decision.action == "publish" and _current_source(candidate, self.catalog()) is None:
             raise StaleReview("Поле каталога изменилось. Обновите кандидат.")
         title = decision.question or candidate["question"]
         if decision.question and (catalog_question_field(title, source["offer_id"]) != source["locator"]
@@ -120,7 +121,7 @@ class ReviewedMemory:
             if not field:
                 continue
             candidates = self._candidates(row["cluster_id"])
-            if candidates and not candidates[0]["conflicts"] and candidates[0]["source"]["locator"] == field:
+            if candidates and candidates[0]["source"]["locator"] == field:
                 matches.append((row, candidates[0]))
         if len(matches) != 1:
             return None
