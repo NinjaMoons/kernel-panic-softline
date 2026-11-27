@@ -2618,11 +2618,13 @@ def _consult_single(
     if requested_license and rows:
         rows = [row for row in rows if license_lifecycle(row).kind == requested_license]
         if not rows:
-            return _result(
+            unresolved = _result(
                 f"Для запроса не нашёл подтверждённый тип «{LICENSE_LABELS[requested_license]}». "
                 "Уточните артикул или редакцию.",
                 _state({"path": "A", "query": remembered_query, "license_kind": requested_license}), "A", "unknown",
             )
+            unresolved["reason_code"] = "license_type_unconfirmed"
+            return unresolved
     if not ADD_ON.search(query):
         primary = [row for row in rows if not ADD_ON.search(_clean(row["name"]))]
         if primary:

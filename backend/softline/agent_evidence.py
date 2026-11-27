@@ -458,9 +458,7 @@ def exact_sku_license_fallback(catalog, result, message, needs):
     if result.get("quote_calculation") or result.get("quote_draft") or result.get("status") != "unknown":
         return
     target = needs.get("license_kind") if isinstance(needs, dict) else None
-    answer = result.get("answer") if isinstance(result.get("answer"), str) else ""
-    if (target not in ("new", "renewal") or "не нашёл подтверждённый тип" not in answer
-            or "Уточните артикул" not in answer):
+    if target not in ("new", "renewal") or result.get("reason_code") != "license_type_unconfirmed":
         return
     sku = _named_sku(message)
     row = _exact_offer(catalog, sku) if sku else None
@@ -490,6 +488,7 @@ def exact_sku_license_fallback(catalog, result, message, needs):
                         f"Тип лицензии в карточке — {matched[0]['value']}.")
     result["assessment"] = assessment
     result["sources"] = matched
+    result["reason_code"] = "license_type_contradicted"
 
 
 def cite_rules_fact(catalog, result, message):
