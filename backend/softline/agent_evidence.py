@@ -10,6 +10,7 @@ from .enrichment_sources import _ALLOWED, _store_url, build_anchor
 from .journal import _catalog_card_url, _redact, _source_url
 from .license_facts import license_lifecycle
 from .local_discovery import LocalDiscovery
+from .references import SKU_REFERENCE
 from .windows_family import desktop_windows_conflicts
 
 
@@ -422,6 +423,73 @@ def assess_rules_selection(catalog, result, needs):
             if source:
                 result["answer"] += (f"\nЗапрошенное условие ({labels[key]} — {needs[key]}) не выполняется. "
                                      f"В карточке указано «{source['value']}».")
+
+
+def _named_sku(message):
+    if not isinstance(message, str):
+        return None
+    matches = list(SKU_REFERENCE.finditer(message))
+    if len(matches) != 1:
+        return None
+    sku = matches[0][1].rstrip(".")
+    return sku or None
+
+
+def _exact_offer(catalog, sku):
+    try:
+        revision, rows = catalog.exact_identifier(sku, None)
+        current = catalog.manifest()["revision"]
+    except (sqlite3.Error, OSError, ValueError, AttributeError, KeyError, TypeError):
+        return None
+    if revision != current or len(rows) != 1:
+        return None
+    row = rows[0]
+    identifiers = {str(row.get(key) or "").casefold() for key in ("offer_id", "vendor_code")}
+    offer_id = row.get("offer_id")
+    if sku.casefold() not in identifiers or not isinstance(offer_id, str):
+        return None
+    return row
+
+
+def exact_sku_license_fallback(catalog, result, message, needs):
+    """Ground a rules refusal when one named SKU has an explicit opposing license attribute."""
+    if result.get("assessment") or result.get("offers") or result.get("sources"):
+        return
+    if result.get("quote_calculation") or result.get("quote_draft") or result.get("status") != "unknown":
+        return
+    target = needs.get("license_kind") if isinstance(needs, dict) else None
+    answer = result.get("answer") if isinstance(result.get("answer"), str) else ""
+    if (target not in ("new", "renewal") or "не нашёл подтверждённый тип" not in answer
+            or "Уточните артикул" not in answer):
+        return
+    sku = _named_sku(message)
+    row = _exact_offer(catalog, sku) if sku else None
+    if row is None:
+        return
+    offer_id = row["offer_id"]
+    revision = catalog.manifest()["revision"]
+    evidence = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
+                             requirements=needs, allowed_offer_ids={offer_id})
+    ref = "catalog:" + offer_id
+    if evidence.search("offer_id:" + offer_id, True).get("status") != "exact_found":
+        return
+    if evidence.read(ref, "/name").get("status") != "verified":
+        return
+    assessment = evidence.check(ref)
+    if assessment.get("status") != "checked" or assessment.get("verdict") != "contradicted":
+        return
+    condition = next((item for item in assessment.get("conditions", []) if item.get("key") == "license_kind"), None)
+    if not condition or condition.get("status") != "contradicted" or condition.get("field") != _LICENSE:
+        return
+    matched = [source for source in evidence.condition_sources(ref, assessment)
+               if source.get("locator") == _LICENSE and source.get("offer_id") == offer_id and source.get("value")]
+    if len(matched) != 1 or matched[0].get("content_sha256") != condition.get("content_sha256"):
+        return
+    requested = "первичной покупки" if target == "new" else "продления"
+    result["answer"] = (f"Артикул {offer_id} не подходит для {requested}. "
+                        f"Тип лицензии в карточке — {matched[0]['value']}.")
+    result["assessment"] = assessment
+    result["sources"] = matched
 
 
 def cite_rules_fact(catalog, result, message):

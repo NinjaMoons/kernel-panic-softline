@@ -19,7 +19,7 @@ from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
-from .agent_evidence import assess_rules_selection, cite_rules_fact
+from .agent_evidence import assess_rules_selection, cite_rules_fact, exact_sku_license_fallback
 from .catalog_agent import catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
 from .consultation import _state, consult
@@ -412,6 +412,7 @@ def contest_profile(root: Path):
                     cite_rules_fact(measured, result, body.message)
                 if needs:
                     assess_rules_selection(measured, result, needs)
+                    exact_sku_license_fallback(measured, result, body.message, needs)
                 previous_decision = state.get("decision") if isinstance(state, dict) else None
                 apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
             if agent is not None:
