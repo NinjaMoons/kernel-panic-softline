@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import backup_scope, discovery_goals, file_history, license_devices, photo_editing
+from . import backup_scope, discovery_goals, file_history, license_devices, mail_scope, photo_editing
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
@@ -18,6 +18,7 @@ from .catalog_comparison import (
 )
 from .knowledge import store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
+from .mail_scope import MAIL_SERVER
 from .purpose import discover_purpose, purpose_conflict
 from .recovery import title_has_name
 from .references import PLATFORM, SKU_REFERENCE
@@ -49,6 +50,13 @@ _MDAEMON_OTHER = re.compile(r"\b(?:activesync|outlook|connector|securitygateway|
 _MAIL_ALLOW_LARGER = re.compile(r"\b(?:подойдет|готов\w*\s+рассмотреть|можно)\s+(?:ближайш\w*\s+)?больш\w+\s+пакет\w*\b")
 _MAIL_DENY_LARGER = re.compile(r"\b(?:не\s+подойдет|не\s+нуж\w*|без)\s+(?:ближайш\w*\s+)?больш\w+\s+пакет\w*\b")
 _MAIL_TERM = re.compile(r"\b(?:срок\w*|на\s+(?:год|полгода|\d+\s+(?:год\w*|мес\w*|лет)))\b")
+_MAIL_SHORT_NEW = re.compile(r"(?:(?:нужн\w*|хотим|хочу|давайте)\s+)?(?:новая|первичная)")
+_MAIL_SCOPE_WORDS = re.compile(
+    r"\b(?:а|тогда|давайте|хочу|хотим|нужн\w*|надо|еще|уже|пока|она|он|"
+    r"новая|первичная|действующ\w*|существующ\w*|текущ\w*|просрочен\w*|"
+    r"истек\w*|действу\w*|законч\w*|лицензи\w*|подписк\w*|срок\w*|"
+    r"не|и|на|для|под)\b"
+)
 _MAIL_BUY = re.compile(r"\b(?:купит\w*|приобрест\w*|покупк\w*)\b")
 _OWNED_SUPPORT = re.compile(r"\b(?:техподдержк\w*|техническ\w*\s+поддержк\w*)\b")
 _ALREADY_OWNED = re.compile(r"\b(?:у\s+(?:нас|меня)\s+(?:уже\s+)?есть|уже\s+(?:куплен\w*|купил\w*|приобретен\w*|установлен\w*))\b")
@@ -276,7 +284,6 @@ DECLINE_ALTERNATIVE = re.compile(
     r"\b(?:без|никаких|не(?:\s+\w+)?)\s+" + ALTERNATIVE + r"\b|\b" + ALTERNATIVE + r"\b[^.!?]{0,30}\bне\b"
 )
 SOFTWARE_ONLY = re.compile(r"\b(?:программ[ауы]|программное обеспечение|софт)\b")
-MAIL_SERVER = re.compile(r"\b(?:почтов\w*\s+сервер\w*|сервер\w*\s+(?:электронн\w*\s+)?почт\w*|mail\s+server)\b")
 MAIL_PACKAGE_COUNT = re.compile(
     r"(?:^|[,;(])\s*(?:(?:лицензи\w*\s+)?(?:на|для|до|не более)\s+|"
     r"(?:от\s+)?[1-9]\d{0,5}\s*(?:до|[-–—])\s*)?"
@@ -1187,6 +1194,52 @@ def _discover_local_backup(catalog: SearchCatalog, text: str, state: dict[str, A
     )
 
 
+def _discover_mail_server(catalog: SearchCatalog, text: str, state: dict[str, Any]) -> dict[str, Any]:
+    local = mail_scope.self_hosted_request(text)
+    name = "почтовый сервер для установки на своём сервере" if local else "почтовый сервер"
+    platforms = set(PLATFORM.findall(text))
+    platform = next(iter(platforms)) if len(platforms) == 1 else None
+    label = "macOS" if platform == "macos" else platform.title() if platform else ""
+    state.update(query="почтовый сервер", clarification="mail_scope")
+    if _license_request(text)[1] in {"renewal", "ambiguous"}:
+        return _result("Уточните действующий почтовый сервер и тип лицензии для продления.", state, "B", "clarify")
+    devices, ambiguous_devices = license_devices.requested_devices(text)
+    if devices or ambiguous_devices or _unclear_count(text):
+        return _result("Для почтового сервера нужно отдельно уточнить число пользователей или почтовых ящиков.",
+                       state, "B", "clarify")
+    count = COUNT.search(text)
+    if not platform or not count:
+        detail = ("Сколько пользователей нужно обслуживать?"
+                  if platform else "Какая ОС установлена на сервере?" if count
+                  else "Какая ОС установлена на сервере и сколько пользователей нужно обслуживать?")
+        system = f" под {label}" if label else ""
+        return _result(f"Подбираю {name}{system}. {detail}", state, "B", "clarify")
+
+    budget = BUDGET.search(text)
+    duration = purchase_term(text).duration
+    rows = {}
+    for term in ("почтовый сервер", "mail server"):
+        for row in catalog.search(term, limit=3, accepts=lambda row: (
+            mail_scope.new_server_candidate(row, text)
+            and _supports_platform(row, platform)
+            and _fits_user_count(row, int(count[1]))
+            and (not DOMESTIC.search(text) or _domestic(row))
+            and (duration is None or confirms_license_duration(row, duration))
+            and (not budget or _within_budget(row, budget, count[1]))
+        )):
+            rows.setdefault(row["offer_id"], row)
+    if not rows:
+        return _result(
+            f"В каталоге пока не подтверждён {name} под {label} на {count[1]} пользователей "
+            "с указанными условиями. Можно уточнить требования или проверить конкретный артикул.",
+            state, "B", "unknown",
+        )
+    selected = list(rows.values())[:3]
+    state["candidate_ids"] = [row["offer_id"] for row in selected]
+    return _result(f"Нашёл варианты для проверки. ОС — {label}, пользователей — {count[1]}.",
+                   state, "B", "results", selected)
+
+
 def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> dict[str, Any]:
     previous = state["requirements"]
     requirements = (previous + " " + message).strip()[-700:]
@@ -1215,6 +1268,13 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
     if photo:
         return _discover_photo_editing(catalog, normalized, state)
     purpose = scientific or existing_purpose
+    server = MAIL_SERVER.search(normalized) is not None
+    if not purpose and mail_scope.self_hosted_request(normalized):
+        return _discover_mail_server(catalog, normalized, state)
+    if not purpose and server and any(license_devices.requested_devices(normalized)):
+        state["clarification"] = "mail_scope"
+        return _result("Для почтового сервера нужно отдельно уточнить число пользователей или почтовых ящиков.",
+                       state, "B", "clarify")
     count = COUNT.search(normalized)
     platforms = PLATFORM.findall(normalized)
     devices, ambiguous_devices = (
@@ -1310,7 +1370,6 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
             state, "B", "clarify",
         )
     state.update(query=query, clarification="")
-    server = MAIL_SERVER.search(normalized) is not None
     canonical = purpose.query_terms if purpose else (["почтовый сервер"] if server else [])
     broad = tuple(dict.fromkeys([*canonical, query, *(alias for _, entries in topics for alias in entries)]))
     broad = broad[:3 if purpose else 7]
@@ -1367,7 +1426,10 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
         evidence_text = _catalog_text(row, with_description=True)
         if not all(regex.search(evidence_text) or regex.search(title_or_category) for regex, _ in topics):
             return False
-        if server and not MAIL_SERVER.search(_catalog_text(row)):
+        if server and (
+            not MAIL_SERVER.search(_catalog_text(row)) or mail_scope.secondary_line(row)
+            or (not requested_license and license_lifecycle(row).kind in {"renewal", "conflict"})
+        ):
             return False
         if domestic and not _domestic(row):
             return False
@@ -1440,6 +1502,10 @@ def _discover(catalog: SearchCatalog, message: str, state: dict[str, Any]) -> di
                 "Для указанных условий подходящая лицензия пока не подтверждена. Уточните тип покупателя или срок.",
                 state, "B", "unknown", documentation=SCIENTIFIC_SOURCES,
             )
+        if server and not platforms:
+            state["clarification"] = "mail_scope"
+            return _result("На какой ОС будет работать почтовый сервер? В каталоге пока не подтверждена подходящая позиция.",
+                           state, "B", "clarify")
         return _result(
             "По этим требованиям я не нашёл вариантов с достаточными подтверждениями в каталоге. "
             "Какое из ограничений можно уточнить или изменить?", state, "B", "unknown",
@@ -1561,6 +1627,13 @@ def _mail_seat_tier(row: Offer) -> int | None:
     if len(caps) == 1 and caps == minima and (not exact or exact == caps):
         return min(caps)
     return None
+
+
+def _mail_scope_only(text: str) -> bool:
+    remaining = _MAIL_TERM.sub(" ", _MAIL_ALLOW_LARGER.sub(" ", text))
+    for _, clause in DISCOVERY_CONSTRAINTS:
+        remaining = clause.sub(" ", remaining)
+    return not _words(_MAIL_SCOPE_WORDS.sub(" ", remaining))
 
 
 def _select_mdaemon(
@@ -1783,6 +1856,9 @@ def _consult_single(
     if (not (product_hint or discovery_hint or selected_offer_id or current["requirements"] or current["query"]
              or current["candidate_ids"] or requires_exact_item(text)) and backup_scope.folder_recovery_request(text)):
         return _discover(catalog, "резервное копирование. " + text, current)
+    if (not (selected_offer_id or requires_exact_item(text) or _named_spans(text)[0])
+            and mail_scope.self_hosted_request(text)):
+        return _discover(catalog, text, _state(None))
     term_scope = current["clarification"] == "purchase_term" or (current["path"] == "A" and current["candidate_ids"])
     if term_scope and current["requirements"] and not (selected_offer_id or product_hint or discovery_hint):
         if (clause := purchase_term_reply(text)) and (previous := purchase_term(current["requirements"])).duration:
@@ -1798,6 +1874,14 @@ def _consult_single(
     if current["path"] == "B" and not selected_offer_id:
         change = TURN_CHANGE.match(text)
         follow_up = text[change.end():] if change else text
+        if not change and current["clarification"] == "mail_scope" and current["requirements"]:
+            scope_only = mail_scope.without_deployment_refinement(follow_up)
+            if scope_only != follow_up.strip(" .,;!?"):
+                previous = current["requirements"]
+                updated = _discovery_update(scope_only, previous) if scope_only else previous
+                if updated is not None:
+                    current["requirements"] = updated
+                    return _discover(catalog, follow_up, current)
         if not change and current["clarification"] == "device_budget" and (
             _PACKAGE_BUDGET.fullmatch(follow_up.rstrip(" .!?")) or _PER_DEVICE_BUDGET.fullmatch(follow_up.rstrip(" .!?"))
         ):
@@ -1910,15 +1994,19 @@ def _consult_single(
     mail_name = _MDAEMON.search(text)
     request_mail = bool(mail_name and not _MDAEMON_OTHER.search(text))
     mail_expiry = lifecycle_intent(text).expiry if current["mail_seats"] else None
+    if current["mail_seats"] and _MAIL_SHORT_NEW.fullmatch(text.rstrip(" .!?")):
+        requested_license = "new"
     if request_mail and (
         REJECT_ITEM_BEFORE.search(re.sub(r"\bлицензи\w*\s*$", "", text[:mail_name.start()]))
         or REJECT_ITEM_AFTER.search(text[mail_name.end():])
     ):
         return _result("Уточните, какой продукт нужен вместо MDaemon.", _state(None), "A", "unknown")
     follow_mail = bool(current["mail_seats"] and (
-        request_mail or (not _named_spans(text)[0] and
-                         (requested_license or count or _MAIL_ALLOW_LARGER.search(text)
-                          or required_platforms or mail_expiry))
+        request_mail or (
+            (requested_license or count or budget or _MAIL_ALLOW_LARGER.search(text)
+             or required_platforms or mail_expiry or term.duration)
+            and _mail_scope_only(search_text)
+        )
     ))
     if (
         not selected_offer_id and not requires_exact_item(text) and not devices and not ambiguous_devices
