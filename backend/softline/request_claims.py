@@ -173,7 +173,8 @@ class RequestClaims:
                 result = _private_response(result)
                 continuation = _private_response(continuation)
             event = self.journal._append(db, *claim.key, message, result, outcome, continuation)
-            response = {**result, "journal": {"status": "saved", "event_id": event["event_id"]}}
+            response = {key: value for key, value in result.items() if key not in {"manager_offer_ids", "manager_question"}}
+            response["journal"] = {"status": "saved", "event_id": event["event_id"]}
             db.execute("""UPDATE softline_request_claims SET status='completed',event_id=?,response=?
                        WHERE owner_hash=? AND session_id=? AND request_id=?""",
                        (event["event_id"], _json(response), *claim.key))

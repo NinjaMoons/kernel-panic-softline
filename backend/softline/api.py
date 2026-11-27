@@ -322,6 +322,7 @@ def contest_profile(root: Path):
                     "knowledge": knowledge_enabled}
         if agent is not None:
             features["catalog_agent"] = "configured"
+            features["provider_configured"] = getattr(agent, "provider", None) is not None
         if memory_enabled:
             features["session_memory"] = True
         if worker_seconds:

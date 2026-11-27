@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from backend.metrics import Rates
+from .agent_clarification import choose_clarification
 from .consultation import _result, _state
 from .journal import JournalConflict, _redact
 from .responses_runtime import OpenAIResponses, ResponsesError, function_tool
@@ -101,7 +102,7 @@ def catalog_agent_from_env():
     profile = os.getenv("IK5_SOFTLINE_AGENT_PROFILE", "").strip()
     if not profile:
         return None
-    if profile not in {"openai", "ollama"}:
+    if profile not in {"openai", "ollama", "gemini"}:
         raise ValueError("Unsupported Softline agent profile")
     path = Path(os.environ["IK5_SOFTLINE_OUTBOUND_MANIFEST"])
     policy = OutboundPolicy.model_validate_json(path.read_text("utf-8-sig"))
@@ -111,6 +112,15 @@ def catalog_agent_from_env():
                                port=int(os.getenv("IK5_SOFTLINE_OLLAMA_PORT", "11434")),
                                expected_digest=os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST"))
         return CatalogAgent(provider, None, None, policy)
+    if profile == "gemini":
+        from .gemini_tools_runtime import GEMINI_RATES, GeminiTools
+        model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        key = os.getenv("GEMINI_API_KEY")
+        if model not in GEMINI_RATES:
+            raise ValueError("Unsupported Gemini pricing profile")
+        provider = GeminiTools(key, model, os.getenv("IK5_SOFTLINE_REASONING", "medium")) if key else None
+        return CatalogAgent(provider, RunBudget(Path(os.environ["IK5_SOFTLINE_RUN_BUDGET_DB"])),
+                            GEMINI_RATES[model], policy, provider_name="gemini")
     key = os.getenv("OPENAI_API_KEY")
     provider = OpenAIResponses(key, os.getenv("OPENAI_MODEL", "gpt-6.2-astra"),
                                effort=os.getenv("IK5_SOFTLINE_REASONING", "medium")) if key else None
@@ -123,19 +133,22 @@ def _draft(catalog, row):
     selection = Selection(items=[{"offer_id": row["offer_id"], "quantity": 1}])
     snapshot = _snapshot(catalog, selection)
     return {"status": snapshot["status"], "total": snapshot.get("total"),
-            "known_subtotals": snapshot["known_subtotals"], "lines": snapshot["lines"]}
+            "known_subtotals": snapshot["known_subtotals"], "lines": snapshot["lines"],
+            "manager_question": snapshot["manager_question"]}
 
 
 class CatalogAgent:
-    def __init__(self, provider, budget, rates, policy):
+    def __init__(self, provider, budget, rates, policy, *, provider_name=None):
         self.provider, self.budget, self.rates, self.policy = provider, budget, rates, policy
+        self.provider_name = provider_name or getattr(provider, "provider", None) or (
+            "ollama" if getattr(provider, "profile", "") == "ollama" else "openai")
 
     def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None):
         from .agent_evidence import EvidenceTools
 
         local = getattr(self.provider, "profile", "") == "ollama"
         trace = {"mode": "open_weight_degraded" if local else "api_degraded",
-                 "provider": "ollama" if local else "openai", "model_applied": False, "model_calls": 0,
+                 "provider": self.provider_name, "model_applied": False, "model_calls": 0,
                  "model": getattr(self.provider, "model", None), "reasoning": getattr(self.provider, "effort", None),
                  "prompt_version": PROMPT_VERSION, "schema_version": PROMPT_VERSION, "tool_names": [],
                  "input_tokens": 0, "output_tokens": 0, "provider_cost_usd": "0", "repair_count": 0}
@@ -199,6 +212,11 @@ class CatalogAgent:
                     break
                 if not turn.calls:
                     answer = Final.model_validate_json(turn.text)
+                    simple_question = (not needs and re.search(r"\b(?:кака[яю]|како[йве]|укажи\w*|назови\w*|сообщи\w*)\b", message, re.I)
+                                       and not re.search(r"\b(?:при|если|для|кроме|без|бюджет\w*|подойд\w*|совмест\w*|на\s+\d|и\s+\w+)", message, re.I))
+                    if answer.action == "fact" and answer.ref in evidence.rows and simple_question and answer.ref not in assessments:
+                        assessments[answer.ref] = evidence.check(answer.ref)
+                        trace["server_checked"] = assessments[answer.ref].get("status") == "checked"
                     result = self._finish(answer, evidence, needs, assessments, drafts, handoff)
                     if result is None:
                         trace["model_status"] = "unverified_plan"
@@ -237,7 +255,8 @@ class CatalogAgent:
                                 and assessments.get(ref, {}).get("verdict") == "supported" and ref in evidence.rows):
                             drafts[ref] = _draft(catalog, evidence.rows[ref])
                             # No prices, confirmation tokens, or private snapshots cross the boundary here.
-                            observation = {"status": "preview_prepared"}
+                            observation = {"status": "needs_manager" if drafts[ref]["status"] == "needs_manager"
+                                           else "preview_prepared"}
                         else:
                             observation = {"status": "unconfirmed"}
                 inputs = turn.next_input(inputs, {call.call_id: observation})
@@ -256,11 +275,30 @@ class CatalogAgent:
     @staticmethod
     def _finish(answer, evidence, needs, assessments, drafts, handoff):
         state = _state(None)
-        if answer.action == "handoff" and handoff:
-            result = _result("Передаю вопрос нашему менеджеру. Ответ появится в этом диалоге.", state, "B", "unknown")
+        pending = any(draft["status"] == "needs_manager" for draft in drafts.values())
+        if pending or (answer.action == "handoff" and handoff):
+            text = ("Для расчёта КП менеджеру нужно подтвердить цену или условия лицензии. "
+                    "Ответ появится в этом диалоге." if pending else
+                    "Передаю вопрос нашему менеджеру. Ответ появится в этом диалоге.")
+            result = _result(text, state, "B", "unknown")
             result["escalate"] = True
+            if pending:
+                selected = [evidence.rows[ref] for ref, draft in drafts.items()
+                            if draft["status"] == "needs_manager" and ref in evidence.rows]
+                result["manager_offer_ids"] = [row["offer_id"] for row in selected]
+                result["manager_question"] = [item for draft in drafts.values() for item in draft["manager_question"]]
+                result["sources"] = [{"offer_id": row["offer_id"], "url": row["url"], "revision": row["source_revision"]}
+                                     for row in selected]
         elif answer.action == "clarify":
-            result = _result("Какое свойство программы нужно проверить и для какой системы?", state, "B", "clarify")
+            focus = choose_clarification(list(assessments.values()))
+            question = {
+                "platform": "Можно рассмотреть другую операционную систему или уточнить совместимость у менеджера?",
+                "seats": "Проверить условия для указанного числа пользователей у менеджера или подобрать другую лицензию?",
+                "devices": "Подобрать лицензию на указанное число устройств или уточнить покрытие текущей у менеджера?",
+                "term_months": "Срок лицензии можно изменить или искать только на указанный период?",
+                "license_kind": "Рассмотреть другой тип лицензии или уточнить условия текущей у менеджера?",
+            }.get(focus, "Какое свойство программы нужно проверить и для какой системы?")
+            result = _result(question, state, "B", "clarify")
         elif answer.action == "draft" and answer.ref in drafts:
             current = evidence.check(answer.ref)
             if current.get("status") != "checked" or current["verdict"] != "supported":
@@ -270,16 +308,19 @@ class CatalogAgent:
             result = _result("Расчёт подготовлен для одной позиции. Проверьте количество и условия в черновике КП.",
                              state, "A", "results", [row])
             result["quote_calculation"] = drafts[answer.ref]
-        elif answer.action == "fact" and evidence.verified(answer.ref, answer.field, answer.value):
-            observation = evidence.read(answer.ref, answer.field)
-            if observation.get("status") != "verified" or observation.get("value") != answer.value:
+        elif answer.action == "fact" and answer.ref in assessments:
+            fact = evidence.rendered_fact(answer.ref, answer.field, answer.value)
+            if fact is None:
                 return None
             row = evidence.rows[answer.ref]
-            field = answer.field.rsplit("/", 1)[-1]
-            label = {"price": "Цена", "version": "Версия", "name": "Название", "vendor": "Производитель"}.get(field, field)
             state.update(candidate_ids=[row["offer_id"]], selected_offer_id=row["offer_id"])
-            result = _result(f"{label}: {answer.value}.", state, "C", "answered")
-            result["sources"] = [{"offer_id": row["offer_id"], **observation["source"], "value": answer.value}]
+            result = _result(fact["answer"], state, "C", fact["status"])
+            if fact["status"] == "unknown":
+                result["escalate"] = True
+                result["manager_offer_ids"] = [row["offer_id"]]
+                if answer.field == "/price":
+                    result["manager_question"] = [{"offer_id": row["offer_id"], "fields": ["валюта"]}]
+            result["sources"] = fact["sources"]
             result["assessment"] = assessments[answer.ref]
         else:
             return None

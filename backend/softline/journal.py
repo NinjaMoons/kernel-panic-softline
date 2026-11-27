@@ -161,6 +161,8 @@ def _cost(value):
 def _approved_telemetry(raw):
     raw = raw if isinstance(raw, Mapping) else {}
     tools = raw.get("tool_names")
+    google = raw.get("provider") == "gemini"
+    response_id = raw.get("provider_response_id") or raw.get("response_id")
     return {
         **{key: _enum(raw.get(key), choices) for key, choices in _TELEMETRY.items()},
         **{key: _count(raw.get(key)) for key in ("retrieval_calls", "model_calls", "input_tokens", "output_tokens")},
@@ -173,7 +175,10 @@ def _approved_telemetry(raw):
         **{key: _identifier(raw[key]) for key in ("prompt_version", "schema_version", "tool_schema_version") if key in raw},
         **{key: value for key, prefix in (("provider_request_id", "req_"), ("response_id", "resp_"),
                                           ("provider_response_id", "resp_"))
-           if (value := _identifier(raw.get(key))) and value.startswith(prefix)},
+           if not google and (value := _identifier(raw.get(key))) and value.startswith(prefix)},
+        **({"provider_response_present": (raw.get("provider_response_present") is True
+                                         or (isinstance(response_id, str) and bool(response_id.strip())))}
+           if google else {}),
         **({"tool_names": [name for name in tools[:20] if _enum(name, _API_TOOLS)]} if isinstance(tools, list) else {}),
     }
 
@@ -199,6 +204,34 @@ def _sources(raw):
     return sources
 
 
+def _manager_context(result, sources):
+    ids = result.get("manager_offer_ids")
+    if not isinstance(ids, list):
+        return {}
+    eligible = {source["offer_id"] for source in sources
+                if source["offer_id"] and source["revision"] and (source["url"] or "").startswith("https://store.softline.ru/")}
+    context = {identifier: [] for identifier in ids[:12] if isinstance(identifier, str) and identifier in eligible}
+    questions = result.get("manager_question")
+    if not isinstance(questions, list):
+        return context
+    known = {"цена", "валюта", "единица для выбранного количества", "противоречивые сведения о единице цены",
+             "купон", "скидка", "отсрочка"}
+    for entry in questions[:24]:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("fields"), list):
+            continue
+        identifier = _identifier(entry.get("offer_id"))
+        if identifier not in context:
+            continue
+        for field in entry["fields"][:8]:
+            if isinstance(field, str) and field.startswith("количество по условию каталога «"):
+                label = "количество по условию каталога"
+            else:
+                label = _enum(field, known)
+            if label and label not in context[identifier]:
+                context[identifier].append(label)
+    return context
+
+
 def _event(question, result, outcome):
     result = result if isinstance(result, Mapping) else {}
     telemetry = _approved_telemetry(result.get("telemetry"))
@@ -222,6 +255,8 @@ def _event(question, result, outcome):
         "sources": _sources(result.get("sources")),
         "telemetry": telemetry,
     }
+    if outcome == "manager_request" and (context := _manager_context(result, body["sources"])):
+        body["_manager_context"] = context
     actor = _enum(result.get("actor_role"), _ACTORS)
     addressee = _identifier(result.get("addressee_session_id"))
     if actor and addressee:
@@ -247,6 +282,7 @@ def _erased_scope(owner_hash, session_id):
 def _public(row):
     body = json.loads(row["payload"])
     body.pop("_continuation", None)
+    body.pop("_manager_context", None)
     return {
         "event_id": row["event_id"], "session_id": row["session_id"], "request_id": row["request_id"],
         "created_at": row["created_at"], **body,
@@ -344,6 +380,7 @@ class ConsultationJournal:
         self._purge(db, cutoff)
         if self.memory is not None:
             self.memory.enqueue(db, owner_hash, session_id, event_id, timestamp)
+        body.pop("_manager_context", None)
         return {"event_id": event_id, "session_id": session_id, "request_id": request_id, "created_at": timestamp, **body}
 
     def record(self, owner, session_id, request_id, question, result=None, *, outcome=None, continuation=None):

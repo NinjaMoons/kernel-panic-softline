@@ -21,7 +21,11 @@ _FINAL = "submit_answer"
 def _compact_schema(value):
     # Pydantic-generated property titles repeat argument names in the model prompt.
     if isinstance(value, dict):
-        return {key: _compact_schema(item) for key, item in value.items() if key != "title"}
+        return {
+            key: ({name: _compact_schema(schema) for name, schema in item.items()}
+                  if key in {"properties", "$defs"} else _compact_schema(item))
+            for key, item in value.items() if key != "title"
+        }
     if isinstance(value, list):
         return [_compact_schema(item) for item in value]
     return value

@@ -103,17 +103,25 @@ def _waiting(journal: ConsultationJournal, created_at: str) -> int:
 
 def _card(row, body, case, document_status: str) -> dict:
     sources = body.get("sources") if isinstance(body.get("sources"), list) else []
+    context = body.get("_manager_context") or {}
+    pending = [f"{offer_id} — {', '.join(fields)}" for offer_id, fields in context.items() if fields]
+    verified = []
+    for source in sources:
+        if not isinstance(source, dict) or not source.get("url") or not source.get("revision"):
+            continue
+        citation = {"url": source["url"], "revision": source["revision"]}
+        if source.get("offer_id") in context:
+            citation["offer_id"] = source["offer_id"]
+        if citation not in verified:
+            verified.append(citation)
     return {
         "case_id": row["event_id"],
         "revision": case["revision"],
         "goal": body.get("question"),
         "conditions": [value for value in (body.get("path"), body.get("status")) if value],
-        "verified": [
-            {"url": source.get("url"), "revision": source.get("revision")}
-            for source in sources if isinstance(source, dict)
-        ],
-        "options": list(body.get("offer_ids") or []),
-        "unresolved": body.get("question"),
+        "verified": verified,
+        "options": list(dict.fromkeys([*(body.get("offer_ids") or []), *context])),
+        "unresolved": ". ".join(pending) if pending else body.get("question"),
         "prepared_answer": None,
         "next_step": "Ответить этому клиенту. Общая справка записывается отдельно и не переносит суммы и разрешения.",
         "document_status": document_status,

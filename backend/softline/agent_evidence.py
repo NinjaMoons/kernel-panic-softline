@@ -57,6 +57,13 @@ def _anchor(row, field):
         return None
 
 
+def _observation(anchor):
+    source = anchor.evidence
+    return {"status": "verified", "ref": source.source_id, "field": source.locator, "value": anchor.value,
+            "source": {"url": source.url, "revision": source.revision, "locator": source.locator,
+                       "content_sha256": source.content_sha256}}
+
+
 def _platform(value, requested, row):
     if not isinstance(requested, str) or not requested.strip() or desktop_windows_conflicts(row):
         return "unknown"
@@ -171,10 +178,17 @@ class EvidenceTools:
             return {"status": "unknown"}
         self._reads[ref, field] = anchor
         self._checked.discard(ref)
-        source = anchor.evidence
-        return {"status": "verified", "ref": ref, "field": field, "value": anchor.value,
-                "source": {"url": source.url, "revision": source.revision, "locator": source.locator,
-                           "content_sha256": source.content_sha256}}
+        result = _observation(anchor)
+        if field == "/price":
+            related = {}
+            for sibling in ("/currency", "/available"):
+                self._reads.pop((ref, sibling), None)
+                if sibling in self.allowed_fields and (fact := _anchor(row, sibling)):
+                    self._reads[ref, sibling] = fact
+                    related[sibling] = _observation(fact)
+            if related:
+                result["related"] = related
+        return result
 
     def check(self, ref: str) -> dict:
         row = self._current(ref)
@@ -207,3 +221,34 @@ class EvidenceTools:
             return False
         anchor = self._reads.get((ref, field))
         return bool(anchor and value == anchor.value and self.check(ref)["status"] == "checked")
+
+    def rendered_fact(self, ref: str, field: str, value: str) -> dict | None:
+        """Render only the same verified anchors the provider was permitted to observe."""
+        if not self.verified(ref, field, value):
+            return None
+        facts = [self._reads[ref, field]]
+        status = "answered"
+        if field == "/price":
+            currency, available = (self._reads.get((ref, key)) for key in ("/currency", "/available"))
+            facts.extend(item for item in (currency, available) if item)
+            if currency:
+                answer = f"Цена по каталогу — {value} {currency.value}."
+            else:
+                status = "unknown"
+                answer = "Валюта цены по каталогу не подтверждена. Стоимость нужно уточнить у менеджера."
+            if available is None:
+                answer += " Наличие также требует уточнения."
+            elif available.value == "false":
+                answer += " В каталоге позиция отмечена как недоступная. Возможность поставки подтвердит менеджер."
+            else:
+                answer += " В каталоге позиция отмечена как доступная."
+        else:
+            key = field.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
+            label = {"version": "Версия", "name": "Название", "vendor": "Производитель",
+                     "currency": "Валюта", "available": "Доступность по каталогу",
+                     "offer_id": "Артикул каталога", "vendor_code": "Артикул производителя"}.get(key, key)
+            display = {"true": "да", "false": "нет"}.get(value, value) if field == "/available" else value
+            answer = f"{label}: {display}."
+        sources = [{"offer_id": item.evidence.scope.offer_id, **_observation(item)["source"], "value": item.value}
+                   for item in facts]
+        return {"answer": answer, "status": status, "sources": sources}
