@@ -27,6 +27,10 @@ _REFERENCE = re.compile(r"\b(?:артикул\w*|sku|выбранн\w*|указ�
 _EXACT_FACT = re.compile(r"\b(?:сколько\s+стоит|какая\s+цена|какая\s+версия|есть\s+ли\s+в\s+наличии)\b")
 _PLATFORM_RANGE = re.compile(PLATFORM.pattern + r"\s*[-–—]\s*(?:\d|" + PLATFORM.pattern + ")")
 _ALLOW_INTERNET = re.compile(r"(?:доступ\s+в\s+интернет|интернет)\s+допустим[.!]?")
+_DESKTOP_WINDOWS = {"windows", "windows 10", "windows 11"}
+_WINDOWS_REFINEMENT = re.compile(r"(?:нет,\s*)?(?:(?:у нас|у меня)\s+)?(windows (?:10|11))")
+_OFFLINE_REFINEMENT = re.compile(r"(?:только\s+)?(?:оф[ф]?лайн|offline|без интернета|без доступа к интернету)")
+_SIGNING_REFINEMENT = re.compile(r"(?:(?:требуется|нужна)\s+)?(у?кэп)")
 # Remaining words are requirements we have no positive evidence for.
 _CONTEXT = re.compile(
     r"\b(?:нам|мне|я|мы|для|на|в|и|с|к|под|по|из|а|но|как|без|не|будем|чтобы|только|"
@@ -88,13 +92,21 @@ def pdf_refinement(text: str, requirements: str) -> tuple[PdfRequest, str] | Non
     if previous is None:
         return None
     wording = " ".join(text.casefold().split()).rstrip(" .!?")
+    scope = " ".join(requirements.casefold().replace("ё", "е").split()).rstrip(" .!?")
+    windows = _WINDOWS_REFINEMENT.fullmatch(wording)
     if previous.offline and _ALLOW_INTERNET.fullmatch(wording):
         updated = _OFFLINE.sub(" ", requirements.casefold().replace("ё", "е"))
         updated = " ".join(re.sub(r"(?<!\w)[-–—](?=[а-я])", "", updated).split())
-    elif PLATFORM.fullmatch(wording) and not previous.platforms:
-        updated = f'{requirements.rstrip(" .!?")} для {wording}'
-    elif previous.platforms == ("windows",) and wording in {"windows 10", "windows 11"}:
-        updated = PLATFORM.sub(wording, requirements, count=1)
+    elif _OFFLINE_REFINEMENT.fullmatch(wording):
+        updated = scope if previous.offline else f"{scope} без интернета"
+    elif signing := _SIGNING_REFINEMENT.fullmatch(wording):
+        updated = f"{scope} с {signing[1]}"
+    elif not previous.platforms and (windows or PLATFORM.fullmatch(wording)):
+        platform = windows[1] if windows else wording
+        updated = f"{scope} для {platform}"
+    elif (windows and len(previous.platforms) == 1 and previous.platforms[0] in _DESKTOP_WINDOWS
+          and len(PLATFORM.findall(scope)) == 1):
+        updated = PLATFORM.sub(windows[1], scope, count=1)
     else:
         return None
     request = pdf_request(updated)
