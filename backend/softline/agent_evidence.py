@@ -439,8 +439,14 @@ def cite_rules_fact(catalog, result, message):
     anchor = _anchor(row, field)
     if anchor is None or anchor.evidence.revision != catalog.manifest()["revision"]:
         return
+    displayed = (offers[0].get("version") if field == "/version"
+                 else (offers[0].get("attrs") or {}).get(field.removeprefix("/attrs/")))
+    if displayed != anchor.value:
+        return
     sources = result.get("sources") or []
-    if any(s.get("locator") == field for s in sources):
+    if (any(s.get("locator") == field for s in sources)
+            or not any(s.get("offer_id") == sku and s.get("revision") == anchor.evidence.revision
+                       and s.get("url") == anchor.evidence.url for s in sources)):
         return
     result["sources"] = [s for s in sources if s.get("locator") or s.get("offer_id") != sku]
     result["sources"].append({"offer_id": sku, **_observation(anchor)["source"], "value": anchor.value})

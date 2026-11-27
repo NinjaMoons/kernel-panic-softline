@@ -2007,6 +2007,24 @@ def _high_confidence_card(catalog, text: str, state: dict[str, Any]):
     return _result(f"{label} — {value}.", state, "C", "answered", [offer])
 
 
+def _explicit_fact_reference(catalog, message):
+    """Resolve a bare code only for a single, unqualified catalog-field question."""
+    from .memory_layers import catalog_question_field
+
+    if (not isinstance(message, str) or len(message) > 400 or SKU_REFERENCE.search(message)
+            or not hasattr(catalog, "exact_identifier")):
+        return None
+    for token in re.finditer(r"(?<![\w.-])[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}(?![\w-])", message):
+        code = token[0].rstrip(".:")
+        # An ordinary unmarked word can be a name. Keep it on the existing product-search path.
+        if code.isalpha() or not catalog_question_field(message, code):
+            continue
+        _, matches = catalog.exact_identifier(code)
+        if len(matches) == 1 and matches[0]["offer_id"].casefold() == code.casefold():
+            return message[:token.start()] + "артикул " + message[token.start():]
+    return None
+
+
 def consult(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
@@ -2043,6 +2061,10 @@ def consult(
                 return _goal_priority(current, pending)
     result = _consult_single(catalog, message, current, selected_offer_id=selected_offer_id,
                              product_hint=product_hint, discovery_hint=discovery_hint)
+    if ((result["path"], result["status"]) == ("A", "clarify") and not result["offers"]
+            and not (selected_offer_id or product_hint or discovery_hint)
+            and (explicit := _explicit_fact_reference(catalog, message))):
+        result = _consult_single(catalog, explicit, current)
     if result["path"] == "A" and result["status"] == "results" and (year := _windows_cal_year(text)):
         rows = result["offers"]
         if rows and all(_windows_cal_year(_clean(row["name"])) == year for row in rows) and any(
