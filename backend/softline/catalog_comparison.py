@@ -118,8 +118,9 @@ _HAS_NEW = re.compile(r"(?:перв(?:ой|ичной|ую|ая)|нов(?:ой|�
 _HAS_USERS = re.compile(r"\d{1,6}\s+пользовател")
 _HAS_ALT = re.compile(r"\b(?:или|либо)\b")
 _OPEN = re.compile(
-    r"^(?:открыть вариант|выбрать вариант|подтверждаю открытие варианта) (?P<position>[1-9]\d?)$"
+    r"^(?:открыть вариант|выбрать вариант|подтверждаю открытие варианта) (?P<position>[12])$"
 )
+_NAMED_OPEN = re.compile(r"^(?:откройте|покажите) (?P<ordinal>первый|второй) вариант$")
 _DECLINE = re.compile(r"^(?:ни один не подходит|отказаться)$")
 _SAFE_SKU = re.compile(r"[\w][\w./+\-]{0,119}")
 _EXPECTED_FIELD = {"license_kind": "Тип лицензии", "seats": "К-во пользователей", "devices": "К-во устройств"}
@@ -334,6 +335,8 @@ def pair_followup(message: str) -> PairStep | None:
         return PairStep("decline")
     if match := _OPEN.fullmatch(text):
         return PairStep("open", int(match["position"]))
+    if match := _NAMED_OPEN.fullmatch(text):
+        return PairStep("open", 1 if match["ordinal"] == "первый" else 2)
     return None
 
 
@@ -521,7 +524,16 @@ def resolve_new_license_seats(
         if len(eligible) == 2:
             lines.append("Подходят оба варианта. Откройте один из двух. Ничего не выбрано заранее.")
         elif len(eligible) == 1:
-            lines.append(f"Подходит только вариант {eligible[0][0]}. Ничего не выбрано заранее.")
+            position = eligible[0][0]
+            others = [sku for sku in offer_ids if cards[sku][0] != position]
+            if others and all(contradicted(cards[sku][2], cards[sku][3]) for sku in others):
+                lines.append(f"Подходит только вариант {position}. Ничего не выбрано заранее.")
+            else:
+                rest = " и ".join(str(cards[sku][0]) for sku in others)
+                lines.append(
+                    f"Подтвержден вариант {position}. Вариант {rest} не исключен: "
+                    "соответствие не подтверждено. Ничего не выбрано заранее."
+                )
         elif license_ok and seat_ok and license_ok.isdisjoint(seat_ok):
             lines.append("Первое условие подтверждено только в одной карточке, второе — только в другой. "
                          "Поля разных карточек не объединяются, выбор недоступен.")
