@@ -19,6 +19,8 @@ def pilot_metrics(journal):
     requests = handed_off = replies = priced = 0
     cost = Decimal(0)
     with journal._db() as db:
+        # Both totals describe one read snapshot if a manager replies while this report loads.
+        db.execute("BEGIN")
         rows = db.execute("""
             SELECT json_extract(payload, '$.outcome') AS outcome,
                    json_extract(payload, '$.telemetry.mode') AS mode,
@@ -35,9 +37,27 @@ def pilot_metrics(journal):
             if (value := _cost(row["cost"])) is not None:
                 cost += Decimal(value)
                 priced += 1
+        timed = 0
+        active = first_wait = None
+        first_count = 0
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='softline_manager_reply_timing'").fetchone():
+            timed, active, first_count, first_wait = db.execute("""
+                SELECT COUNT(t.active_seconds), SUM(t.active_seconds),
+                       COUNT(CASE WHEN t.action_number=1 THEN 1 END),
+                       AVG(CASE WHEN t.action_number=1 THEN t.waiting_seconds END)
+                FROM softline_manager_reply_timing t
+                JOIN softline_journal reply ON reply.event_id=t.event_id
+                JOIN softline_journal handoff ON handoff.event_id=t.case_id
+                WHERE reply.created_at BETWEEN ? AND ? AND handoff.created_at BETWEEN ? AND ?
+            """, (start, end, start, end)).fetchone()
     return {
         "from": start, "through": end, "consultations": requests, "manager_requests": handed_off,
         "manager_replies": replies, "modes": modes, "priced_turns": priced, "unknown_cost_turns": requests - priced,
+        "manager_effort": {
+            "timed_replies": timed, "untimed_replies": replies - timed, "observed_active_seconds": active,
+            "first_replies_with_wait": first_count,
+            "mean_wait_to_first_reply_seconds": round(first_wait, 1) if first_wait is not None else None,
+        },
         "known_provider_usd": format(cost, "f") if priced else None,
         "mean_per_priced_turn_usd": format(cost / priced, ".8f") if priced else None,
     }

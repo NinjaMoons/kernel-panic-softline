@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import { api, errorText } from '../api';
 import { DemandGroups } from './DemandGroups';
+import { ManagerEffort, type Effort } from './ManagerEffort';
 
 const modeLabels = {
   catalog: 'Поиск по каталогу', cloud_model: 'Облачная модель', local_model: 'Локальная модель',
   reviewed: 'Проверенные знания', fallback: 'Резервный режим', other: 'Режим не определён',
 };
 type Metrics = {
+  manager_effort?: Effort;
   from: string; through: string; consultations: number; manager_requests: number; manager_replies: number;
   priced_turns: number; unknown_cost_turns: number; known_provider_usd: string | null;
   mean_per_priced_turn_usd: string | null; modes: Record<keyof typeof modeLabels, number>;
@@ -50,6 +52,7 @@ export function PilotMetrics() {
       </dl>
       <p>Известна стоимость {snapshot.priced_turns} обращений. Без оценки — {snapshot.unknown_cost_turns}.
         {' '}Инфраструктура и рабочее время в сумму не входят.</p>
+      {snapshot.manager_effort && <ManagerEffort data={snapshot.manager_effort} />}
       <ul aria-label="Режимы ответов">{(Object.keys(modeLabels) as (keyof typeof modeLabels)[])
         .filter(mode => snapshot.modes[mode] > 0)
         .map(mode => <li key={mode}>{modeLabels[mode]} — {snapshot.modes[mode]}</li>)}</ul>
