@@ -5,6 +5,9 @@ import { isSessionUuid } from './sessionJournal';
 import { RepeatedCatalogGaps } from './RepeatedCatalogGaps';
 import { ReplyTimer, useReplyTimer } from './ReplyTimer';
 import {
+  forgetReplyDraft, keptActiveSeconds, openReplyDrafts, rememberReplyDraft, replyDraft, sealReplyDrafts,
+} from './managerReplyDrafts';
+import {
   currentReceiptEpoch, forgetStoredQuoteRequestId, readStoredQuoteRequestId, rememberVerifiedQuoteRequestId,
 } from './quoteReceipt';
 import './softline.css';
@@ -454,13 +457,38 @@ function ClientReply(props: ReplyCardProps) {
 }
 
 function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
+  const restored = useRef(replyDraft(eventId));
   const [card, setCard] = useState<ManagerCard | null>(null);
-  const [text, setText] = useState('');
+  const [text, setText] = useState(restored.current?.text ?? '');
+  const [checkedRevision, setCheckedRevision] = useState<number | null>(restored.current?.revision ?? null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const pending = useRef<{ request_id: string; revision: number; action: 'reply'; text: string; active_seconds: number | null }>();
   const timer = useReplyTimer();
+  const textRef = useRef(text);
+  const checkedRef = useRef(checkedRevision);
+  const carried = useRef(restored.current?.activeSeconds ?? null);
+  const released = useRef(false);
+  const measured = useRef(false);
+  textRef.current = text;
+  checkedRef.current = checkedRevision;
+  const stale = Boolean(card && text.trim() && checkedRevision !== null && checkedRevision !== card.revision);
+
+  useEffect(() => {
+    if (timer.seconds !== null) measured.current = true;
+    else if (measured.current && !timer.running) {
+      carried.current = null;
+      measured.current = false;
+    }
+  }, [timer.seconds, timer.running]);
+
+  const pauseTimer = timer.pause;
+  useEffect(() => () => {
+    if (released.current) return;
+    const activeSeconds = keptActiveSeconds(carried.current, pauseTimer());
+    rememberReplyDraft(eventId, { text: textRef.current, revision: checkedRef.current, activeSeconds });
+  }, [eventId, pauseTimer]);
 
   useEffect(() => {
     let alive = true;
@@ -475,13 +503,31 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
     return () => { alive = false; };
   }, [eventId]);
 
+  function keep(value: string, revision: number | null) {
+    rememberReplyDraft(eventId, {
+      text: value, revision, activeSeconds: keptActiveSeconds(carried.current, timer.seconds),
+    });
+  }
+
+  function discard() {
+    if (busy) return;
+    released.current = true;
+    forgetReplyDraft(eventId);
+    pending.current = undefined;
+    carried.current = null;
+    timer.clear();
+    setText('');
+    setCheckedRevision(null);
+    setNotice('');
+  }
+
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!card || busy || !text.trim()) return;
-    const seconds = timer.pause();
+    if (!card || busy || !text.trim() || stale || card.zero_touch) return;
+    const activeSeconds = keptActiveSeconds(carried.current, timer.pause());
     if (!pending.current || pending.current.text !== text.trim() || pending.current.revision !== card.revision) {
       pending.current = { request_id: crypto.randomUUID(), revision: card.revision,
-        action: 'reply', text: text.trim(), active_seconds: seconds };
+        action: 'reply', text: text.trim(), active_seconds: activeSeconds };
     }
     setBusy(true);
     setError('');
@@ -490,9 +536,13 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
         `/api/softline/journal/manager/cases/${eventId}/operator`,
         pending.current,
       );
+      released.current = true;
       pending.current = undefined;
+      carried.current = null;
+      forgetReplyDraft(eventId);
       timer.clear();
       setText('');
+      setCheckedRevision(null);
       setNotice(saved.replayed
         ? 'Этот ответ уже записан в сессию клиента.'
         : 'Ответ записан в сессию клиента. Общая справка при этом не публикуется.');
@@ -501,6 +551,7 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
       setCard(refreshed);
     } catch (problem) {
       setError(errorText(problem));
+      keep(text, checkedRevision);
     } finally {
       setBusy(false);
     }
@@ -516,6 +567,7 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
       <p>{card.next_step}</p>
       <p>Нерешённый вопрос — {card.unresolved}</p>
       {card.document_status === 'recheck' && <p role="alert">Документ изменился. Прежний вывод нельзя повторить без новой проверки.</p>}
+      {stale && <p role="alert">Ревизия обращения изменилась. Проверьте текст перед отправкой.</p>}
       {card.verified.map((source, index) => <p key={index}>Проверенный источник — {source.url} · {source.revision}</p>)}
       <p>Участие человека учитывается отдельно. Это не автоматическое закрытие.</p>
       {card.timed_actions > 0 && <p>Учтено {card.observed_active_seconds} с для {card.timed_actions} из {card.human_actions} ответов.</p>}
@@ -525,9 +577,18 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
       onChange={event => {
         const value = event.currentTarget.value;
         if (pending.current && pending.current.text !== value.trim()) pending.current = undefined;
+        const revision = card?.revision ?? checkedRevision;
+        if (card) setCheckedRevision(card.revision);
         setText(value);
+        keep(value, revision);
       }} /></label>
-    <button type="submit" disabled={busy || !card || !text.trim() || card.zero_touch}>Записать в сессию клиента</button>
+    {stale && <button type="button" disabled={busy} onClick={() => {
+      if (!card) return;
+      setCheckedRevision(card.revision);
+      keep(text, card.revision);
+    }}>Текст проверен</button>}
+    <button type="submit" disabled={busy || !card || !text.trim() || card.zero_touch || stale}>Записать в сессию клиента</button>
+    <button type="button" className="secondary" disabled={busy || !text.trim()} onClick={discard}>Убрать черновик</button>
     {notice && <p role="status">{notice}</p>}
   </form>;
 }
@@ -573,12 +634,33 @@ export function QuoteManager() {
       setKnowledgeEnabled(health.features?.knowledge === true);
       setReviewQueueEnabled(health.features?.review_source_queue === true);
     } catch (problem) {
-      if (problem instanceof ApiError && problem.status === 401) setAuthenticated(false);
+      if (problem instanceof ApiError && problem.status === 401) {
+        sealReplyDrafts();
+        setAuthenticated(false);
+      }
       else setError(errorText(problem));
     }
   }
 
-  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    openReplyDrafts();
+    void refresh();
+    return () => { sealReplyDrafts(); };
+  }, []);
+
+  async function logout() {
+    sealReplyDrafts();
+    setAuthenticated(false);
+    setJournal(null);
+    selectedEvent.current = undefined;
+    setDraftEvent(undefined);
+    setError('');
+    try {
+      await api(prefix + '/manager/logout', {});
+    } catch {
+      // The manager screen is already closed when the session is gone.
+    }
+  }
 
   function selectDraftEvent(eventId: string) {
     selectedEvent.current = { id: eventId };
@@ -629,6 +711,7 @@ export function QuoteManager() {
     setBusy(true);
     try {
       await api<Access>(prefix + '/manager/login', { password });
+      openReplyDrafts();
       await refresh();
     } catch (problem) {
       setError(errorText(problem));
@@ -647,6 +730,7 @@ export function QuoteManager() {
       {error && <p role="alert">{error}</p>}
       {authenticated ? <>
         <button type="button" className="secondary" onClick={() => void refresh()}>Обновить очередь</button>
+        <button type="button" className="secondary" onClick={() => void logout()}>Выйти</button>
         {queue.length === 0 && <p>Заявок пока нет.</p>}
         {queue.map(item => <details key={item.id} data-quote-request-id={item.id}>
           <summary>{item.lines[0]?.name} · требуется уточнение</summary>
