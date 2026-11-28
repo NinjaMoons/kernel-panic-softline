@@ -9,7 +9,8 @@ import unicodedata
 from collections.abc import Mapping
 
 
-_OS_VALUES = frozenset({"windows", "linux", "any"})
+_CATALOG_OS = frozenset({"windows", "linux", "macos", "android", "ios"})
+_OS_VALUES = _CATALOG_OS | {"any"}
 _MAX_COUNT = 999_999
 _MAX_MONTHS = 120
 _TERM_WORDS = {
@@ -23,7 +24,26 @@ _SEAT_UNIT = (
     r"рабоч\w*\s+мест\w*|пользовател\w*|сотрудник\w*|специалист\w*|seats?|users?|мест(?:о|а)?"
 )
 _DEVICE_UNIT = r"устройств\w*|компьютер\w*|ноутбук\w*|devices?|computers?|pcs?|пк"
-_OS_WORD = re.compile(r"\b(windows|виндовс|виндоус|виндовз|astra\s+linux|linux|линукс)\b")
+_OTHER_PLATFORM = r"mac\s?os|макос|android|андроид|ios"
+_OS_FAMILY = rf"windows|виндовс|виндоус|виндовз|astra\s+linux|linux|линукс|{_OTHER_PLATFORM}"
+_OS_WORD = re.compile(rf"\b({_OS_FAMILY})\b")
+_NAMED_OS = rf"(?:windows\s+(?:server(?:\s+20\d\d)?|10|11)|{_OS_FAMILY})"
+_PLATFORM_CHANGE = re.compile(
+    rf"(?:теперь\s+)?(?:мы\s+)?(?:переходим|перешли|перехожу|переш[её]л|перешла)\s+со?\s+"
+    rf"(?P<old>{_NAMED_OS})\s+на\s+(?P<target>{_NAMED_OS}|[a-z][a-z0-9_+-]{{0,40}}(?:\s+\d+(?:\.\d+)*)?)[.!]?"
+)
+# The evidence checker supports these families, but not their editions or builds.
+_SPECIFIC_OTHER_PLATFORM = re.compile(
+    rf"\b({_OTHER_PLATFORM})\s+(?:(?:верси\w*|version)\b|v?\d|"
+    r"(?!for\b|and\b|or\b|on\b|with\b|only\b)[a-z]+\b)"
+)
+# A named but unsupported OS in an explicit field correction invalidates the old choice.
+# Keep only the unresolved flag; never copy the customer's unknown identifier into state.
+_NAMED_PLATFORM = re.compile(
+    r"(?:(?:точнее|поправка|теперь|уточняю)[,:]?\s+)?(?:наша\s+)?"
+    r"(?:ос|платформа|операционная\s+система)(?:\s*[:=—–-]\s*|\s+)"
+    r"[a-z][a-z0-9._+-]{0,40}(?:\s+\d[\d.]*)?[.!]?"
+)
 _OS_ANY = re.compile(
     r"\b(?:ос|операционн\w+\s+систем\w+|платформ\w+|os|platform)\s+не\s+(?:важн\w+|име\w+\s+значен\w+)"
     r"|не\s*важн\w+\s*,?\s*(?:какая\s+|какой\s+)?(?:ос|операционн\w+\s+систем\w+|платформ\w+|os|platform)\b"
@@ -61,10 +81,40 @@ def patch_requirements(message, previous) -> dict:
     state = _sanitize(previous)
     text = _fold(message)
     if text:
-        _apply_os(state, text)
+        transition = _PLATFORM_CHANGE.fullmatch(text)
+        _apply_os(state, "платформа " + transition["target"] if transition else text)
         _apply_quantities(state, text)
         _apply_term(state, text)
     return _export(state)
+
+
+def catalog_constraints(message, previous):
+    """Translate typed customer requirements to fields understood by the catalog checks."""
+    prior = previous.get("platform")
+    specific = r"windows(?: server)?(?: (?:10|11|20\d\d))?"
+    if not isinstance(prior, str) or (prior not in _CATALOG_OS | {"unresolved"} and not re.fullmatch(specific, prior)):
+        prior = None
+    state = patch_requirements(message, {**previous, "os": prior.split()[0] if prior else None})
+    family = state.pop("os")
+    result = {key: value for key, value in state.items() if value is not None}
+    text = _fold(message)
+    if transition := _PLATFORM_CHANGE.fullmatch(text):
+        text = "платформа " + transition["target"]
+    if family in _CATALOG_OS:
+        result["platform"] = family
+    if family == "windows":
+        versions = set(re.findall(r"\bwindows\s+(?:server(?:\s+20\d\d)?|10|11|20\d\d)\b", text))
+        if len(versions) == 1:
+            result["platform"] = next(iter(versions))
+        if len(versions) > 1 or re.search(r"\b(?:10|11|20\d\d)\s*(?:/|или|либо|и)\s*(?:10|11|20\d\d)\b", text):
+            result["platform"] = "unresolved"
+        elif not versions and prior and prior.startswith("windows ") and not re.search(r"\bwindows\b", text):
+            result["platform"] = prior
+    elif family is None and (prior == "unresolved" or _OS_WORD.search(text) or _NAMED_PLATFORM.fullmatch(text)):
+        result["platform"] = "unresolved"
+    elif any(_family(m[1]) == family for m in _SPECIFIC_OTHER_PLATFORM.finditer(text)):
+        result["platform"] = "unresolved"
+    return result
 
 
 def amendment_selection(message, previous, needs):
@@ -77,11 +127,15 @@ def amendment_selection(message, previous, needs):
     selected = state.get("selected_offer_id")
     old = previous.get("agent_requirements") or {}
     if (not isinstance(selected, str) or state.get("candidate_ids") != [selected]
-            or not isinstance(old, Mapping) or not old or old == needs or not needs):
+            or not isinstance(old, Mapping) or not old or old == needs or not needs or needs.get("platform") == "unresolved"):
         return None
     # Consume only typed conditions and connective words. A product, new goal, question
     # about a feature, or arbitrary trailing text makes this a new unbound request.
     rest = _fold(message)
+    if transition := _PLATFORM_CHANGE.fullmatch(rest):
+        origin = catalog_constraints(transition["old"], {}).get("platform")
+        before = old.get("platform")
+        return selected if origin and isinstance(before, str) and (before == origin or before.startswith(origin + " ")) else None
     if not any(rule.search(rest) for rule in (_COUNT_CORRECTION, _COUNT, _TERM, _OS_ANY, _OS_WORD)):
         return None
     for condition in (_COUNT_CORRECTION, _COUNT, _TERM, _OS_ANY):
@@ -151,6 +205,12 @@ def _negated_span(text, start, end) -> bool:
 def _family(token: str) -> str:
     if "linux" in token or token == "линукс":
         return "linux"
+    if token.startswith(("mac", "мак")):
+        return "macos"
+    if token in {"android", "андроид"}:
+        return "android"
+    if token == "ios":
+        return "ios"
     return "windows"
 
 
@@ -171,6 +231,9 @@ def _conflicting_or(text, mentions) -> bool:
 
 def _apply_os(state, text):
     mentions = _os_mentions(text)
+    if not mentions and _NAMED_PLATFORM.fullmatch(text):
+        _apply(state, "os", "clear")
+        return
     positives = {family for family, negated, _, _ in mentions if not negated}
     negatives = {family for family, negated, _, _ in mentions if negated}
     conflict = _conflicting_or(text, mentions) or len(positives) > 1 or not positives.isdisjoint(negatives)
@@ -180,11 +243,8 @@ def _apply_os(state, text):
     if _OS_ANY.search(text) and not positives:
         _apply(state, "os", "set", "any")
         return
-    if conflict or {"windows", "linux"} <= negatives:
+    if conflict or state["os"] in negatives:
         _apply(state, "os", "clear")
-        return
-    if len(negatives) == 1:
-        _apply(state, "os", "drop_if", next(iter(negatives)))
 
 
 def _kind(unit: str):

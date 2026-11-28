@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .agent_clarification import choose_clarification
-from .agent_requirements import amendment_selection, patch_requirements
+from .agent_requirements import amendment_selection, catalog_constraints
 from .consultation import FACT_QUESTION, _MAIL_SHORT_NEW, _license_request, _result, _state
 from .decision import declared_capability, requested_capability_pair
 from .enrichment_sources import _store_url
@@ -106,27 +106,7 @@ class OutboundPolicy(Strict):
 def requirements(message, previous):
     old = (previous or {}).get("agent_requirements") or {}
     old = old if isinstance(old, dict) else {}
-    prior = old.get("platform")
-    specific = r"windows(?: server)?(?: (?:10|11|20\d\d))?"
-    prior = prior if isinstance(prior, str) and re.fullmatch(specific + "|linux|unresolved", prior) else None
-    state = patch_requirements(message, {**old, "os": prior.split()[0] if prior else None})
-    family = state.pop("os")
-    result = {key: value for key, value in state.items() if value is not None}
-    if family in {"windows", "linux"}:
-        result["platform"] = family
-    if family == "windows":
-        versions = set(" ".join(v.lower().split()) for v in re.findall(
-            r"\bwindows\s+(?:server(?:\s+20\d\d)?|10|11|20\d\d)\b", message, re.I))
-        if len(versions) == 1:
-            result["platform"] = next(iter(versions))
-        if len(versions) > 1 or re.search(r"\b(?:10|11|20\d\d)\s*(?:/|или|либо|и)\s*(?:10|11|20\d\d)\b", message, re.I):
-            result["platform"] = "unresolved"
-        elif not versions and prior and prior.startswith("windows ") and not re.search(r"\bwindows\b", message, re.I):
-            result["platform"] = prior
-    elif family is None and (prior == "unresolved" or re.search(
-        r"\b(?:windows|виндовс|виндоус|виндовз|linux|линукс)\b", message, re.I
-    )):
-        result["platform"] = "unresolved"
+    result = catalog_constraints(message, old)
     license_kind = old.get("license_kind")
     if license_kind not in ("new", "renewal", "unresolved"):
         license_kind = None
