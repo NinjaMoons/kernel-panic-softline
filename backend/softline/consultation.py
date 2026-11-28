@@ -2223,7 +2223,7 @@ def _consult_single(
             return {**fit, "path": "A"}
         from .manufacturer_code import lookup as manufacturer_lookup
 
-        if card := manufacturer_lookup(catalog, message):
+        if card := manufacturer_lookup(catalog, message, current):
             return card
     if not (product_hint or discovery_hint or selected_offer_id or requires_exact_item(text)):
         if current["clarification"] == "pdf_scope":
