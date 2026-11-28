@@ -46,7 +46,7 @@ class PurchaseCheck:
 
 @dataclass(frozen=True, slots=True)
 class PairStep:
-    kind: Literal["choose", "confirm", "decline"]
+    kind: Literal["open", "decline"]
     position: int | None = None
 
 
@@ -117,8 +117,9 @@ _NEW_SEATS = re.compile(
 _HAS_NEW = re.compile(r"(?:перв(?:ой|ичной|ую|ая)|нов(?:ой|ая|ую|ый))\s+(?:покупк\w*|закупк\w*|лицензи\w*)")
 _HAS_USERS = re.compile(r"\d{1,6}\s+пользовател")
 _HAS_ALT = re.compile(r"\b(?:или|либо)\b")
-_CHOOSE = re.compile(r"^выбрать вариант (?P<position>[1-9]\d?)$")
-_CONFIRM = re.compile(r"^подтверждаю открытие варианта (?P<position>[1-9]\d?)$")
+_OPEN = re.compile(
+    r"^(?:открыть вариант|выбрать вариант|подтверждаю открытие варианта) (?P<position>[1-9]\d?)$"
+)
 _DECLINE = re.compile(r"^(?:ни один не подходит|отказаться)$")
 _SAFE_SKU = re.compile(r"[\w][\w./+\-]{0,119}")
 _EXPECTED_FIELD = {"license_kind": "Тип лицензии", "seats": "К-во пользователей", "devices": "К-во устройств"}
@@ -331,10 +332,8 @@ def pair_followup(message: str) -> PairStep | None:
     text = _fold(message).strip(" .!?")
     if _DECLINE.fullmatch(text):
         return PairStep("decline")
-    if match := _CHOOSE.fullmatch(text):
-        return PairStep("choose", int(match["position"]))
-    if match := _CONFIRM.fullmatch(text):
-        return PairStep("confirm", int(match["position"]))
+    if match := _OPEN.fullmatch(text):
+        return PairStep("open", int(match["position"]))
     return None
 
 
@@ -352,19 +351,9 @@ def retain_compared_offers(compared: Mapping, candidate_ids: list[str]) -> dict 
         return kept
     kept["seat_count"] = seats
     pending = compared.get("pending_choice")
-    if not isinstance(pending, Mapping):
-        return kept
-    offer_id = pending.get("offer_id")
-    position = pending.get("position")
-    edition_key = pending.get("edition_key")
-    if (isinstance(offer_id, str) and offer_id in pair and pending.get("seats") == seats
-            and type(position) is int and 1 <= position <= len(candidate_ids)
-            and candidate_ids[position - 1] == offer_id
-            and isinstance(edition_key, str) and len(edition_key) <= 240
-            and "\n" not in edition_key and "\r" not in edition_key):
-        kept["pending_choice"] = {
-            "offer_id": offer_id, "position": position, "seats": seats, "edition_key": edition_key,
-        }
+    cards = _retain_checked_cards(pending, pair, candidate_ids, seats)
+    if cards is not None:
+        kept["pending_choice"] = {"seats": seats, "cards": cards}
     return kept
 
 
@@ -400,13 +389,57 @@ def _card_name(row: Mapping) -> str:
     return text[:320] if text else "Карточка без названия"
 
 
+def _plain_mark(value: object, limit: int) -> str | None:
+    if not isinstance(value, str) or len(value) > limit or "\n" in value or "\r" in value:
+        return None
+    return value
+
+
+def _retain_checked_cards(pending, pair, candidate_ids, seats):
+    if not isinstance(pending, Mapping) or pending.get("seats") != seats:
+        return None
+    cards = pending.get("cards")
+    if not isinstance(cards, list) or not 1 <= len(cards) <= 2:
+        return None
+    kept = []
+    seen = set()
+    for card in cards:
+        if not isinstance(card, Mapping):
+            return None
+        offer_id = card.get("offer_id")
+        position = card.get("position")
+        edition_key = _plain_mark(card.get("edition_key"), 240)
+        license_mark = _plain_mark(card.get("license_mark"), 400)
+        seat_mark = _plain_mark(card.get("seat_mark"), 400)
+        if (not isinstance(offer_id, str) or offer_id not in pair or offer_id in seen
+                or type(position) is not int or not 1 <= position <= len(candidate_ids)
+                or candidate_ids[position - 1] != offer_id
+                or edition_key is None or license_mark is None or seat_mark is None):
+            return None
+        seen.add(offer_id)
+        kept.append({
+            "offer_id": offer_id, "position": position, "edition_key": edition_key,
+            "license_mark": license_mark, "seat_mark": seat_mark,
+        })
+    return kept
+
+
+def _source_mark(item: PurchaseCheck) -> str:
+    parts = [item.status, item.field or ""]
+    for source in item.sources:
+        if isinstance(source, Mapping):
+            parts.append(str(source.get("locator") or ""))
+            parts.append(str(source.get("content_sha256") or ""))
+    return "|".join(parts)[:400]
+
+
 def _condition_line(item: PurchaseCheck, label: str, fallback: str) -> str:
     field = item.field or fallback
     if item.status == "supported":
         return f"Условие «{label}» подтверждено, поле «{field}»."
     if item.status == "contradicted":
         return f"Условие «{label}» не выполняется, поле «{field}»."
-    return f"Условие «{label}» не подтверждено: не хватает однозначного поля «{field}»."
+    return f"Условие «{label}»: соответствие не подтверждено, не хватает поля «{field}»."
 
 
 def _pair_fields(license_checks, seat_checks, sku: str | None = None) -> tuple:
@@ -447,9 +480,28 @@ def resolve_new_license_seats(
     ]
     eligible.sort()
 
+    def contradicted(license_by: PurchaseCheck, seat_by: PurchaseCheck) -> bool:
+        return "contradicted" in {license_by.status, seat_by.status}
+
+    def snapshot() -> dict:
+        return {
+            "seats": seats,
+            "cards": [
+                {
+                    "offer_id": sku,
+                    "position": cards[sku][0],
+                    "edition_key": cards[sku][5],
+                    "license_mark": _source_mark(cards[sku][2]),
+                    "seat_mark": _source_mark(cards[sku][3]),
+                }
+                for sku in offer_ids
+            ],
+        }
+
     def report(prefix: str = "") -> tuple[str, tuple]:
         license_ok = {item.sku for item in license_checks if item.status == "supported"}
         seat_ok = {item.sku for item in seat_checks if item.status == "supported"}
+        every_contradicted = all(contradicted(cards[sku][2], cards[sku][3]) for sku in offer_ids)
         lines = [f"Проверил оба условия отдельно для каждой карточки в одной ревизии каталога: "
                  f"новая лицензия и {seat_label}."]
         for sku in offer_ids:
@@ -460,31 +512,41 @@ def resolve_new_license_seats(
             lines.append(_condition_line(seat_by, seat_label, "К-во пользователей"))
             if license_by.status == "supported" and seat_by.status == "supported":
                 lines.append(f"Оба условия подтверждены для варианта {position}.")
-            elif "contradicted" in {license_by.status, seat_by.status}:
-                lines.append(f"Вариант {position} не подходит: хотя бы одно условие опровергнуто.")
+            elif contradicted(license_by, seat_by):
+                refuted = [label for label, item in (("новая лицензия", license_by), (seat_label, seat_by))
+                           if item.status == "contradicted"]
+                lines.append(f"Вариант {position} не подходит: опровергнуто условие «{' и '.join(refuted)}».")
             else:
-                lines.append(f"Вариант {position} не подходит: есть неподтверждённое условие.")
+                lines.append(f"Вариант {position}: соответствие не подтверждено.")
         if len(eligible) == 2:
-            lines.append("Подходят оба варианта. Выберите один из двух. Ничего не выбрано заранее.")
+            lines.append("Подходят оба варианта. Откройте один из двух. Ничего не выбрано заранее.")
         elif len(eligible) == 1:
             lines.append(f"Подходит только вариант {eligible[0][0]}. Ничего не выбрано заранее.")
         elif license_ok and seat_ok and license_ok.isdisjoint(seat_ok):
             lines.append("Первое условие подтверждено только в одной карточке, второе — только в другой. "
                          "Поля разных карточек не объединяются, выбор недоступен.")
-        else:
+        elif every_contradicted:
             lines.append("Ни одна карточка не подходит. Выбор лицензии недоступен.")
-        actions = [{"label": f"Выбрать вариант {position}", "message": f"Выбрать вариант {position}"}
+        else:
+            lines.append("Выбор лицензии недоступен: соответствие не подтверждено.")
+        actions = [{"label": f"Открыть вариант {position}", "message": f"Открыть вариант {position}"}
                    for position, _sku in eligible]
-        actions.append({"label": "Ни один не подходит", "message": "Ни один не подходит"})
+        if not eligible and every_contradicted:
+            actions.append({"label": "Ни один не подходит", "message": "Ни один не подходит"})
+        else:
+            actions.append({"label": "Отказаться", "message": "Отказаться"})
         text = "\n".join(line for line in (prefix, *lines) if line)
         return text, tuple(actions)
 
-    if step is None:
-        answer, actions = report()
+    def checked(prefix: str = "") -> PairOutcome:
+        answer, actions = report(prefix)
         return PairOutcome(
             answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
-            actions, seats=seats, clear_pending=True,
+            actions, seats=seats, pending=snapshot(),
         )
+
+    if step is None:
+        return checked()
     if step.kind == "decline":
         return PairOutcome(
             "Выбор отменён. Карточка не открыта.", "answered", seats=seats, clear_pending=True,
@@ -497,72 +559,34 @@ def resolve_new_license_seats(
     if selected is None:
         return PairOutcome(
             "Укажите один из двух сравниваемых вариантов. Карточка не открыта.", "clarify",
-            seats=seats,
+            seats=seats, pending=snapshot(),
         )
     sku, (position, row, license_by, seat_by, shown, key) = selected
-    proven = (license_by.status == "supported" and seat_by.status == "supported" and bool(_SAFE_SKU.fullmatch(sku)))
-    if step.kind == "choose":
-        if not proven:
-            answer, actions = report("Этот вариант не подтверждает оба условия.")
-            return PairOutcome(
-                answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
-                actions, seats=seats, clear_pending=True,
-            )
-        lines = [
-            f"Вариант {position}. {_card_name(row)}.",
-            _edition_line(shown, key),
-            _condition_line(license_by, "новая лицензия", "Тип лицензии"),
-            _condition_line(seat_by, seat_label, "К-во пользователей"),
-            "Подтвердите открытие этой карточки. Пока ничего не выбрано.",
-        ]
-        return PairOutcome(
-            "\n".join(lines), "answered", _pair_fields(license_checks, seat_checks, sku),
-            (
-                {"label": f"Открыть вариант {position}", "message": f"Подтверждаю открытие варианта {position}"},
-                {"label": "Отказаться", "message": "Отказаться"},
-            ),
-            seats=seats,
-            pending={"offer_id": sku, "position": position, "seats": seats, "edition_key": key},
-            focus_offer_id=sku,
-        )
-    pending_ok = (
-        isinstance(pending, Mapping) and pending.get("offer_id") == sku and pending.get("position") == position
-        and pending.get("seats") == seats and isinstance(pending.get("edition_key"), str)
-    )
-    if not pending_ok:
-        return PairOutcome(
-            "Сначала выберите карточку, у которой подтверждены оба условия. Ничего не открыто.",
-            "clarify", seats=seats, clear_pending=True,
-        )
-    if pending.get("edition_key") != key:
-        answer, actions = report(
-            "Редакция изменилась после проверки. Прежний выбор и подтверждение сброшены. Нужно новое согласие."
-        )
-        return PairOutcome(
-            answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
-            actions, seats=seats, clear_pending=True,
-        )
+    proven = license_by.status == "supported" and seat_by.status == "supported" and bool(_SAFE_SKU.fullmatch(sku))
+    if not isinstance(pending, Mapping) or not isinstance(pending.get("cards"), list):
+        return checked("Прежний выбор не найден. Проверка повторена. Карточка не открыта.")
+    if pending.get("seats") != seats:
+        return checked("Прежний выбор аннулирован: изменился критерий. Проверка повторена.")
+    stored = next((card for card in pending["cards"]
+                   if isinstance(card, Mapping) and card.get("position") == position), None)
+    if not isinstance(stored, Mapping) or stored.get("offer_id") != sku:
+        return checked("Прежний выбор аннулирован: изменился артикул. Проверка повторена.")
+    if (stored.get("edition_key") != key or stored.get("license_mark") != _source_mark(license_by)
+            or stored.get("seat_mark") != _source_mark(seat_by)):
+        return checked("Документированное поле изменилось. Прежний выбор аннулирован. Проверка повторена.")
     if not proven:
-        answer, actions = report("Подтверждение не принято: оба условия больше не доказаны для этой карточки.")
-        return PairOutcome(
-            answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
-            actions, seats=seats, clear_pending=True,
-        )
+        return checked("Карточка не изменилась. Открытие недоступно, пока оба условия не подтверждены.")
     lines = [
         f"Открыт вариант {position}. {_card_name(row)}.",
         _edition_line(shown, key),
         _condition_line(license_by, "новая лицензия", "Тип лицензии"),
         _condition_line(seat_by, seat_label, "К-во пользователей"),
-        "Карточка открыта после подтверждения.",
+        "Оба условия снова подтверждены для той же карточки и ревизии. Карточка открыта.",
     ]
     return PairOutcome(
         "\n".join(lines), "answered", _pair_fields(license_checks, seat_checks, sku),
         ({"label": "Отказаться", "message": "Отказаться"},),
-        seats=seats,
-        pending={"offer_id": sku, "position": position, "seats": seats, "edition_key": key},
-        selected_offer_id=sku,
-        offer=row,
-        focus_offer_id=sku,
+        seats=seats, pending=snapshot(), selected_offer_id=sku, offer=row, focus_offer_id=sku,
     )
 
 
