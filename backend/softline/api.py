@@ -19,7 +19,7 @@ from backend.support_workflow.resolver import InvalidTransition, RevisionConflic
 
 from .accounting_family import accounting_request
 from .agent_evidence import assess_rules_selection, cite_rules_fact, exact_sku_license_fallback
-from .catalog_agent import CatalogAgent, catalog_agent_from_env, requirements as agent_requirements
+from .catalog_agent import CatalogAgent, _REQUEST_QUOTE, catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
 from .consultation import _state, consult, keyboard_confirmation
 from .decision import apply_decision
@@ -50,6 +50,14 @@ class Turn(BaseModel):
 class FinishSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
     watermark_event_id: UUID
+
+
+def _private_requirement_handoff(state):
+    return {
+        "path": "A", "status": "unknown", "state": _state(state),
+        "offers": [], "sources": [], "escalate": True,
+        "answer": "Для проверки условий, сохранённых в этом диалоге, передаю запрос менеджеру.",
+    }
 
 
 def _continuation_state(raw):
@@ -441,7 +449,13 @@ def contest_profile(root: Path):
                 and exportable_fact(agent.policy, body.message, measured.manifest()["revision"], result)):
             planning["hosted_context_policy"] = hosted_policy
         agent_previous, context_approved = cloud_history(previous, hosted_policy) if hosted else (previous, True)
+        full_needs = agent_requirements(body.message, previous) if agent is not None else {}
+        wire_needs = agent_requirements(body.message, agent_previous) if hosted else full_needs
+        private_conditions = hosted and full_needs != wire_needs
         local_selection = hosted and selected is not None and not context_approved
+        if result is None and private_conditions and _REQUEST_QUOTE.search(body.message):
+            result = _private_requirement_handoff(state)
+            catalog_mode = "catalog_rules"
         if agent is not None and result is None and not local_selection:
             measured = TimedCatalog(catalog())
             try:
@@ -451,7 +465,12 @@ def contest_profile(root: Path):
                                              **({"report_tool": report_tool} if isinstance(agent, CatalogAgent) else {}))
                 if (hosted and result is not None and type(planning.get("model_calls")) is int
                         and planning["model_calls"] > 0):
-                    planning["hosted_context_policy"] = hosted_policy
+                    if private_conditions and (result.get("quote_calculation") or result.get("assessment")
+                                               or result.get("status") == "results"):
+                        result = _private_requirement_handoff(state)
+                        planning.update(mode="api_degraded", model_applied=False)
+                    else:
+                        planning["hosted_context_policy"] = hosted_policy
             except JournalConflict:
                 raise
             except Exception:
@@ -472,7 +491,7 @@ def contest_profile(root: Path):
         mode = catalog_mode or ("api_agent" if result is not None else "catalog_rules")
         knowledge_lookup = False
         if result is None:
-            needs = agent_requirements(body.message, previous)
+            needs = full_needs if agent is not None else agent_requirements(body.message, previous)
             result = knowledge.answer(body.message) if knowledge and not selected else None
             knowledge_lookup = result is not None
             if knowledge_lookup:
@@ -496,8 +515,10 @@ def contest_profile(root: Path):
                     exact_sku_license_fallback(measured, result, body.message, needs)
                 previous_decision = state.get("decision") if isinstance(state, dict) else None
                 apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
-            if agent is not None:
-                result["agent_requirements"] = needs
+        if agent is not None:
+            result["agent_requirements"] = full_needs
+        if hosted and agent.policy.approves(body.message, (measured or catalog()).manifest()["revision"]):
+            result["hosted_requirements"] = {"policy": hosted_policy, "values": wire_needs}
         continuation = None
         if continuation_enabled and measured is not None and (saved_state := _continuation_state(result["state"])):
             try:

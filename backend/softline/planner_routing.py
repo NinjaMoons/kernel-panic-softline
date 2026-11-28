@@ -30,11 +30,22 @@ def exportable_fact(policy, message, revision, result):
 
 
 def cloud_history(previous, stamp):
-    if not previous or (previous.get("telemetry") or {}).get("hosted_context_policy") == stamp:
+    if not previous:
         return previous, True
-    # These two pointers are used by the server-side support lookup only. Never forward
-    # quantities, pending quotes or candidate IDs derived from a locally handled turn.
-    return {key: previous[key] for key in ("support_topic", "_open_support_case") if key in previous}, False
+    whole = (previous.get("telemetry") or {}).get("hosted_context_policy") == stamp
+    context = dict(previous) if whole else {
+        key: previous[key] for key in ("support_topic", "_open_support_case") if key in previous
+    }
+    # An approved question can establish an exportable requirement even when a native
+    # draft is refused. Its locally found offers and quote state have separate provenance.
+    context.pop("agent_requirements", None)
+    projection = previous.get("hosted_requirements") or {}
+    if projection.get("policy") == stamp:
+        context["agent_requirements"] = projection["values"]
+    elif whole and "hosted_requirements" not in previous:
+        # Native receipts written before separate projections held only the approved context.
+        context["agent_requirements"] = previous.get("agent_requirements", {})
+    return context, whole
 
 
 def hosted_did_not_call(trace):
