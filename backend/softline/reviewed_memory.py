@@ -16,8 +16,7 @@ def _identity(candidate):
     return "sl-field-" + sha256(scope.encode()).hexdigest()[:48]
 
 
-def _current_source(candidate, catalog):
-    source = candidate["source"]
+def _current_source(source, catalog):
     if catalog.manifest()["revision"] != source["revision"]:
         return None
     row = catalog.get(source["offer_id"])
@@ -41,7 +40,7 @@ def _field_label(locator):
 def _standing(source, catalog):
     """matches: the retained field is the live card. changed: the card is still readable but this evidence is not. unavailable: the card cannot be read."""
     try:
-        if _current_source({"source": source}, catalog) is not None:
+        if _current_source(source, catalog) is not None:
             return "matches"
         row = catalog.get(source["offer_id"])
     except (sqlite3.Error, OSError, TypeError, ValueError, KeyError):
@@ -72,9 +71,12 @@ _STALE = {
 class ReviewedMemory:
     """Candidates live in the journal. Reviews and revocations use intel_sources/intel_reviews."""
     def __init__(self, knowledge, journal, catalog):
+        from .memory_layers import upgrade_existing_clusters
         self.knowledge = knowledge
         self.journal = journal
         self.catalog = catalog
+        with journal._db(write=True) as db:
+            upgrade_existing_clusters(db)
         with knowledge.store.transaction(write=True) as db:
             existing = {row["name"] for row in db.execute("PRAGMA table_info(softline_feedback_origins)")}
             for column in ("cluster_id", "offer_id"):
@@ -153,7 +155,7 @@ class ReviewedMemory:
                           expected_active_revision=decision.expected_active_revision, dataset=self.knowledge.store.dataset)
 
     def answer(self, message, catalog, ttl):
-        from .memory_layers import catalog_question_field
+        from .memory_layers import catalog_question_field, retained_source
         # Bound the indexed lookup to identifiers actually present in the message.
         terms = list(dict.fromkeys(t.rstrip(".:") for t in re.findall(r"[\w.:-]{1,128}", message)))[:100]
         if not terms or _redact(message, len(message)) != message:
@@ -168,20 +170,22 @@ class ReviewedMemory:
                         AND EXISTS (SELECT 1 FROM intel_reviews r WHERE r.revision=s.revision AND r.kind='kb'
                                     AND r.source_id=s.source_id AND r.decision='publish' AND r.at>=?)""",
                                (catalog.manifest()["revision"], *terms, since)).fetchall()
+        scoped = [(row, field) for row in found if (field := catalog_question_field(message, row["offer_id"]))]
+        if not scoped:
+            return None
         matches = []
-        for row in found:
-            field = catalog_question_field(message, row["offer_id"])
-            if not field:
-                continue
-            candidates = self._candidates(row["cluster_id"])
-            if candidates and candidates[0]["source"]["locator"] == field:
-                matches.append((row, candidates[0]))
+        cutoff = self.journal._cutoff(self.journal.clock())
+        with self.journal._db() as db:
+            db.execute("BEGIN")
+            for row, field in scoped:
+                source = retained_source(db, row["cluster_id"], cutoff)
+                if source and source["locator"] == field:
+                    matches.append((row, source))
         if len(matches) != 1:
             return None
-        entry, candidate = matches[0]
-        if not _current_source(candidate, catalog):
+        entry, source = matches[0]
+        if not _current_source(source, catalog):
             return None
-        source = candidate["source"]
         label = source["locator"].rsplit("/", 1)[-1]
         label = {"version": "Версия"}.get(label, label)
         return {"path": "C", "status": "answered", "offers": [], "answer": f"{label}: {source['value']}.",

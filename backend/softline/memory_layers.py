@@ -125,6 +125,12 @@ def _schema(db):
     """)
     if "event_ids" not in {row[1] for row in db.execute("PRAGMA table_info(softline_memory_cluster_sources)")}:
         db.execute("ALTER TABLE softline_memory_cluster_sources ADD COLUMN event_ids TEXT NOT NULL DEFAULT '[]'")
+    db.execute("CREATE INDEX IF NOT EXISTS softline_memory_source_cluster ON softline_memory_cluster_sources(cluster_id)")
+
+
+def upgrade_existing_clusters(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='softline_memory_clusters'").fetchone():
+        _schema(db)
 
 
 def _source_candidate(payload):
@@ -242,27 +248,44 @@ def drop_orphaned_clusters(db) -> int:
     """).rowcount
 
 
+_RETAINED_ORIGINS = """
+    FROM softline_memory_clusters c JOIN softline_memory_cluster_sources s USING(cluster_id)
+    JOIN softline_session_memory m ON m.owner_hash=s.owner_hash AND m.session_id=s.session_id AND m.state='done'
+    JOIN json_each(s.event_ids) e JOIN softline_journal j ON j.event_id=e.value
+      AND j.owner_hash=s.owner_hash AND j.session_id=s.session_id
+    WHERE json_extract(c.candidate,'$.offer_id') IS NOT NULL AND (? IS NULL OR j.created_at>=?)
+"""
+
+
+def _candidates_available(db):
+    return ("candidate" in {row[1] for row in db.execute("PRAGMA table_info(softline_memory_clusters)")}
+            and db.execute("SELECT 1 FROM sqlite_master WHERE name='softline_session_memory'").fetchone() is not None)
+
+
+def retained_source(db, cluster_id, cutoff):
+    """The buyer needs one retained exact origin. Frequency, trend and conflicts belong to review."""
+    if not isinstance(cluster_id, str) or not re.fullmatch(r"[0-9a-f]{64}", cluster_id) or not _candidates_available(db):
+        return None
+    row = db.execute("SELECT c.candidate " + _RETAINED_ORIGINS + " AND c.cluster_id=? LIMIT 1",
+                     (cutoff, cutoff, cluster_id)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
 def list_draft_candidates(db, *, limit=50, cluster_id=None, cutoff=None, exclude=()):
     """Manager-only candidates with exact retained origins. No effect on customer retrieval."""
     if type(limit) is not int or not 1 <= limit <= 200:
         raise ValueError("Candidate page size must be between 1 and 200")
     if cluster_id is not None and (not isinstance(cluster_id, str) or not re.fullmatch(r"[0-9a-f]{64}", cluster_id)):
         return []
-    if "candidate" not in {row[1] for row in db.execute("PRAGMA table_info(softline_memory_clusters)")}:
+    if not _candidates_available(db):
         return []
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='softline_session_memory'").fetchone():
-        return []
-    rows = db.execute("""
+    rows = db.execute(f"""
         WITH retained AS (
           SELECT c.cluster_id, c.candidate, c.questions, COUNT(*) AS frequency, COUNT(DISTINCT s.rowid) AS sessions,
                  MIN(j.created_at) AS first_seen, MAX(j.created_at) AS last_seen,
                  MIN(j.event_id) AS origin, SUM(julianday(j.created_at) >= julianday('now','-7 days')) AS recent,
                  SUM(julianday(j.created_at) BETWEEN julianday('now','-14 days') AND julianday('now','-7 days')) AS previous
-          FROM softline_memory_clusters c JOIN softline_memory_cluster_sources s USING(cluster_id)
-          JOIN softline_session_memory m ON m.owner_hash=s.owner_hash AND m.session_id=s.session_id AND m.state='done'
-          JOIN json_each(s.event_ids) e JOIN softline_journal j ON j.event_id=e.value
-            AND j.owner_hash=s.owner_hash AND j.session_id=s.session_id
-          WHERE json_extract(c.candidate,'$.offer_id') IS NOT NULL AND (? IS NULL OR j.created_at>=?)
+          {_RETAINED_ORIGINS}
           GROUP BY c.cluster_id
         )
         SELECT r.*, EXISTS (
