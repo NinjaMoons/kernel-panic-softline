@@ -60,6 +60,12 @@ def _catalog_origins(raw):
 
 def _ensure(db):
     db.execute(_CASE_SCHEMA)
+    # The journal can evict an event through erasure, retention or its row cap.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS softline_manager_case_expire
+                  AFTER DELETE ON softline_journal
+                  BEGIN DELETE FROM softline_manager_cases WHERE case_id=OLD.event_id; END""")
+    db.execute("""DELETE FROM softline_manager_cases WHERE NOT EXISTS
+                  (SELECT 1 FROM softline_journal j WHERE j.event_id=softline_manager_cases.case_id)""")
 
 
 def _load_event(journal: ConsultationJournal, db, event_id: UUID):
