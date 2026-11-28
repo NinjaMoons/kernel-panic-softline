@@ -173,14 +173,14 @@ class GeminiTools:
                         or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw["name"])):
                     raise ResponsesError("invalid_tool_call", request_id, usage)
                 if calls and (len(calls) >= MAX_PARALLEL_READS or raw["name"] != "read" or calls[0].name != "read"):
-                    raise ResponsesError("invalid_tool_call", request_id, usage)
+                    raise ResponsesError("invalid_tool_call", request_id, usage, phase="unsupported_batch")
                 ref = raw.get("id", raw["name"])
                 args = raw.get("args", {})
                 if not isinstance(ref, str) or not ref or not isinstance(args, dict):
                     raise ResponsesError("invalid_tool_call", request_id, usage)
                 if "id" in raw:
                     if ref in provider_ids:
-                        raise ResponsesError("invalid_tool_call", request_id, usage)
+                        raise ResponsesError("invalid_tool_call", request_id, usage, phase="duplicate_call_id")
                     provider_ids.add(ref)
                 calls.append(NativeCall(ref, raw["name"], json.dumps(args)))
             if isinstance(part.get("text"), str) and not part.get("thought"):

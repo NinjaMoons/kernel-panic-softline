@@ -46,7 +46,8 @@ _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request", "manager_reply"
 _TELEMETRY = {
     "repeated_tool": {"search", "read", "check", "draft", "handoff"},
     "provider_error_phase": {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout",
-                             "remote_protocol", "proxy", "connect", "read", "write", "network", "http_5xx"},
+                             "remote_protocol", "proxy", "connect", "read", "write", "network", "http_5xx",
+                             "unsupported_batch", "duplicate_call_id"},
     "mode": {"catalog_rules", "catalog_verified_fact", "local_model", "model_fallback", "reviewed_knowledge", "reviewed_memory", "question_hint",
              "api_agent", "api_degraded", "open_weight_agent", "open_weight_degraded"},
     "model_status": {
@@ -221,6 +222,8 @@ def _approved_telemetry(raw):
             raw.get("answer_assembly"), {"server_from_native_check", "server_price_recovery"})) else {}),
         **{key: _count(raw.get(key)) for key in ("retrieval_calls", "model_calls", "input_tokens", "output_tokens")},
         **({"native_retry_count": 1} if raw.get("provider") == "ollama" and type(raw.get("native_retry_count")) is int and raw["native_retry_count"] == 1 else {}),
+        **({"parallel_read_rounds": raw["parallel_read_rounds"]} if google
+           and type(raw.get("parallel_read_rounds")) is int and 1 <= raw["parallel_read_rounds"] <= 3 else {}),
         **{key: _milliseconds(raw.get(key)) for key in ("retrieval_ms", "model_ms", "elapsed_ms")},
         "model": _identifier(raw.get("model")),
         "provider_cost_usd": _cost(raw.get("provider_cost_usd")),

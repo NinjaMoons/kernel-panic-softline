@@ -739,6 +739,7 @@ class CatalogAgent:
                         trace["model_status"] = "no_progress"
                         break
                     seen.update(signatures)
+                    trace["parallel_read_rounds"] = trace.get("parallel_read_rounds", 0) + 1
                     outputs = {}
                     for call, proposal in zip(turn.calls, reads, strict=True):
                         args = proposal.arguments
