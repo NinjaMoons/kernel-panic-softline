@@ -15,6 +15,7 @@ import {
 } from './sessionJournal';
 import { DialogHistory } from './DialogHistory';
 import { ConsultActivity } from './ConsultActivity';
+import { AnswerTrace } from './AnswerTrace';
 import { AssessmentPanel, validAssessment, type Assessment, type EvidenceSource } from './AssessmentPanel';
 import { SessionFinishControls } from './SessionFinishControls';
 import { CompareOfferPair } from './CompareOfferPair';
@@ -79,7 +80,7 @@ type Consultation = {
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
   journal?: { status: 'saved' | 'unavailable'; event_id?: string; manager_request?: boolean };
-  telemetry?: { model?: string; model_applied?: boolean; mode?: string; answer_assembly?: string };
+  telemetry?: { model?: string; model_applied?: boolean; mode?: string; answer_assembly?: string; tool_observations?: unknown };
 };
 
 type Turn = {
@@ -981,6 +982,7 @@ export function SoftlineChat() {
               })}
             </ul>}
             <AnswerOrigin response={response} />
+            <AnswerTrace observations={response.telemetry?.tool_observations} />
           </div>
         </div>)}
         {sending && <p className="sl-wait" role="status">Ищем по каталогу…</p>}

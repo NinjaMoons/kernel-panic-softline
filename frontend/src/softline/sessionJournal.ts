@@ -1,5 +1,6 @@
 /** Client helpers for optional Softline journal restore. sessionStorage holds only a dialog UUID. */
 import { catalogFieldReceipts, type CatalogFieldReceipt } from './CatalogSourceFacts';
+import { safeToolObservations } from './AnswerTrace';
 
 export const SESSION_STORAGE_KEY = 'softline.journal.sessionId';
 
@@ -16,7 +17,7 @@ export type JournalEvent = {
   actor_role?: unknown;
   path?: unknown;
   sources?: unknown;
-  telemetry?: { mode?: unknown };
+  telemetry?: { mode?: unknown; tool_observations?: unknown };
   reply_to_event_id?: string;
 };
 
@@ -35,6 +36,7 @@ export type MemoryStatus = {
 export type RestoredTurn = {
   message: string;
   response: { answer: string; state: undefined; offers: []; sources?: CatalogFieldReceipt[];
+    telemetry?: { tool_observations: ReturnType<typeof safeToolObservations> };
     journal?: { status: 'saved'; event_id: string; manager_request: true } };
   manager?: boolean;
   managerEventId?: string;
@@ -96,9 +98,11 @@ export function turnsFromJournalEvents(events: JournalEvent[]): RestoredTurn[] {
       && ['catalog_rules', 'catalog_verified_fact', 'api_agent', 'api_degraded', 'open_weight_agent',
         'open_weight_degraded', 'open_weight_schema_agent'].includes(event.telemetry.mode);
     const receipts = catalogAnswer ? catalogFieldReceipts(event.sources) : [];
+    const steps = safeToolObservations(event.telemetry?.tool_observations);
     turns.push({
       message: event.question,
       response: { answer, state: undefined, offers: [], ...(receipts.length ? { sources: receipts } : {}),
+        ...(steps.length ? { telemetry: { tool_observations: steps } } : {}),
         ...(event.outcome === 'manager_request' && event.event_id
         ? { journal: { status: 'saved' as const, event_id: event.event_id, manager_request: true as const } } : {}) },
     });
