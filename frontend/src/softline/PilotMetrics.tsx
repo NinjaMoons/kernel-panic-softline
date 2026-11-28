@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api, errorText } from '../api';
+import { DemandGroups } from './DemandGroups';
 
 const modeLabels = {
   catalog: 'Поиск по каталогу', cloud_model: 'Облачная модель', local_model: 'Локальная модель',
@@ -29,7 +30,8 @@ export function PilotMetrics() {
     }
   }
   const date = (stamp: string) => new Date(stamp).toLocaleDateString('ru-RU');
-  return <section className="panel pad" aria-label="Показатели пилота">
+  return <>
+  <section className="panel pad" aria-label="Показатели пилота">
     <h2>Показатели пилота</h2>
     <button type="button" className="secondary" disabled={busy} onClick={() => void refresh()}>
       {busy ? 'Загружаем…' : snapshot ? 'Обновить показатели' : 'Загрузить показатели'}
@@ -52,5 +54,7 @@ export function PilotMetrics() {
         .filter(mode => snapshot.modes[mode] > 0)
         .map(mode => <li key={mode}>{modeLabels[mode]} — {snapshot.modes[mode]}</li>)}</ul>
     </>}
-  </section>;
+  </section>
+  <DemandGroups />
+  </>;
 }
