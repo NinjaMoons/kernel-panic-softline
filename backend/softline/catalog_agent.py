@@ -190,7 +190,8 @@ def catalog_agent_from_env():
         from .ollama_tools_runtime import OllamaTools
         provider = OllamaTools(os.environ["IK5_SOFTLINE_MODEL"],
                                port=int(os.getenv("IK5_SOFTLINE_OLLAMA_PORT", "11434")),
-                               expected_digest=os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST"))
+                               expected_digest=os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST"),
+                               retry_missing_native=os.getenv("IK5_SOFTLINE_OLLAMA_NATIVE_RETRY") == "1")
         if discovery:
             policy = LocalDiscovery(provider, os.getenv("IK5_SOFTLINE_LOCAL_REVISION", ""))
         return CatalogAgent(provider, None, None, policy)
@@ -599,7 +600,8 @@ class CatalogAgent:
                 trace.update(provider_request_id=turn.request_id, provider_response_id=turn.response_id)
                 if not local and cost is None:
                     raise BudgetStop("unresolved_usage")
-                if local and (turn.reason == "missing_native_call" or trace.get("native_retry_count")):
+                if local and getattr(self.provider, "retry_missing_native", False) and (
+                        turn.reason == "missing_native_call" or trace.get("native_retry_count")):
                     from .ollama_tools_runtime import NATIVE_RETRY_GUIDANCE
                     prompt = prompt.removesuffix(NATIVE_RETRY_GUIDANCE)
                     if turn.reason == "missing_native_call" and not trace.get("native_retry_count") and step + 1 < MAX_STEPS:

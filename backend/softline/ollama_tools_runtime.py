@@ -60,7 +60,7 @@ class OllamaTools:
     effort = None
 
     def __init__(self, model, *, port=11434, expected_digest=None, max_output_tokens=256, timeout=120,
-                 transport: httpx.BaseTransport | None = None):
+                 transport: httpx.BaseTransport | None = None, retry_missing_native=False):
         if (not isinstance(model, str) or not _NAME.fullmatch(model) or "cloud" in model.casefold()
                 or model.startswith(("/", ".")) or "//" in model or ".." in model):
             raise ValueError("invalid_local_model")
@@ -72,6 +72,7 @@ class OllamaTools:
                 or not math.isfinite(timeout) or not 0 < timeout <= 180):
             raise ValueError("invalid_local_limits")
         self.model = model
+        self.retry_missing_native = retry_missing_native
         self.max_output_tokens = max_output_tokens
         self.expected_digest = expected_digest
         self.active_digest = None
