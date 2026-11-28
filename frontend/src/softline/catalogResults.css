@@ -1,0 +1,109 @@
+/* Карточки каталога, сравнение и основание ответа. Только оформление: разметка, роли и тексты не менялись.
+   Анимации лёгкие (opacity/transform, 180 мс) и выключаются при prefers-reduced-motion.
+   Шрифт: Onest (SIL OFL), если подключён корнем, иначе системный. Цвета — временные #b82037/#272630 до официального комплекта. */
+.sl-client-workspace {
+  --sl-font: "Onest", "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+  --sl-ink: #272630;
+  --sl-ink-2: #5a5762;
+  --sl-line: #dfdce0;
+  --sl-card: #ffffff;
+  --sl-accent: #b82037;
+  --sl-ok: #1f6b4a;
+  --sl-ok-bg: #eef7f2;
+  --sl-warn: #7a5a00;
+  --sl-warn-bg: #fbf5e4;
+  --sl-bad: #a4192d;
+  --sl-bad-bg: #fcecef;
+}
+
+/* ——— карточка варианта ——— */
+.sl-client-workspace .sl-offer {
+  position: relative;
+  gap: .6rem;
+  padding: 16px 18px 16px 20px;
+  background: var(--sl-card);
+  border: 1px solid var(--sl-line);
+  border-radius: 12px;
+  font-family: var(--sl-font);
+  font-size: .94rem;
+  line-height: 1.45;
+  color: var(--sl-ink);
+  box-shadow: 0 1px 0 #2726300a;
+  animation: sl-rise .18s ease-out both;
+}
+.sl-client-workspace .sl-offer::before {
+  content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px;
+  border-radius: 0 3px 3px 0; background: var(--sl-line);
+}
+.sl-client-workspace .sl-offer-selected { border-color: var(--sl-accent); background: #fff; }
+.sl-client-workspace .sl-offer-selected::before { background: var(--sl-accent); }
+.sl-client-workspace .sl-offer-info { gap: 4px; }
+.sl-client-workspace .sl-offer-info > span { font-size: .78rem; font-weight: 500; letter-spacing: .02em; color: var(--sl-ink-2); }
+.sl-client-workspace .sl-offer-info > strong, .sl-client-workspace .sl-offer h3, .sl-client-workspace .sl-offer h4 {
+  font-size: 1.04rem; font-weight: 650; line-height: 1.3; color: var(--sl-ink); margin: 0;
+}
+.sl-client-workspace .sl-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 2px 0; }
+.sl-client-workspace .sl-facts dt { color: var(--sl-ink-2); font-size: .8rem; }
+.sl-client-workspace .sl-facts dd { margin: 0; font-weight: 550; }
+.sl-client-workspace .sl-price { display: flex; align-items: baseline; gap: 8px; margin: 0; }
+.sl-client-workspace .sl-price strong { font-size: 1.28rem; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+.sl-client-workspace .sl-price span { color: var(--sl-ink-2); font-size: .8rem; }
+.sl-client-workspace .sl-offer .muted { color: var(--sl-ink-2); }
+.sl-client-workspace .sl-offer a { color: var(--sl-accent); text-underline-offset: 3px; font-weight: 550; }
+.sl-client-workspace .sl-offer a:hover { color: #8d1628; }
+.sl-client-workspace .sl-offers { display: grid; gap: 12px; }
+@media (min-width: 900px) { .sl-client-workspace .sl-offers { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* ——— действия на карточке ——— */
+.sl-client-workspace .sl-offer-actions button, .sl-client-workspace .sl-offer button {
+  min-height: 40px; padding: 8px 14px; border-radius: 8px; font: 600 .88rem/1.2 var(--sl-font);
+  border: 1px solid var(--sl-line); background: #fff; color: var(--sl-ink); cursor: pointer;
+  transition: background-color .15s, border-color .15s, color .15s;
+}
+.sl-client-workspace .sl-offer button:hover:not(:disabled) { border-color: var(--sl-accent); color: var(--sl-accent); }
+.sl-client-workspace .sl-offer button:focus-visible, .sl-client-workspace .sl-compare-pick button:focus-visible,
+.sl-client-workspace .sl-comparison-actions button:focus-visible { outline: 3px solid #b8203766; outline-offset: 2px; }
+.sl-client-workspace .sl-offer-selected button:not(.secondary) { background: var(--sl-accent); border-color: var(--sl-accent); color: #fff; }
+
+/* ——— сравнение двух позиций ——— */
+.sl-client-workspace [aria-label="Сравнение двух позиций"] { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.sl-client-workspace [aria-label="Сравнение двух позиций"] button {
+  min-height: 40px; padding: 8px 14px; border-radius: 99px; font: 600 .86rem/1.2 var(--sl-font);
+  border: 1px solid var(--sl-line); background: #fff; color: var(--sl-ink); cursor: pointer;
+}
+.sl-client-workspace [aria-label="Сравнение двух позиций"] button[aria-pressed="true"] { background: var(--sl-ink); border-color: var(--sl-ink); color: #fff; }
+.sl-client-workspace [aria-label="Сравнение двух позиций"] button:last-child:not(:disabled) { background: var(--sl-accent); border-color: var(--sl-accent); color: #fff; margin-left: auto; }
+.sl-client-workspace [aria-label="Сравнение двух позиций"] button:disabled { opacity: .5; cursor: not-allowed; }
+.sl-client-workspace .sl-comparison { width: 100%; border-collapse: collapse; font-family: var(--sl-font); font-size: .9rem; background: #fff; border: 1px solid var(--sl-line); border-radius: 12px; overflow: hidden; }
+.sl-client-workspace .sl-comparison caption { text-align: left; padding: 12px 14px; font-weight: 650; }
+.sl-client-workspace .sl-comparison th, .sl-client-workspace .sl-comparison td { padding: 10px 14px; border-top: 1px solid var(--sl-line); text-align: left; vertical-align: top; }
+.sl-client-workspace .sl-comparison th:first-child { width: 28%; color: var(--sl-ink-2); font-weight: 550; background: #faf9f8; }
+.sl-client-workspace .sl-comparison tbody tr:nth-child(even) td { background: #fcfbfa; }
+@media (max-width: 560px) { .sl-client-workspace .sl-comparison { display: block; overflow-x: auto; } }
+
+/* ——— основание ответа ——— */
+.sl-client-workspace .sl-assessment {
+  margin-top: 12px; padding: 14px 16px; border: 1px solid var(--sl-line); border-radius: 12px; background: #fff;
+  font-family: var(--sl-font); color: var(--sl-ink); animation: sl-rise .18s ease-out both;
+}
+.sl-client-workspace .sl-assessment-verdict { margin: 0 0 6px; font-size: .98rem; font-weight: 650; }
+.sl-client-workspace .sl-assessment h4 { margin: 12px 0 4px; font-size: .78rem; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--sl-ink-2); }
+.sl-client-workspace .sl-assessment ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.sl-client-workspace .sl-assessment li { padding: 8px 12px; border-radius: 8px; border-left: 3px solid var(--sl-ok); background: var(--sl-ok-bg); }
+.sl-client-workspace .sl-assessment h4:nth-of-type(2) + ul li { border-left-color: var(--sl-bad); background: var(--sl-bad-bg); }
+.sl-client-workspace .sl-assessment h4:nth-of-type(3) + ul li { border-left-color: var(--sl-warn); background: var(--sl-warn-bg); }
+.sl-client-workspace .sl-assessment-conflict { color: var(--sl-bad); }
+.sl-client-workspace .sl-assessment a { color: var(--sl-accent); font-weight: 550; }
+.sl-client-workspace .sl-assessment .muted { color: var(--sl-ink-2); }
+.sl-client-workspace .sl-assessment button { margin-top: 10px; min-height: 40px; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--sl-accent); background: #fff; color: var(--sl-accent); font: 600 .88rem/1.2 var(--sl-font); cursor: pointer; }
+.sl-client-workspace .sl-assessment button:hover { background: var(--sl-accent); color: #fff; }
+
+/* ——— источники ——— */
+.sl-client-workspace .sl-sources summary { cursor: pointer; font: 600 .86rem var(--sl-font); color: var(--sl-ink-2); padding: 6px 0; }
+.sl-client-workspace .sl-sources ul { margin: 6px 0 0; padding-left: 18px; }
+
+@keyframes sl-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .sl-client-workspace .sl-offer, .sl-client-workspace .sl-assessment { animation: none; }
+  .sl-client-workspace .sl-offer button { transition: none; }
+}
