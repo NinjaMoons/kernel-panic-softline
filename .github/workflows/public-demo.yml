@@ -1,0 +1,27 @@
+name: Jury demo
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements.txt
+      - run: npm --prefix frontend ci && npm --prefix frontend run build
+      - run: python -m pytest -q tests
+      - name: Check the public synthetic application
+        run: |
+          python -m deploy.softline_jury_demo --port 18726 > "$RUNNER_TEMP/jury-service.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:18726/api/health -o "$RUNNER_TEMP/health.json"
+          python -c "import json, os; data=json.load(open(os.environ['RUNNER_TEMP']+'/health.json')); assert data['catalog']['count']==5 and data['features']['model'] is False"
+          curl -fsS http://127.0.0.1:18726/softline > /dev/null
