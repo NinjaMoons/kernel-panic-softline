@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { api, ApiError, errorText } from '../api';
 import { isSessionUuid } from './sessionJournal';
 import { RepeatedCatalogGaps } from './RepeatedCatalogGaps';
+import { ReplyTimer, useReplyTimer } from './ReplyTimer';
 import {
   currentReceiptEpoch, forgetStoredQuoteRequestId, readStoredQuoteRequestId, rememberVerifiedQuoteRequestId,
 } from './quoteReceipt';
@@ -441,15 +442,25 @@ type ManagerCard = {
   document_status: 'current' | 'recheck' | 'none';
   next_step: string;
   zero_touch: boolean;
+  human_actions: number;
+  timed_actions: number;
+  observed_active_seconds: number | null;
 };
 
-function ClientReply({ eventId, onReplied, showGoal }: { eventId: string; onReplied: () => void; showGoal?: boolean }) {
+type ReplyCardProps = { eventId: string; onReplied: () => void; showGoal?: boolean };
+
+function ClientReply(props: ReplyCardProps) {
+  return <ReplyForm key={props.eventId} {...props} />;
+}
+
+function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
   const [card, setCard] = useState<ManagerCard | null>(null);
   const [text, setText] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const requestId = useRef<string | undefined>(undefined);
+  const pending = useRef<{ request_id: string; revision: number; action: 'reply'; text: string; active_seconds: number | null }>();
+  const timer = useReplyTimer();
 
   useEffect(() => {
     let alive = true;
@@ -467,15 +478,20 @@ function ClientReply({ eventId, onReplied, showGoal }: { eventId: string; onRepl
   async function send(event: FormEvent) {
     event.preventDefault();
     if (!card || busy || !text.trim()) return;
-    if (!requestId.current) requestId.current = crypto.randomUUID();
+    const seconds = timer.pause();
+    if (!pending.current || pending.current.text !== text.trim() || pending.current.revision !== card.revision) {
+      pending.current = { request_id: crypto.randomUUID(), revision: card.revision,
+        action: 'reply', text: text.trim(), active_seconds: seconds };
+    }
     setBusy(true);
     setError('');
     try {
       const saved = await api<{ answer: string; replayed: boolean; zero_touch: boolean }>(
         `/api/softline/journal/manager/cases/${eventId}/operator`,
-        { request_id: requestId.current, revision: card.revision, action: 'reply', text: text.trim() },
+        pending.current,
       );
-      requestId.current = undefined;
+      pending.current = undefined;
+      timer.clear();
       setText('');
       setNotice(saved.replayed
         ? 'Этот ответ уже записан в сессию клиента.'
@@ -491,7 +507,9 @@ function ClientReply({ eventId, onReplied, showGoal }: { eventId: string; onRepl
   }
 
   if (!card && !error) return <p role="status">Открываем карточку обращения…</p>;
-  return <form onSubmit={send}>
+  return <form onSubmit={send} onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) timer.pause();
+  }}>
     {error && <p role="alert">{error}</p>}
     {card && <>
       {showGoal && card.goal && <p>Запрос клиента — {card.goal}</p>}
@@ -500,9 +518,15 @@ function ClientReply({ eventId, onReplied, showGoal }: { eventId: string; onRepl
       {card.document_status === 'recheck' && <p role="alert">Документ изменился. Прежний вывод нельзя повторить без новой проверки.</p>}
       {card.verified.map((source, index) => <p key={index}>Проверенный источник — {source.url} · {source.revision}</p>)}
       <p>Участие человека учитывается отдельно. Это не автоматическое закрытие.</p>
+      {card.timed_actions > 0 && <p>Учтено {card.observed_active_seconds} с для {card.timed_actions} из {card.human_actions} ответов.</p>}
+      {!card.zero_touch && <ReplyTimer timer={timer} disabled={busy || !!pending.current} />}
     </>}
     <label>Ответ этому клиенту <textarea value={text} maxLength={1200} disabled={busy}
-      onChange={event => setText(event.currentTarget.value)} /></label>
+      onChange={event => {
+        const value = event.currentTarget.value;
+        if (pending.current && pending.current.text !== value.trim()) pending.current = undefined;
+        setText(value);
+      }} /></label>
     <button type="submit" disabled={busy || !card || !text.trim() || card.zero_touch}>Записать в сессию клиента</button>
     {notice && <p role="status">{notice}</p>}
   </form>;

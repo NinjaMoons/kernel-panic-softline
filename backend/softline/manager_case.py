@@ -12,6 +12,8 @@ from hashlib import sha256
 import json
 from uuid import UUID
 
+from pydantic import Field
+
 from backend.intent import fold
 from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
@@ -40,6 +42,30 @@ _CATALOG_GAPS = CAPABILITY_LABELS | {
     "число пользователей", "число устройств", "единица для выбранного количества",
     "противоречивые сведения о единице цены",
 }
+
+
+class SoftlineOperatorCommand(OperatorCommand):
+    active_seconds: int | None = Field(default=None, strict=True, ge=0, le=86_400)
+
+
+def _setup_reply_timing(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS softline_manager_reply_timing (
+        event_id TEXT PRIMARY KEY, case_id TEXT NOT NULL, action_number INTEGER NOT NULL,
+        revision INTEGER NOT NULL, waiting_seconds INTEGER NOT NULL, active_seconds INTEGER,
+        UNIQUE(case_id, action_number))""")
+    # Journal storage is also used without foreign_keys enabled. Erasure, retention and
+    # max-entry purges all delete the source rows in this same transaction.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS softline_remove_reply_timing AFTER DELETE ON softline_journal
+        BEGIN DELETE FROM softline_manager_reply_timing WHERE event_id=OLD.event_id OR case_id=OLD.event_id; END""")
+
+
+def _timing(db, case_id, actions):
+    count, seconds = db.execute("""SELECT COUNT(active_seconds), SUM(active_seconds)
+        FROM softline_manager_reply_timing WHERE case_id=? AND action_number<=?""", (case_id, actions)).fetchone()
+    complete = bool(actions and count == actions)
+    coverage = "all_replies_timed" if complete else "some_replies_timed" if count else "unmeasured"
+    return {"active_seconds": seconds if complete else None, "observed_active_seconds": seconds,
+            "timed_actions": count, "timing_coverage": coverage}
 
 
 @dataclass
@@ -131,7 +157,7 @@ def _waiting(journal: ConsultationJournal, created_at: str) -> int:
     return max(0, int((current - start).total_seconds()))
 
 
-def _card(row, body, case, document_status: str) -> dict:
+def _card(row, body, case, document_status: str, timing: dict) -> dict:
     sources = body.get("sources") if isinstance(body.get("sources"), list) else []
     context = body.get("_manager_context") or {}
     pending = [f"{offer_id} — {', '.join(fields)}" for offer_id, fields in context.items() if fields]
@@ -158,12 +184,12 @@ def _card(row, body, case, document_status: str) -> dict:
         "human_actions": case["human_actions"],
         "corrections": case["corrections"],
         "waiting_seconds": case["waiting_seconds"],
-        "active_seconds": None,
+        **timing,
         "zero_touch": False,
     }
 
 
-def _metrics(case, event, *, replayed: bool) -> dict:
+def _metrics(case, event, timing, *, replayed: bool) -> dict:
     return {
         "event_id": event["event_id"],
         "session_id": event["session_id"],
@@ -172,7 +198,7 @@ def _metrics(case, event, *, replayed: bool) -> dict:
         "human_actions": case["human_actions"],
         "corrections": case["corrections"],
         "waiting_seconds": case["waiting_seconds"],
-        "active_seconds": None,
+        **timing,
         "zero_touch": False,
         "replayed": replayed,
     }
@@ -185,6 +211,7 @@ class ManagerCases:
         self.journal = journal
         with journal._db(write=True) as db:
             _ensure(db)
+            _setup_reply_timing(db)
 
     def repeated_catalog_gaps(self, offset=0, limit=20):
         """Counts over current open cases, never clients' questions, terms, answers or values."""
@@ -249,7 +276,8 @@ class ManagerCases:
             case = db.execute(
                 "SELECT * FROM softline_manager_cases WHERE case_id=?", (row["event_id"],),
             ).fetchone()
-        return _card(row, body, case, _document_status(body.get("sources")))
+            timing = _timing(db, row["event_id"], case["human_actions"])
+        return _card(row, body, case, _document_status(body.get("sources")), timing)
 
     def reply(self, event_id: UUID, command: OperatorCommand) -> dict:
         if command.action != "reply":
@@ -262,14 +290,32 @@ class ManagerCases:
             if case is None:
                 raise RevisionConflict("Сначала откройте карточку обращения.")
             request_id = str(command.request_id)
-            if case["reply_request_id"] == request_id:
+            active = getattr(command, "active_seconds", None)
+            prior = db.execute("""SELECT t.* FROM softline_journal j
+                LEFT JOIN softline_manager_reply_timing t ON t.event_id=j.event_id
+                WHERE j.owner_hash=? AND j.session_id=? AND j.request_id=?""",
+                (row["owner_hash"], row["session_id"], request_id)).fetchone()
+            if prior is not None or case["reply_request_id"] == request_id:
+                if prior is None:
+                    raise RevisionConflict("Сохранённый ответ больше недоступен.")
+                if prior["case_id"] is None:
+                    if case["reply_request_id"] != request_id or active is not None:
+                        raise RevisionConflict("Запрос уже использован.")
+                    receipt_case = case  # Pre-timer deployments kept only the latest case counters.
+                else:
+                    if (prior["case_id"] != row["event_id"] or active != prior["active_seconds"] or
+                            command.revision != prior["revision"] - 1):
+                        raise RevisionConflict("Запрос уже использован с другими параметрами.")
+                    receipt_case = {"revision": prior["revision"], "human_actions": prior["action_number"],
+                                    "corrections": prior["action_number"] - 1, "waiting_seconds": prior["waiting_seconds"]}
                 event = self.journal._append(
                     db, row["owner_hash"], row["session_id"], command.request_id, body.get("question") or "",
                     _reply_result(body, command.text, row["session_id"]),
                     "manager_reply",
                     _carried_continuation(self.journal, db, row["owner_hash"], row["session_id"]),
                 )
-                return _metrics(case, event, replayed=True)
+                timing = _timing(db, row["event_id"], receipt_case["human_actions"])
+                return _metrics(receipt_case, event, timing, replayed=True)
             if case["revision"] != command.revision:
                 raise RevisionConflict("Карточка изменилась. Откройте её заново.")
             basis = _basis(self.journal, db, row["owner_hash"], row["session_id"])
@@ -283,6 +329,8 @@ class ManagerCases:
                 "manager_reply",
                 _carried_continuation(self.journal, db, row["owner_hash"], row["session_id"]),
             )
+            if not db.execute("SELECT 1 FROM softline_journal WHERE event_id=?", (row["event_id"],)).fetchone():
+                raise RevisionConflict("Обращение больше не помещается в журнал. Обновите очередь.")
             waiting = _waiting(self.journal, row["created_at"])
             correction = 1 if case["reply_request_id"] else 0
             db.execute("""
@@ -294,4 +342,8 @@ class ManagerCases:
             case = db.execute(
                 "SELECT * FROM softline_manager_cases WHERE case_id=?", (row["event_id"],),
             ).fetchone()
-        return _metrics(case, event, replayed=False)
+            db.execute("""INSERT INTO softline_manager_reply_timing
+                (event_id,case_id,action_number,revision,waiting_seconds,active_seconds) VALUES(?,?,?,?,?,?)""",
+                (event["event_id"], row["event_id"], case["human_actions"], case["revision"], waiting, active))
+            timing = _timing(db, row["event_id"], case["human_actions"])
+        return _metrics(case, event, timing, replayed=False)
