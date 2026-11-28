@@ -23,6 +23,7 @@ from .catalog_agent import CatalogAgent, _REQUEST_QUOTE, catalog_agent_from_env,
 from .chat_history import mount_chat_history
 from .consultation import _state, consult, keyboard_confirmation
 from .decision import apply_decision
+from .quote_intent import describe_selected_quote
 from . import comparison_resume, family_choice
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
@@ -587,6 +588,14 @@ def contest_profile(root: Path):
                     exact_sku_license_fallback(measured, result, body.message, needs)
                 previous_decision = state.get("decision") if isinstance(state, dict) else None
                 apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
+                if (mode == "catalog_rules" and quote_enabled and _REQUEST_QUOTE.search(body.message)
+                        and not planning.get("model_applied")):
+                    quote_selection = selected
+                    if not quote_selection and owner_session and isinstance(state, dict):
+                        previous_sku = state.get("selected_offer_id")
+                        if isinstance(previous_sku, str) and offered_source(previous_sku):
+                            quote_selection = previous_sku
+                    describe_selected_quote(result, body.message, quote_selection, quote_enabled)
         if agent is not None:
             result["agent_requirements"] = full_needs
         if hosted and agent.policy.approves(body.message, (measured or catalog()).manifest()["revision"]):
