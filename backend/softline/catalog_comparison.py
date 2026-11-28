@@ -28,8 +28,41 @@ class ComparisonFact:
 
 @dataclass(frozen=True, slots=True)
 class ComparisonChoice:
-    criterion: Literal["platform", "expired", "license_kind", "seats", "devices", "ambiguous", "unsupported"]
+    criterion: Literal[
+        "platform", "expired", "license_kind", "seats", "devices", "new_seats",
+        "pair_ambiguous", "ambiguous", "unsupported",
+    ]
     target: str | int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseCheck:
+    position: int
+    sku: str
+    status: Literal["supported", "contradicted", "unknown"]
+    field: str | None
+    sources: tuple
+
+
+@dataclass(frozen=True, slots=True)
+class PairStep:
+    kind: Literal["choose", "confirm", "decline"]
+    position: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PairOutcome:
+    answer: str
+    status: str
+    field_sources: tuple = ()
+    actions: tuple = ()
+    seats: int | None = None
+    pending: Mapping | None = None
+    clear_pending: bool = False
+    selected_offer_id: str | None = None
+    offer: Mapping | None = None
+    focus_offer_id: str | None = None
+    reset_catalog: bool = False
 
 
 _INTENT = re.compile(
@@ -76,6 +109,19 @@ _PURCHASE_CONTEXT = re.compile(r"(?:(?:лучше\s+подходит|подхо�
 _NEW_PURCHASE = re.compile(r"(?:перв(?:ой|ичной)|новой)\s+(?:покупки|закупки|лицензии)")
 _RENEW_PURCHASE = re.compile(r"продлени[ея](?:\s+(?:лицензии|подписки))?")
 _COUNT_NEED = re.compile(r"\d{1,6}\s+(?:пользовател\w*|сотрудник\w*|рабоч\w*\s+мест\w*|устройств\w*|компьютер\w*)")
+_NEW_PHRASE = r"(?:перв(?:ой|ичной|ую|ая)|нов(?:ой|ая|ую))\s+(?:покупки|закупки|лицензии|лицензию)"
+_USER_PHRASE = r"([1-9]\d{0,5})\s+пользовател\w*"
+_NEW_SEATS = re.compile(
+    rf"(?:{_NEW_PHRASE})(?:\s+(?:для|на|и))?\s+{_USER_PHRASE}|{_USER_PHRASE}\s+(?:для|на)\s+{_NEW_PHRASE}"
+)
+_HAS_NEW = re.compile(r"(?:перв(?:ой|ичной|ую|ая)|нов(?:ой|ая|ую|ый))\s+(?:покупк\w*|закупк\w*|лицензи\w*)")
+_HAS_USERS = re.compile(r"\d{1,6}\s+пользовател")
+_HAS_ALT = re.compile(r"\b(?:или|либо)\b")
+_CHOOSE = re.compile(r"^выбрать вариант (?P<position>[1-9]\d?)$")
+_CONFIRM = re.compile(r"^подтверждаю открытие варианта (?P<position>[1-9]\d?)$")
+_DECLINE = re.compile(r"^(?:ни один не подходит|отказаться)$")
+_SAFE_SKU = re.compile(r"[\w][\w./+\-]{0,119}")
+_EXPECTED_FIELD = {"license_kind": "Тип лицензии", "seats": "К-во пользователей", "devices": "К-во устройств"}
 _PRICE = re.compile(
     r"[₽€$¥]|\b(?:rub|rur|usd|eur|cny|руб(?:л\w*)?|доллар\w*|евро|"
     r"цен(?:а|ы|у|е|ой|ам|ами|ах)|стоимост\w*|прайс\w*|prices?|costs?)\b",
@@ -160,6 +206,21 @@ def comparison_positions(text: str, candidate_count: int) -> ComparisonRequest |
     return ComparisonRequest((left, right), labels)
 
 
+def _combined_new_seats(criterion: str) -> ComparisonChoice | None:
+    """Accept only an explicit conjunction; alternatives and negation stay unresolved."""
+    if _HAS_NEW.search(criterion) and _HAS_USERS.search(criterion) and (
+        _NEGATION.search(criterion) or _HAS_ALT.search(criterion)
+    ):
+        return ComparisonChoice("pair_ambiguous")
+    normalized = re.sub(
+        r"^(?:лучше\s+)?(?:(?:подходит|подойдет|выбрать|взять)\s+)?(?:для|под|на)\s+", "", criterion,
+    )
+    match = _NEW_SEATS.fullmatch(normalized)
+    if not match:
+        return None
+    return ComparisonChoice("new_seats", int(match.group(1) or match.group(2)))
+
+
 def comparison_choice(message: str) -> ComparisonChoice | None:
     """Parse a relative choice without ranking products or assuming their applicability."""
     text = _fold(message).strip(" .!?")
@@ -169,6 +230,8 @@ def comparison_choice(message: str) -> ComparisonChoice | None:
     criterion = choice["criterion"] or ""
     if not criterion or _CHOICE_UNSPECIFIED.fullmatch(criterion):
         return ComparisonChoice("ambiguous")
+    if combined := _combined_new_seats(criterion):
+        return combined
     if SKU_REFERENCE.search(text) or _NEGATION.search(criterion):
         return ComparisonChoice("unsupported")
     if _CHOICE_EXPIRED.fullmatch(criterion):
@@ -198,13 +261,46 @@ def purchase_actions(rows):
     ]
 
 
-def check_purchase_pair(catalog, choice, offer_ids, revision, positions):
-    """Use the ordinary catalog checker on exactly the two cards in the saved comparison."""
+def _field_name(locator: object, fallback: str) -> str:
+    if isinstance(locator, str) and locator.startswith("/attrs/"):
+        return locator.removeprefix("/attrs/") or fallback
+    if locator == "/name":
+        return "Название"
+    return fallback
+
+
+def assess_purchase_pair(catalog, choice, offer_ids, revision, positions):
+    """Run the ordinary checker once, for one requirement, on the saved pair and revision."""
     from .agent_evidence import EvidenceTools, PUBLIC_CATALOG_FIELDS
 
     needs = {choice.criterion: choice.target}
     checker = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
                             requirements=needs, allowed_offer_ids=set(offer_ids))
+    checks = []
+    for position, sku in zip(positions, offer_ids):
+        ref = "catalog:" + sku
+        status = "unknown"
+        field = None
+        sources = ()
+        exact = checker.search("offer_id:" + sku, True)
+        if exact["status"] == "exact_found" and checker.read(ref, "/name")["status"] == "verified":
+            assessment = checker.check(ref)
+            evidence = checker.condition_sources(ref, assessment)
+            if assessment["status"] == "checked" and evidence and assessment["verdict"] in {"supported", "contradicted"}:
+                status = assessment["verdict"]
+                sources = tuple(evidence)
+                field = _field_name(evidence[0].get("locator"), _EXPECTED_FIELD.get(choice.criterion, "поле карточки"))
+        checks.append(PurchaseCheck(position, sku, status, field, sources))
+    if catalog.manifest()["revision"] != revision:
+        return None
+    return checks
+
+
+def check_purchase_pair(catalog, choice, offer_ids, revision, positions):
+    """Use the ordinary catalog checker on exactly the two cards in the saved comparison."""
+    checks = assess_purchase_pair(catalog, choice, offer_ids, revision, positions)
+    if checks is None:
+        return None
     if choice.criterion == "license_kind":
         label = "первичная покупка" if choice.target == "new" else "продление"
     else:
@@ -213,31 +309,261 @@ def check_purchase_pair(catalog, choice, offer_ids, revision, positions):
     sources = []
     confirmed = []
     documented = False
-    for position, sku in zip(positions, offer_ids):
-        ref = "catalog:" + sku
-        status = "unknown"
-        exact = checker.search("offer_id:" + sku, True)
-        if exact["status"] == "exact_found" and checker.read(ref, "/name")["status"] == "verified":
-            assessment = checker.check(ref)
-            evidence = checker.condition_sources(ref, assessment)
-            if assessment["status"] == "checked" and evidence and assessment["verdict"] in {"supported", "contradicted"}:
-                status = assessment["verdict"]
-                sources.extend(evidence)
-                documented = True
-        if status == "supported":
-            confirmed.append((position, sku))
+    for item in checks:
+        if item.status in {"supported", "contradicted"}:
+            documented = True
+            sources.extend(item.sources)
+        if item.status == "supported":
+            confirmed.append((item.position, item.sku))
         disposition = {"supported": "условие подтверждено", "contradicted": "условие не выполняется",
-                       "unknown": "в карточке недостаточно сведений"}[status]
-        lines.append(f"Вариант {position} — {disposition}.")
-    if catalog.manifest()["revision"] != revision:
-        return None
+                       "unknown": "в карточке недостаточно сведений"}[item.status]
+        lines.append(f"Вариант {item.position} — {disposition}.")
     if len(confirmed) == 1:
         lines.append(f"По этому условию подходит вариант {confirmed[0][0]}.")
     elif len(confirmed) == 2:
         lines.append("По этому условию подходят оба варианта.")
     actions = [{"label": f"Открыть вариант {position}", "message": f"Артикул {sku}"}
-               for position, sku in confirmed if re.fullmatch(r"[\w][\w./+\-]{0,119}", sku)]
+               for position, sku in confirmed if _SAFE_SKU.fullmatch(sku)]
     return "\n".join(lines), "answered" if documented else "unknown", sources, actions
+
+
+def pair_followup(message: str) -> PairStep | None:
+    text = _fold(message).strip(" .!?")
+    if _DECLINE.fullmatch(text):
+        return PairStep("decline")
+    if match := _CHOOSE.fullmatch(text):
+        return PairStep("choose", int(match["position"]))
+    if match := _CONFIRM.fullmatch(text):
+        return PairStep("confirm", int(match["position"]))
+    return None
+
+
+def retain_compared_offers(compared: Mapping, candidate_ids: list[str]) -> dict | None:
+    """Keep the saved pair, and a conjunction choice only when it still points at that pair."""
+    pair = compared.get("offer_ids")
+    revision = compared.get("revision")
+    revision = revision.strip()[:128] if isinstance(revision, str) else ""
+    if not (revision and isinstance(pair, list) and len(pair) == 2 and pair[0] != pair[1]
+            and all(isinstance(ref, str) and candidate_ids.count(ref) == 1 for ref in pair)):
+        return None
+    kept = {"offer_ids": list(pair), "revision": revision}
+    seats = compared.get("seat_count")
+    if type(seats) is not int or not 1 <= seats <= 999999:
+        return kept
+    kept["seat_count"] = seats
+    pending = compared.get("pending_choice")
+    if not isinstance(pending, Mapping):
+        return kept
+    offer_id = pending.get("offer_id")
+    position = pending.get("position")
+    edition_key = pending.get("edition_key")
+    if (isinstance(offer_id, str) and offer_id in pair and pending.get("seats") == seats
+            and type(position) is int and 1 <= position <= len(candidate_ids)
+            and candidate_ids[position - 1] == offer_id
+            and isinstance(edition_key, str) and len(edition_key) <= 240
+            and "\n" not in edition_key and "\r" not in edition_key):
+        kept["pending_choice"] = {
+            "offer_id": offer_id, "position": position, "seats": seats, "edition_key": edition_key,
+        }
+    return kept
+
+
+def _edition(row: Mapping) -> tuple[str | None, str]:
+    attrs = row.get("attrs") if isinstance(row.get("attrs"), Mapping) else {}
+    found = []
+    for key, raw in attrs.items():
+        if not isinstance(key, str) or _fold(key) not in {"редакция", "edition"}:
+            continue
+        shown = _display(raw)
+        if not shown or _fold(shown).rstrip(".") in _VERSION_PLACEHOLDERS:
+            continue
+        found.append(shown)
+    keys = list(dict.fromkeys(_fold(item) for item in found))
+    if len(keys) == 1:
+        return found[0], keys[0]
+    if not found:
+        return None, ""
+    return None, "*"
+
+
+def _edition_line(shown: str | None, key: str) -> str:
+    if key == "*":
+        return "Редакция: однозначное значение не подтверждено."
+    if not shown:
+        return "Редакция: не указана в карточке."
+    return f"Редакция: {shown}."
+
+
+def _card_name(row: Mapping) -> str:
+    name = row.get("name")
+    text = " ".join(name.split()) if isinstance(name, str) else ""
+    return text[:320] if text else "Карточка без названия"
+
+
+def _condition_line(item: PurchaseCheck, label: str, fallback: str) -> str:
+    field = item.field or fallback
+    if item.status == "supported":
+        return f"Условие «{label}» подтверждено, поле «{field}»."
+    if item.status == "contradicted":
+        return f"Условие «{label}» не выполняется, поле «{field}»."
+    return f"Условие «{label}» не подтверждено: не хватает однозначного поля «{field}»."
+
+
+def _pair_fields(license_checks, seat_checks, sku: str | None = None) -> tuple:
+    sources = []
+    for checks in (license_checks, seat_checks):
+        for item in checks:
+            if sku is None or item.sku == sku:
+                sources.extend(item.sources)
+    return tuple(sources)
+
+
+def resolve_new_license_seats(
+    catalog, seats, offer_ids, revision, positions, rows, *, step: PairStep | None = None, pending=None,
+) -> PairOutcome:
+    """Check new purchase and seat count separately; open one card only after both are proven."""
+    if type(seats) is not int or not 1 <= seats <= 999999:
+        return PairOutcome(
+            "Сначала уточните новую лицензию и число пользователей для этих двух карточек.",
+            "clarify", seats=None, clear_pending=True,
+        )
+    kind = ComparisonChoice("license_kind", "new")
+    count = ComparisonChoice("seats", seats)
+    license_checks = assess_purchase_pair(catalog, kind, offer_ids, revision, positions)
+    seat_checks = assess_purchase_pair(catalog, count, offer_ids, revision, positions)
+    if license_checks is None or seat_checks is None:
+        return PairOutcome("Каталог изменился во время проверки. Обновите подборку.", "unknown", reset_catalog=True)
+    cards = {
+        sku: (position, row, license_by, seat_by, *_edition(row))
+        for position, sku, row, license_by, seat_by in zip(
+            positions, offer_ids, rows, license_checks, seat_checks, strict=True,
+        )
+    }
+    seat_label = f"{seats} пользователей"
+    documented = any(item.status in {"supported", "contradicted"} for item in (*license_checks, *seat_checks))
+    eligible = [
+        (position, sku) for sku, (position, _row, license_by, seat_by, _shown, _key) in cards.items()
+        if license_by.status == "supported" and seat_by.status == "supported" and _SAFE_SKU.fullmatch(sku)
+    ]
+    eligible.sort()
+
+    def report(prefix: str = "") -> tuple[str, tuple]:
+        license_ok = {item.sku for item in license_checks if item.status == "supported"}
+        seat_ok = {item.sku for item in seat_checks if item.status == "supported"}
+        lines = [f"Проверил оба условия отдельно для каждой карточки в одной ревизии каталога: "
+                 f"новая лицензия и {seat_label}."]
+        for sku in offer_ids:
+            position, row, license_by, seat_by, shown, key = cards[sku]
+            lines.append(f"Вариант {position}. {_card_name(row)}.")
+            lines.append(_edition_line(shown, key))
+            lines.append(_condition_line(license_by, "новая лицензия", "Тип лицензии"))
+            lines.append(_condition_line(seat_by, seat_label, "К-во пользователей"))
+            if license_by.status == "supported" and seat_by.status == "supported":
+                lines.append(f"Оба условия подтверждены для варианта {position}.")
+            elif "contradicted" in {license_by.status, seat_by.status}:
+                lines.append(f"Вариант {position} не подходит: хотя бы одно условие опровергнуто.")
+            else:
+                lines.append(f"Вариант {position} не подходит: есть неподтверждённое условие.")
+        if len(eligible) == 2:
+            lines.append("Подходят оба варианта. Выберите один из двух. Ничего не выбрано заранее.")
+        elif len(eligible) == 1:
+            lines.append(f"Подходит только вариант {eligible[0][0]}. Ничего не выбрано заранее.")
+        elif license_ok and seat_ok and license_ok.isdisjoint(seat_ok):
+            lines.append("Первое условие подтверждено только в одной карточке, второе — только в другой. "
+                         "Поля разных карточек не объединяются, выбор недоступен.")
+        else:
+            lines.append("Ни одна карточка не подходит. Выбор лицензии недоступен.")
+        actions = [{"label": f"Выбрать вариант {position}", "message": f"Выбрать вариант {position}"}
+                   for position, _sku in eligible]
+        actions.append({"label": "Ни один не подходит", "message": "Ни один не подходит"})
+        text = "\n".join(line for line in (prefix, *lines) if line)
+        return text, tuple(actions)
+
+    if step is None:
+        answer, actions = report()
+        return PairOutcome(
+            answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
+            actions, seats=seats, clear_pending=True,
+        )
+    if step.kind == "decline":
+        return PairOutcome(
+            "Выбор отменён. Карточка не открыта.", "answered", seats=seats, clear_pending=True,
+        )
+    selected = None
+    for sku in offer_ids:
+        if cards[sku][0] == step.position:
+            selected = (sku, cards[sku])
+            break
+    if selected is None:
+        return PairOutcome(
+            "Укажите один из двух сравниваемых вариантов. Карточка не открыта.", "clarify",
+            seats=seats,
+        )
+    sku, (position, row, license_by, seat_by, shown, key) = selected
+    proven = (license_by.status == "supported" and seat_by.status == "supported" and bool(_SAFE_SKU.fullmatch(sku)))
+    if step.kind == "choose":
+        if not proven:
+            answer, actions = report("Этот вариант не подтверждает оба условия.")
+            return PairOutcome(
+                answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
+                actions, seats=seats, clear_pending=True,
+            )
+        lines = [
+            f"Вариант {position}. {_card_name(row)}.",
+            _edition_line(shown, key),
+            _condition_line(license_by, "новая лицензия", "Тип лицензии"),
+            _condition_line(seat_by, seat_label, "К-во пользователей"),
+            "Подтвердите открытие этой карточки. Пока ничего не выбрано.",
+        ]
+        return PairOutcome(
+            "\n".join(lines), "answered", _pair_fields(license_checks, seat_checks, sku),
+            (
+                {"label": f"Открыть вариант {position}", "message": f"Подтверждаю открытие варианта {position}"},
+                {"label": "Отказаться", "message": "Отказаться"},
+            ),
+            seats=seats,
+            pending={"offer_id": sku, "position": position, "seats": seats, "edition_key": key},
+            focus_offer_id=sku,
+        )
+    pending_ok = (
+        isinstance(pending, Mapping) and pending.get("offer_id") == sku and pending.get("position") == position
+        and pending.get("seats") == seats and isinstance(pending.get("edition_key"), str)
+    )
+    if not pending_ok:
+        return PairOutcome(
+            "Сначала выберите карточку, у которой подтверждены оба условия. Ничего не открыто.",
+            "clarify", seats=seats, clear_pending=True,
+        )
+    if pending.get("edition_key") != key:
+        answer, actions = report(
+            "Редакция изменилась после проверки. Прежний выбор и подтверждение сброшены. Нужно новое согласие."
+        )
+        return PairOutcome(
+            answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
+            actions, seats=seats, clear_pending=True,
+        )
+    if not proven:
+        answer, actions = report("Подтверждение не принято: оба условия больше не доказаны для этой карточки.")
+        return PairOutcome(
+            answer, "answered" if documented else "unknown", _pair_fields(license_checks, seat_checks),
+            actions, seats=seats, clear_pending=True,
+        )
+    lines = [
+        f"Открыт вариант {position}. {_card_name(row)}.",
+        _edition_line(shown, key),
+        _condition_line(license_by, "новая лицензия", "Тип лицензии"),
+        _condition_line(seat_by, seat_label, "К-во пользователей"),
+        "Карточка открыта после подтверждения.",
+    ]
+    return PairOutcome(
+        "\n".join(lines), "answered", _pair_fields(license_checks, seat_checks, sku),
+        ({"label": "Отказаться", "message": "Отказаться"},),
+        seats=seats,
+        pending={"offer_id": sku, "position": position, "seats": seats, "edition_key": key},
+        selected_offer_id=sku,
+        offer=row,
+        focus_offer_id=sku,
+    )
 
 
 def _display(value: object) -> str | None:
