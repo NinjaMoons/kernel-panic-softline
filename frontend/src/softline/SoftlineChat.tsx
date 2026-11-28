@@ -23,6 +23,7 @@ import { SessionFinishControls } from './SessionFinishControls';
 import { CompareOfferPair } from './CompareOfferPair';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
+import './clientWorkspace.css';
 
 type Offer = CatalogPrice & {
   offer_id: string;
@@ -352,6 +353,7 @@ export function SoftlineChat() {
   const [draft, setDraft] = useState('');
   const [state, setState] = useState<unknown>(undefined);
   const [selection, setSelection] = useState<Offer | null>(null);
+  const [catalogCount, setCatalogCount] = useState<number>();
   const [explicitSelection, setExplicitSelection] = useState<string>();
   const [pendingSelection, setPendingSelection] = useState<string>();
   const [sending, setSending] = useState(false);
@@ -386,11 +388,13 @@ export function SoftlineChat() {
   sessionMemoryEnabledRef.current = sessionMemoryEnabled;
 
   useEffect(() => {
-    void api<{ features?: {
+    void api<{ catalog?: { count?: number }; features?: {
       journal?: boolean; session_continuation?: boolean; session_memory?: boolean; session_memory_worker?: boolean; quote?: boolean;
       catalog_agent?: string;
     } }>('/api/health')
       .then(health => {
+        const count = health.catalog?.count;
+        if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) setCatalogCount(count);
         setSessionContinuationEnabled(health.features?.session_continuation === true);
         setSessionMemoryEnabled(health.features?.session_memory === true);
         setSessionMemoryWorker(health.features?.session_memory_worker === true);
@@ -848,17 +852,30 @@ export function SoftlineChat() {
         && typeof action.message === 'string' && action.message.trim() && action.message.length <= 1000).slice(0, 6)
     : [];
 
-  return <main className="sl-page">
+  return <main className={`sl-page sl-client-workspace${turns.length ? ' sl-has-turns' : ''}`}>
+    <div className="sl-topbar">
+      <a className="sl-wordmark" href="/softline" aria-label="Softline — главная страница консультанта">
+        <span className="sl-wordmark-symbol" aria-hidden="true">S</span><strong>Softline</strong>
+      </a>
+      <nav aria-label="Рабочие места">
+        <a href="#sl-conversation" aria-current="page">Консультация</a>
+        {quoteEnabled && <a href="/softline?manager=quote">Кабинет менеджера <span aria-hidden="true">↗</span></a>}
+      </nav>
+    </div>
     <header className="sl-heading">
       <div>
         <h1>Подбор программного обеспечения</h1>
         <p>Найдите нужную версию или опишите задачу. Консультант поможет подобрать варианты и покажет источники.</p>
       </div>
+      {catalogCount !== undefined && <aside className="sl-catalog-count" aria-label="Размер подключённого каталога">
+        <div className="sl-catalog-sheets" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div><strong>{catalogCount.toLocaleString('ru-RU')}</strong><span>Позиций в каталоге</span></div>
+      </aside>}
     </header>
 
-    <section className="sl-chat" aria-label="Подбор по каталогу">
+    <section id="sl-conversation" className="sl-chat" aria-label="Подбор по каталогу">
       <header className="sl-chat-header">
-        <h2>Чат с консультантом</h2>
+        <h2><span className="sl-chat-dot" aria-hidden="true"></span>Чат с консультантом</h2>
         <div className="sl-chat-actions">
           {canErase && (eraseArmed ? (
             <div className="sl-chat-actions sl-erase-confirm" role="group" aria-label="Подтверждение удаления истории">
@@ -876,7 +893,6 @@ export function SoftlineChat() {
       </header>
       {journalEnabled && <DialogHistory activeId={currentSession} disabled={busy || Boolean(draft.trim())}
         version={historyVersion} onSelect={id => void restoreSession(id, true)} />}
-      {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       {erased && <p className="muted" role="status">Сохранённая история удалена.</p>}
       {agentProgress && sending && sessionId.current && pendingRequest.current?.id &&
         <ConsultActivity key={pendingRequest.current.id} session={sessionId.current} request={pendingRequest.current.id} />}
@@ -897,14 +913,16 @@ export function SoftlineChat() {
       <div className="sl-log" role="log" aria-label="История консультации"
         aria-busy={busy} ref={transcript}>
         {turns.length === 0 && !restoring && <div className="sl-starters">
-          {starterPrompts.map(starter => <button type="button" className="secondary sl-starter"
+          {starterPrompts.map((starter, index) => <button type="button" className="secondary sl-starter"
             key={starter.title} disabled={sending} onClick={() => {
               const isJuryDemo = document.querySelector('[data-softline-jury="synthetic-r610"]') !== null;
               setDraft(isJuryDemo ? starter.demoPrompt : starter.prompt);
               input.current?.focus();
             }}>
+            <span className={`sl-starter-icon sl-starter-icon-${index}`} aria-hidden="true">{index === 2 ? '?' : null}</span>
             <strong>{starter.title}</strong>
             <span>{starter.hint}</span>
+            <i className="sl-card-arrow" aria-hidden="true">↗</i>
           </button>)}
         </div>}
         {restoring && <p className="sl-wait" role="status">Загружаем сохранённую историю…</p>}
@@ -1024,6 +1042,7 @@ export function SoftlineChat() {
           <button type="submit" disabled={busy || dialogueErased || !draft.trim()}>Отправить</button>
         </div>
       </form>
+      {journalEnabled && <p className="muted sl-privacy">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       {showQuote && <Suspense fallback={null}>
         <QuoteActions offer={selection}
           sessionId={journalEnabled && isSessionUuid(currentSession) ? currentSession : undefined}
