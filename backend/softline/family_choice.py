@@ -126,6 +126,29 @@ def _reply(key, text):
     return None
 
 
+def is_choice_reply(state, message):
+    pending = state.get("family_choice")
+    return bool(pending and _reply(pending["field"], _fold(message)))
+
+
+def resume_actions(catalog, state, offer_ids):
+    """Recheck the options shown to this session against the current source."""
+    pending = state.get("family_choice")
+    if not pending or not isinstance(offer_ids, list) or not 2 <= len(offer_ids) <= 6:
+        return []
+    if not all(isinstance(ref, str) and 0 < len(ref) <= 128 for ref in offer_ids):
+        return []
+    rows = [catalog.get(ref) for ref in offer_ids]
+    if not _same_group(rows, state["query"]) or rows[0]["source_revision"] != pending["revision"]:
+        return []
+    options = [_options(row)[pending["field"]] for row in rows]
+    if not all(options):
+        return []
+    labels = {_fold(value): value for value in options}
+    return ([{"label": labels[key], "message": labels[key]} for key in sorted(labels)]
+            if 2 <= len(labels) <= 4 else [])
+
+
 def turn(catalog, text, current, *, named_spans, render, limit):
     pending = current.get("family_choice")
     if pending:

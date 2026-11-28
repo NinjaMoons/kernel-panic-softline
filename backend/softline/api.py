@@ -23,6 +23,7 @@ from .catalog_agent import CatalogAgent, catalog_agent_from_env, requirements as
 from .chat_history import mount_chat_history
 from .consultation import _state, consult, keyboard_confirmation
 from .decision import apply_decision
+from . import family_choice
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact, saved_receipt
@@ -60,7 +61,7 @@ def _continuation_state(raw):
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
         "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "software_scope", "cal_scope", "purchase_term", "price_cap",
         "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "windows_desktop",
-        "office_family", "pdf_scope", "accounting_family", "keyboard_name",
+        "office_family", "pdf_scope", "accounting_family", "keyboard_name", "family_choice",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
@@ -279,7 +280,12 @@ def contest_profile(root: Path):
                 if state is None:
                     return None
                 result = {"event_id": continuation["event_id"], "state": state}
-                if actions := _clarification_actions(state):
+                if state.get("family_choice"):
+                    actions = family_choice.resume_actions(catalog(), state, continuation.get("family_offers"))
+                    if not actions:
+                        return None
+                    result["actions"] = actions
+                elif actions := _clarification_actions(state):
                     result["actions"] = actions
                 return result
 
@@ -467,6 +473,12 @@ def contest_profile(root: Path):
         if continuation_enabled and measured is not None and (saved_state := _continuation_state(result["state"])):
             try:
                 continuation = {"revision": measured.manifest()["revision"], "state": saved_state}
+                if saved_state.get("family_choice") and result["status"] == "clarify":
+                    # Only server-rendered sources are eligible for an owner-scoped resumption.
+                    refs = [src["offer_id"] for src in result.get("sources", [])
+                            if src.get("url") and src.get("revision") == continuation["revision"]]
+                    if refs and refs == result["state"].get("candidate_ids"):
+                        continuation["family_offers"] = refs
             except (HTTPException, sqlite3.Error):
                 pass
         result["telemetry"] = {
@@ -501,6 +513,19 @@ def contest_profile(root: Path):
                                      client_state=body.state if planner is not None else None)
                 if claim.result is not None:
                     return claim.result
+            if (continuation_enabled and event_scope and not (claim and claim.previous_result)
+                    and not body.selected_offer_id and body.state and not body.state.get("candidate_ids")
+                    and body.state.get("clarification") == "family_choice"):
+                state = _state(body.state)
+                if family_choice.is_choice_reply(state, body.message):
+                    saved = journal.latest_continuation(*event_scope[:2])
+                    if (saved and state == saved.get("state")
+                            and (not body.expected_event_id or str(body.expected_event_id) == saved["event_id"])):
+                        active = catalog()
+                        refs = saved.get("family_offers")
+                        if (saved["revision"] == active.manifest()["revision"]
+                                and family_choice.resume_actions(active, state, refs)):
+                            body = body.model_copy(update={"state": {**state, "candidate_ids": refs}})
             result, continuation, knowledge_lookup = build_turn(
                 body, claim.previous_result if claim else None, started,
                 check_active=(lambda: claims.check_active(claim)) if claim else None,
