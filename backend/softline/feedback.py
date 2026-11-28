@@ -106,14 +106,17 @@ class FeedbackKnowledge:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS softline_feedback_origins (
                     revision TEXT PRIMARY KEY, event_id TEXT NOT NULL, source_url TEXT NOT NULL,
-                    catalog_revision TEXT
+                    catalog_revision TEXT, event_bound INTEGER NOT NULL DEFAULT 0
                 )
             """)
             columns = {column["name"] for column in db.execute("PRAGMA table_info(softline_feedback_origins)")}
             if "catalog_revision" not in columns:
                 db.execute("ALTER TABLE softline_feedback_origins ADD COLUMN catalog_revision TEXT")
+            if "event_bound" not in columns:
+                db.execute("ALTER TABLE softline_feedback_origins ADD COLUMN event_bound INTEGER NOT NULL DEFAULT 0")
+            db.execute("CREATE INDEX IF NOT EXISTS softline_feedback_event ON softline_feedback_origins(event_id)")
 
-    def draft(self, event_id: UUID, answer: str, topic: HelpTopic):
+    def draft(self, event_id: UUID, answer: str, topic: HelpTopic, *, event_created_at: str | None = None):
         plain = " ".join(answer.split())
         normalized = fold(plain)
         if (
@@ -132,16 +135,31 @@ class FeedbackKnowledge:
             source_id=topic.source_id, title=topic.title, body=plain, effective_from=datetime.now(timezone.utc).date(),
         )
         source = SourceRevision.from_record(record)
-        revision = sha256(f"{source.revision}\n{topic.source_url}".encode()).hexdigest()
+        # effective_from is audit metadata. Midnight must not create another approval for one click.
+        revision = sha256(f"{event_id}\n{topic.source_id}\n{topic.source_url}\n{plain}".encode()).hexdigest()
         source = source.model_copy(update={"revision": revision})
         catalog_revision = self.catalog_revision()
         with self.store.transaction(write=True) as db:
+            # Older versions deduplicated identical contents on a UTC date and retained
+            # just the first event ID. Another already-open case could have received the
+            # same receipt. Reuse it or fail closed instead of reviving withdrawn help.
+            previous = db.execute("""
+                SELECT s.*, o.source_url, o.catalog_revision FROM softline_feedback_origins o
+                JOIN intel_sources s USING(revision)
+                WHERE (o.event_id=? OR (o.event_bound=0 AND s.last_seen>=?)) AND s.kind='kb' AND s.source_id=?
+                  AND json_extract(s.payload,'$.record.body')=?
+                ORDER BY (o.event_id=?) DESC, (s.status='published') DESC, s.last_seen DESC, s.revision LIMIT 1
+            """, (str(event_id), event_created_at, topic.source_id, plain, str(event_id))).fetchone()
+            if previous is not None:
+                if (previous["status"] != "published" or previous["source_url"] != topic.source_url
+                        or previous["catalog_revision"] != catalog_revision):
+                    raise StaleReview("Прежняя публикация снята или её источник изменился. Требуется новая проверка.")
+                return {**stage_view(db, previous, self.store.dataset), "source_url": topic.source_url}
             store_import(db, [source])
             db.execute("""
                 INSERT INTO softline_feedback_origins
-                    (revision, event_id, source_url, catalog_revision)
-                VALUES (?,?,?,?)
-                ON CONFLICT(revision) DO UPDATE SET catalog_revision=excluded.catalog_revision
+                    (revision, event_id, source_url, catalog_revision, event_bound)
+                VALUES (?,?,?,?,1)
             """, (revision, str(event_id), topic.source_url, catalog_revision))
             expected = active_revision(db, "kb", topic.source_id, self.store.dataset)
             published = review(
@@ -231,12 +249,12 @@ def feedback_router(knowledge, journal, access):
 
     router = APIRouter(prefix="/api/softline/knowledge/manager", dependencies=[Depends(authorize)])
 
-    def event_topic(event_id: UUID) -> HelpTopic:
+    def event_topic(event_id: UUID) -> tuple[HelpTopic, str]:
         event = journal.manager_event(event_id)
         topic = _help_topic(event["question"]) if event and event["outcome"] == "manager_request" else None
         if topic is None:
             raise HTTPException(404, "В журнале не найден подходящий вопрос к менеджеру.")
-        return topic
+        return topic, event["created_at"]
 
     @router.get("/entries")
     def entries():
@@ -244,7 +262,7 @@ def feedback_router(knowledge, journal, access):
 
     @router.get("/context/{event_id}")
     def context(event_id: UUID):
-        topic = event_topic(event_id)
+        topic, _ = event_topic(event_id)
         return {
             "title": topic.title, "source_url": topic.source_url,
             "suggested_answer": topic.suggested_answer, "editable": topic.editable,
@@ -252,13 +270,13 @@ def feedback_router(knowledge, journal, access):
 
     @router.post("/drafts")
     def draft(body: DraftRequest):
-        topic = event_topic(body.event_id)
+        topic, created_at = event_topic(body.event_id)
         try:
-            return knowledge.draft(body.event_id, body.answer, topic)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from None
+            return knowledge.draft(body.event_id, body.answer, topic, event_created_at=created_at)
         except StaleReview as error:
             raise HTTPException(409, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
 
     @router.post("/entries/{revision}")
     def decide(revision: Revision, body: Decision):
