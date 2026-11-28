@@ -191,7 +191,8 @@ def catalog_agent_from_env():
         provider = OllamaTools(os.environ["IK5_SOFTLINE_MODEL"],
                                port=int(os.getenv("IK5_SOFTLINE_OLLAMA_PORT", "11434")),
                                expected_digest=os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST"),
-                               retry_missing_native=os.getenv("IK5_SOFTLINE_OLLAMA_NATIVE_RETRY") == "1")
+                               retry_missing_native=os.getenv("IK5_SOFTLINE_OLLAMA_NATIVE_RETRY") == "1",
+                               guide_exact_facts=discovery)
         if discovery:
             policy = LocalDiscovery(provider, os.getenv("IK5_SOFTLINE_LOCAL_REVISION", ""))
         return CatalogAgent(provider, None, None, policy)

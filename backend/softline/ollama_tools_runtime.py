@@ -60,7 +60,7 @@ class OllamaTools:
     effort = None
 
     def __init__(self, model, *, port=11434, expected_digest=None, max_output_tokens=256, timeout=120,
-                 transport: httpx.BaseTransport | None = None, retry_missing_native=False):
+                 transport: httpx.BaseTransport | None = None, retry_missing_native=False, guide_exact_facts=False):
         if (not isinstance(model, str) or not _NAME.fullmatch(model) or "cloud" in model.casefold()
                 or model.startswith(("/", ".")) or "//" in model or ".." in model):
             raise ValueError("invalid_local_model")
@@ -73,6 +73,7 @@ class OllamaTools:
             raise ValueError("invalid_local_limits")
         self.model = model
         self.retry_missing_native = retry_missing_native
+        self.guide_exact_facts = guide_exact_facts
         self.max_output_tokens = max_output_tokens
         self.expected_digest = expected_digest
         self.active_digest = None
@@ -104,7 +105,7 @@ class OllamaTools:
                 declarations.append({"type": "function", "function": {"name": _FINAL,
                                      "description": "Return the structured final answer to the client.",
                                      "parameters": _compact_schema(text_format["schema"])}})
-        if text_format and text_format.get("name") == "consult_outcome":
+        if self.guide_exact_facts and text_format and text_format.get("name") == "consult_outcome":
             from .ollama_exact_fact import exact_fact_step
             stage = exact_fact_step(input_items, text_format)
             if stage:
