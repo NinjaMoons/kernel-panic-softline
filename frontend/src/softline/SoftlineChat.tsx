@@ -76,7 +76,7 @@ type Consultation = {
   documentation?: { title: string; url: string }[];
   features?: { quote?: boolean };
   journal?: { status: 'saved' | 'unavailable'; event_id?: string; manager_request?: boolean };
-  telemetry?: { model?: string; model_applied?: boolean; mode?: string };
+  telemetry?: { model?: string; model_applied?: boolean; mode?: string; answer_assembly?: string };
 };
 
 type Turn = {
@@ -310,6 +310,9 @@ function AnswerOrigin({ response }: { response: Consultation }) {
     return <p className="muted">Ответ подготовлен по локальным данным в резервном режиме.</p>;
   }
   if (!response.sources?.some(source => source.revision && sourceUrl(source.url))) return null;
+  if (info.answer_assembly === 'server_from_native_check') {
+    return <p className="muted">Модель запросила проверку условий. Вывод составлен по данным карточки.</p>;
+  }
   if (info.mode === 'catalog_verified_fact') {
     return <p className="muted">Значение взято из актуальной карточки каталога.</p>;
   }
