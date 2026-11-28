@@ -24,21 +24,27 @@ def exact_fact_step(inputs, final_format):
     field = catalog_question_field(text, codes[0].rstrip("."))
     if not field or field not in (data.get("allowed_fields") or []):
         return None
-    if len(inputs) == 1:
+    if len(inputs) > 1 and inputs[-1].get("role") != "tool":
+        return None
+    # A rejected invocation provides feedback but no catalog evidence. Keep the
+    # same stage, tool restrictions and thinking setting when the model retries it.
+    for item in reversed(inputs[1:]):
+        if item.get("role") != "tool":
+            continue
+        try:
+            observation = json.loads(item.get("content", ""))
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(observation, dict):
+            return None
+        if observation.get("status") != "invalid_arguments":
+            tool, status = item.get("tool_name"), observation.get("status")
+            break
+    else:
         return "search", {}, (
-            "Сначала вызови search. В query скопируй только сам артикул из вопроса без знака вопроса, "
-            "слова «артикул» и префикса catalog:. Для артикула exact=true."
+            "Вызови search с двумя обязательными аргументами. query — строка с артикулом из вопроса "
+            "без слова «артикул», знака вопроса и префикса catalog:. exact — логическое true без кавычек."
         )
-    last = inputs[-1]
-    if last.get("role") != "tool":
-        return None
-    try:
-        observation = json.loads(last.get("content", ""))
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(observation, dict):
-        return None
-    tool, status = last.get("tool_name"), observation.get("status")
     if tool == "search" and status == "exact_found":
         items = observation.get("items") or []
         if len(items) == 1 and isinstance(items[0].get("ref"), str):

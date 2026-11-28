@@ -758,7 +758,10 @@ class CatalogAgent:
                 call = turn.calls[0]
                 proposal = normalize_tool_call(call.name, call.arguments, schemas=SCHEMAS)
                 if not proposal.ok:
-                    observation = {"status": "invalid_arguments"}
+                    # The validator emits bounded schema field names and static codes only.
+                    observation = {"status": "invalid_arguments", "errors": [
+                        {"field": error.path, "code": error.code} for error in proposal.errors
+                    ]}
                     safe = _tool_observation(call.name, "validation", observation)
                 else:
                     name, args = proposal.name, proposal.arguments
