@@ -23,7 +23,9 @@ _DIGITAL = re.compile(
     r"(?:\s+(?:на (?:электронную )?почту|по (?:электронной )?почте|(?:на|по) e-?mail|(?:из|в) softline store))?"
     r"(?:,? пожалуйста)?[.!?]*",
 )
-_COST = re.compile(r"^(?:как (?:узнать|рассчитать)|где (?:посмотреть|узнать))\s+стоимость доставки\b", re.I)
+_COST = re.compile(r"^(?:как (?:узнать|рассчитать)|где (?:посмотреть|узнать))\s+стоимость (?:физической )?доставки\b")
+_PHYSICAL_SHIPMENT = re.compile(r"(?: (?:заказа|коробки|коробочной версии|оборудования))?(?: в (?:мой|наш) (?:город|регион))?[?.!]*")
+_EMAIL_SHIPMENT = re.compile(r"\b(?:электронн\w*\s+(?:лицензи\w*|ключ\w*|почт\w*)|по почте ключа|e-?mail)\b")
 _AFTER_PAYMENT = re.compile(r"\bпосле\s+(?:(?:подтверждения|поступления|внесения)\s+)?(?:оплаты|покупки)(?:\s+заказа)?\b")
 _LICENSE_ITEM = r"(?:(?:электронн\w*|лицензионн\w*|серийн\w*)\s+)?(?:ключ\w*|код\w*|лицензи\w*)(?:\s+активации)?"
 _RECEIPT_ACTION = (
@@ -120,7 +122,17 @@ def store_policy(message: str) -> dict | None:
             return None
     elif _DIGITAL.fullmatch(query):
         answer = _DELIVERY_ANSWER
-    elif _COST.search(query):
+    elif cost := _COST.match(query):
+        remainder = query[cost.end():]
+        if not _PHYSICAL_SHIPMENT.fullmatch(remainder):
+            if _EMAIL_SHIPMENT.search(remainder):
+                detail = "Правила указывают способ отправки электронной лицензии, но по ним нельзя подтвердить её стоимость доставки."
+            else:
+                detail = "При оформлении заказа можно проверить стоимость физической доставки. Остальные условия этого запроса требуют уточнения."
+            return {
+                "answer": detail, "path": "C", "status": "unknown", "offers": [],
+                "sources": [], "documentation": [{"title": "Softline Store · доставка", "url": _DELIVERY_SOURCE["url"]}],
+            }
         answer = "Стоимость физической доставки рассчитывается при оформлении заказа с учётом состава заказа и региона."
     else:
         return None
