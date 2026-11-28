@@ -1,0 +1,39 @@
+{
+  "application_sha": "af85775662d38cda3fde65281f3d605a297ab196",
+  "model": "gpt-6-luna",
+  "effort": "medium",
+  "revision": "synthetic-r610-evidence-v1-a",
+  "r618_suite_sha256": "899640c3705da8acf560cea427108f102329444234865c2a164d521222b192e8",
+  "case_ids": [
+    "01-exact-version",
+    "02-known-license",
+    "03-free-description",
+    "05-clarify",
+    "06-change-platform",
+    "07-seat-boundary",
+    "08-seat-overflow",
+    "10-units",
+    "11-conflict",
+    "18-draft-confirm"
+  ],
+  "question_hashes": [
+    "fc4cfca4e882f19e6ec9a87c39d3cea4b83bfe905f24e76ac22d1ebdfec909e9",
+    "ab99142435864c5f85bb528baaffd1683aa4d674207d88f84503e9cb404a28eb",
+    "123c54194cb8bad5f25c323687b2c7f4e4de816aee2920a1f120c886500b4290",
+    "68c23cd7a5dbda9366f8da0c5ddc249a2b4b850c15c9e17ae40ad5cc209b2be9",
+    "8adde6e05e5ee04c18aaaa5d2d3af4d41648614339be481e1bbc59c93da0adaf",
+    "13962384b72c3197188f2a0c547ff167f0ed630814101a41f59aec20134074d8",
+    "8025c15324495e51cb25ab5e50246ba6e8a3a40cbefbfdd83c2d91174a6dbc08",
+    "f0bd8859d0fc32bc8096eaf99f0bc5fc1e83cd51d6f39ef502b68bad4d93af51",
+    "98d8d8ff194c3c337108068866a931ffd576ca51f5079b9382351c17326e0459",
+    "8ca76dc88aebbbdc997080da7972de3750cb5d671659041584a71769980db8b6",
+    "f0433406fc62a8b9e0d3060d9e99cf4ffc28dad02b681910ec6bb664e3bb7a75"
+  ],
+  "case_count": 10,
+  "turn_count": 11,
+  "cap_usd": "0.75",
+  "rag_top_k": 3,
+  "rag_instructions_sha256": "c32710803ff13b5141e6f02b4b5bad87a0cdbabe96959ba25d0ca24dc8ee05e6",
+  "format_sha256": "47f2d5f8f654ba6f7924a8c28e1ce04d6b841ae6ca656e69d09898b1f3729a2e",
+  "oracle": "Unchanged R618 score for each turn, plus exact draft 1 x DEMO-ORBIT / RUB 1250 on #18. RAG may create preliminary structured content. Real document persistence is separately measured only in the application arm. All turns required for a case. Numbers exclude unattempted or unknown turns from partial comparisons. Stateful denominator 1: both old and revised facts on #06. Document denominator 1, wrong/missing separate. All accounted attempts divided by completed successful cases; zero denominator or unresolved charge gives null."
+}
