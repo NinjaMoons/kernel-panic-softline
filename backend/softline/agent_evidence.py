@@ -92,11 +92,12 @@ def _anchor(row, field):
         return None
     if _redact(value, 121) != value:
         return None
-    if field == "/price":
-        if not re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]{1,6})?", value) or not re.search(r"[1-9]", value):
+    if field in {"/price", "/currency"}:
+        # Quote validation controls eligibility; the source receipt still signs the catalog's literal value.
+        from .quote import catalog_price_parts
+        amount, currency = catalog_price_parts(row)
+        if (field == "/price" and amount is None) or (field == "/currency" and currency is None):
             return None
-    if field == "/currency" and not re.fullmatch(r"[A-Z]{3}", value):
-        return None
     try:
         scope = CatalogScope(offer_id=row["offer_id"])
         return SourceAnchor(value=value, evidence=EvidenceRef(
