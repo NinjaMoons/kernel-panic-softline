@@ -440,12 +440,33 @@ def contest_profile(root: Path):
             measured = TimedCatalog(catalog())
             result = availability_inquiry(measured, journal if quote_enabled else None, owner_session,
                                           selected_offer_id=body.selected_offer_id, expected_event_id=body.expected_event_id)
+            continuation = None
+            if result["sources"] and body.expected_event_id and owner_session:
+                anchor = str(body.expected_event_id)
+                same_receipt = (previous or {}).get("journal", {}).get("event_id") == anchor
+                saved = journal.latest_continuation(*owner_session) if continuation_enabled else None
+                revision = result["sources"][0]["revision"]
+                prior_state = None
+                if saved and saved["event_id"] == anchor and saved["revision"] == revision:
+                    prior_state = saved["state"]
+                elif same_receipt:
+                    prior_state = previous.get("state")
+                if prior_state:
+                    # Carry buyer requirements, without restoring another list or a comparison action.
+                    keys = ("query", "requirements", "path", "license_kind", "mail_seats", "device_count", "device_personal")
+                    retained = _state(prior_state)
+                    result["state"].update({key: retained[key] for key in keys})
+                    resume = _continuation_state(result["state"])
+                    if continuation_enabled and resume:
+                        continuation = {"revision": revision, "state": resume}
+                if agent is not None and same_receipt:
+                    result["agent_requirements"] = agent_requirements("", previous)
             result["features"] = {"quote": quote_enabled}
             result["telemetry"] = {"mode": "catalog_rules", "model_applied": False, "model_calls": 0,
                                    "retrieval_calls": measured.calls, "retrieval_ms": round(measured.ms, 3),
                                    "elapsed_ms": elapsed_ms(started), "input_tokens": 0, "output_tokens": 0,
                                    "provider_cost_usd": "0"}
-            return result, None, False
+            return result, continuation, False
         if body.message == comparison_resume.RECHECK:
             saved = journal.latest_continuation(*owner_session) if continuation_enabled and owner_session else None
             marker = (body.state or {}).get("comparison_event_id")
