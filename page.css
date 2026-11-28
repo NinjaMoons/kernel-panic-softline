@@ -1,0 +1,26 @@
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+html {background:#faf9f8;color:#29252a;font:16px/1.5 system-ui,"Segoe UI",Arial,sans-serif}
+body {max-width:1320px;margin:auto;padding:0 clamp(18px,5vw,74px) 32px}
+header {display:flex;align-items:center;justify-content:space-between;gap:20px;padding:21px 0;border-bottom:1px solid #dcd7d9}
+header img {width:155px;height:auto;background:white;padding:8px}
+header span,.kicker {font-size:.8rem;font-weight:700;letter-spacing:.08em}
+.intro {display:grid;grid-template-columns:minmax(0,1fr) minmax(290px,1.05fr);align-items:center;gap:clamp(28px,5vw,72px);margin:clamp(38px,7vw,100px) 0 46px}
+.kicker {color:#a20c33;margin:0 0 15px}
+h1 {font-size:clamp(2.1rem,4.3vw,4rem);line-height:1.04;letter-spacing:-.045em;margin:0 0 18px}
+p {max-width:52ch}
+.actions {display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:26px}
+a {color:#8d1033;text-underline-offset:.2em}
+.actions a {display:inline-flex;align-items:center;min-height:44px;padding:9px 16px;border:1px solid #cfc5c8;border-radius:8px;text-decoration:none;font-weight:650}
+.actions .primary {background:#a20c33;color:white;border-color:#a20c33}
+.note {font-size:.85rem;color:#5c5559}
+.preview {display:block;border:1px solid #d2cacc;border-radius:12px;overflow:hidden;background:white}
+.preview img {display:block;width:100%;height:auto}
+.resources {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-block:1px solid #d6cdd0}
+.resources a {display:flex;flex-direction:column;gap:5px;padding:22px 16px;text-decoration:none;border-right:1px solid #dfd9db}
+.resources a:last-child {border:0}
+.resources span {font-size:.87rem;color:#585358}
+a:focus-visible {outline:3px solid #a20c33;outline-offset:3px}
+a:hover {text-decoration:underline}
+@media(max-width:780px){.intro{grid-template-columns:1fr}.resources{grid-template-columns:1fr 1fr}.resources a{border-bottom:1px solid #dfd9db}.preview{max-width:640px}}
+@media(max-width:440px){.resources{grid-template-columns:1fr}.resources a{padding:15px 4px;border-right:0}.intro{margin-top:32px}.actions{gap:8px}.actions a{font-size:.9rem}}
