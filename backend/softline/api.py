@@ -305,6 +305,8 @@ def contest_profile(root: Path):
 
         if quote_enabled:
             cases = ManagerCases(journal)
+            from .demand_groups import mount_demand_groups
+            mount_demand_groups(app, journal, access)
 
             @app.get("/api/softline/journal/manager/metrics", dependencies=[Depends(access.require_manager)])
             def retained_metrics(response: Response):
