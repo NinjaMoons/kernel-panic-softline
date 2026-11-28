@@ -255,7 +255,8 @@ def contest_profile(root: Path):
         quote_db = Path(os.getenv("IK5_SOFTLINE_QUOTE_DB") or root / "data" / "softline" / "quote.sqlite3")
         def guard_quote(index_path, revision):
             return guarded_catalog_commit(snapshot_dir, index_path, revision, fallback_path=path)
-        mount_quote(app, catalog, quote_db, access=access, commit_guard=guard_quote if snapshot_dir else None)
+        mount_quote(app, catalog, quote_db, access=access, commit_guard=guard_quote if snapshot_dir else None,
+                    journal_provider=(lambda: journal) if journal is not None else None)
 
     def journal_owner(request: Request):
         access.check_origin(request)
