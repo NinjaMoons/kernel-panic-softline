@@ -1,0 +1,11 @@
+name: Verify public HTTPS consultation
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  consultation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check_online_demo.py
