@@ -491,7 +491,7 @@ class CatalogAgent:
 
     def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None,
             billing_operation=None, report_tool=None):
-        from .agent_evidence import EvidenceTools, direct_mismatch_sources, explicit_fit_selection
+        from .agent_evidence import EvidenceTools, different_unit_handoff, direct_mismatch_sources, explicit_fit_selection
         from .journal import _tool_observation
 
         local = getattr(self.provider, "profile", "") == "ollama"
@@ -684,6 +684,12 @@ class CatalogAgent:
                             trace.update(model_status="unverified_plan", server_checked=True)
                             trace["tool_observations"].append(_tool_observation("check", "server_check", result["assessment"]))
                             return result, trace
+                    if (answer.action == "handoff" and handoff and not selected_offer_id and not pending_quote
+                            and not drafts and (result := different_unit_handoff(evidence, message))):
+                        result.update(path="A", state=_state(None), agent_requirements=needs)
+                        trace.update(model_status="unverified_plan", server_checked=True)
+                        trace["tool_observations"].append(_tool_observation("check", "server_check", result["assessment"]))
+                        return result, trace
                     if answer.action == "handoff" and handoff and needs and len(evidence.rows) == len(assessments) == 1:
                         ref, previous_check = next(iter(assessments.items()))
                         row = evidence.rows.get(ref)
