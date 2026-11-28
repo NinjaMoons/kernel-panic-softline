@@ -19,7 +19,7 @@ from .candidate_reference import ordinal_reference
 from .catalog_comparison import (
     ComparisonChoice, ComparisonRequest, compare_catalog_facts, comparison_choice, comparison_positions,
 )
-from .knowledge import store_policy
+from .knowledge import personal_subscription_case, store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
 from .mail_scope import MAIL_SERVER
 from .office_family import office_family_detail, office_family_question, office_home_edition, office_home_windows_request
@@ -2143,6 +2143,8 @@ def _consult_single(
     text = _clean(_short(message, 2400))
     if not text:
         return _result("Введите название, артикул или задачу.", current, "A", "clarify")
+    if not selected_offer_id and (support := personal_subscription_case(text)):
+        return {**support, "state": current}
     if sale := after_sale_decision(text):
         result = _result(sale.answer, current, "C", sale.status)
         result["sources"] = [{

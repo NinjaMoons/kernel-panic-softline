@@ -3,7 +3,7 @@
 import re
 from typing import NamedTuple
 
-from .document_intent import subscription_document
+from .document_intent import classify_document_intent, subscription_document
 from .references import PLATFORM, SKU_REFERENCE
 
 
@@ -56,6 +56,41 @@ _WHICH_OS = re.compile(
 )
 
 
+_QUESTION_BREAK = re.compile(
+    r"[?;.!]+\s*|,?\s+(?:и|а)\s+(?=(?:когда|как|куда|где|что|како\w+|какие|"
+    r"(?:через\s+)?сколько|можно|нужно|проверьте|пришлите|верните|подключите)\b)"
+)
+
+
+def _subscription_help(message):
+    intent = classify_document_intent(message)
+    if intent.reason == "subject_ambiguous" and intent.plan:
+        text = " ".join(message.casefold().replace("ё", "е").split())
+        pieces = _QUESTION_BREAK.split(text.strip(" ?!."))
+        if len(pieces) == 2 and not _PRIVATE_ACCESS.search(message) and not _ASK_HUMAN.search(text):
+            # Each independent question inherits the one named platform and plan.
+            # The ordinary document reader still has to validate both source anchors.
+            label = "коммерческая" if intent.plan == "commercial" else "пробная"
+            answers = {}
+            for piece in pieces:
+                scoped = f"Softline Подписки, {label} подписка. {piece}"
+                part = classify_document_intent(scoped)
+                if part.disposition != "answerable" or part.plan != intent.plan:
+                    break
+                result = subscription_document(scoped)
+                if result is None:
+                    break
+                if result["status"] != "answered":
+                    return result
+                answers[part.subject] = result
+            if set(answers) == {"activation", "access_email"}:
+                activation, access = answers["activation"], answers["access_email"]
+                answer = (activation["answer"] + " Проверьте электронную почту. В письме Softline будут "
+                          "инструкция и, в зависимости от производителя, данные для входа на его портал или ключ активации.")
+                return {**activation, "answer": answer, "sources": activation["sources"] + access["sources"]}
+    return subscription_document(message)
+
+
 def store_policy(message: str) -> dict | None:
     """Respond only to general policy questions. Offer-specific facts belong to the catalog."""
     query = " ".join(message.casefold().replace("ё", "е").split())
@@ -63,7 +98,7 @@ def store_policy(message: str) -> dict | None:
     product_question = SKU_REFERENCE.search(query) or _WHICH_OS.search(query) or (
         PLATFORM.search(query) and _COMPATIBILITY.search(query)
     )
-    if not private_order and not product_question and (documented := subscription_document(query)):
+    if not private_order and not product_question and (documented := _subscription_help(query)):
         return documented
     if private_order or _PAID_ORDER.search(query):
         return {
@@ -120,7 +155,6 @@ class SupportIntent(NamedTuple):
 
 def support_intent(message, previous=None):
     """A narrow post-purchase lane; catalog purchases and general technical questions stay in their lanes."""
-    from .document_intent import classify_document_intent
     from .feedback import _help_topic
     from .journal import _redact
 
@@ -145,19 +179,18 @@ def support_intent(message, previous=None):
         topic = prior
     else:
         return None
-    private = bool(_ORDER_STATUS.search(text) or _PRIVATE_ACCESS.search(message) or _redact(message, len(message)) != message)
+    private = bool(document.reason == "private_state" or _ORDER_STATUS.search(text)
+                   or _PRIVATE_ACCESS.search(message) or _redact(message, len(message)) != message)
     return SupportIntent(topic, human or bool(prior == topic and _FAILED_ADVICE.search(text)), private,
                          prior == topic and bool(_FOLLOW_ONLY.fullmatch(text)), decline)
 
 
 def support_answer(message, intent, previous, reviewed_lookup):
-    from .document_intent import subscription_document
-
     topic = intent.subject
     result = None
     if not intent.manager and not intent.private:
         if topic == "subscription":
-            result = subscription_document(message)
+            result = _subscription_help(message)
         elif topic == "access":
             result = reviewed_lookup(message) if reviewed_lookup else None
             if result is None:
@@ -180,3 +213,16 @@ def support_answer(message, intent, previous, reviewed_lookup):
                           "Для проверки достаточно названия продукта и описания затруднения. Ключ и пароль присылать не нужно.",
                           escalate=True)
     return {**result, "support_topic": topic}
+
+
+def personal_subscription_case(message):
+    """An individual subscription problem must not be closed by generic product activation advice."""
+    if "softline" not in message.casefold():
+        return None
+    document = classify_document_intent(message)
+    if not document.platform_mentioned or document.reason not in {"private_state", "failed_flow", "access_recovery"}:
+        return None
+    intent = support_intent(message)
+    if intent is None or intent.subject != "subscription":
+        return None
+    return support_answer(message, intent, None, None)
