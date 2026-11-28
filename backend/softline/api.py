@@ -138,6 +138,9 @@ class TimedCatalog:
     def get(self, *args, **kwargs):
         return self._read(self.catalog.get, *args, **kwargs)
 
+    def get_many(self, offer_ids):
+        return self._read(self.catalog.get_many, offer_ids)
+
     def recover(self, *args, **kwargs):
         return self._read(self.catalog.recover, *args, **kwargs)
 
