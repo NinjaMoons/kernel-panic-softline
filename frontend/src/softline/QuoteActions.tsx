@@ -549,6 +549,7 @@ export function QuoteManager() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [journalEnabled, setJournalEnabled] = useState(false);
+  const [inboxEnabled, setInboxEnabled] = useState(false);
   const [gapsVersion, setGapsVersion] = useState(0);
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(false);
   const [draftEvent, setDraftEvent] = useState<string>();
@@ -563,8 +564,9 @@ export function QuoteManager() {
     try {
       setQueue(await api<RequestRecord[]>(prefix + '/manager/queue'));
       setAuthenticated(true);
-      const health = await api<{ features?: { journal?: boolean; knowledge?: boolean } }>('/api/health');
+      const health = await api<{ features?: { journal?: boolean; knowledge?: boolean; manager_inbox?: boolean } }>('/api/health');
       setJournalEnabled(health.features?.journal === true);
+      setInboxEnabled(health.features?.manager_inbox === true);
       setKnowledgeEnabled(health.features?.knowledge === true);
     } catch (problem) {
       if (problem instanceof ApiError && problem.status === 401) setAuthenticated(false);
@@ -656,7 +658,7 @@ export function QuoteManager() {
         <button type="submit" disabled={busy}>Войти</button>
       </form>}
     </section>
-    {authenticated && journalEnabled && <ManagerInbox version={gapsVersion}
+    {authenticated && inboxEnabled && <ManagerInbox version={gapsVersion}
       onReplied={() => setGapsVersion(v => v + 1)}
       renderCase={(id, done) => <ClientReply key={id} eventId={id} showGoal onReplied={done} />} />}
     {authenticated && journalEnabled && <RepeatedCatalogGaps refreshVersion={gapsVersion}

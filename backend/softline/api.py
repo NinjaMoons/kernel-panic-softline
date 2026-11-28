@@ -367,6 +367,8 @@ def contest_profile(root: Path):
                 manifest["index_sha256"] = snapshot.index_sha256
         features = {"quote": quote_enabled, "model": agent is not None or planner is not None, "journal": journal_enabled,
                     "knowledge": knowledge_enabled}
+        if journal_enabled and quote_enabled:
+            features["manager_inbox"] = True
         if agent is not None:
             features["catalog_agent"] = "configured"
             features["provider_configured"] = getattr(agent, "provider", None) is not None
