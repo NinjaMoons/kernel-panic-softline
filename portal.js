@@ -11,7 +11,7 @@ async function showDemo() {
     const link = document.getElementById('demo');
     link.href = url.href;
     link.hidden = false;
-    document.getElementById('mode').textContent = 'Внешний стенд показывает пять учебных карточек в режиме каталога. Полный цикл с менеджером доступен в локальной сборке.';
+    document.getElementById('mode').textContent = 'При первом входе нажмите Visit Site. На стенде пять учебных карточек, внешняя модель выключена. Обе роли доступны в сборке для Windows.';
   } catch { /* Offline materials and source links stay available. */ }
 }
 void showDemo();
