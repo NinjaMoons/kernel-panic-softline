@@ -117,11 +117,19 @@ const starterPrompts = [
     title: 'Знаю продукт',
     hint: 'Название, артикул или версия',
     prompt: 'Ищу ',
+    demoPrompt: 'Нужна лицензия DEMO-ORBIT для Windows на 20 пользователей.',
   },
   {
     title: 'Выбираю решение',
     hint: 'Задача, среда и масштаб',
     prompt: 'Подберите программу для ',
+    demoPrompt: 'Подберите решение для защиты почты',
+  },
+  {
+    title: 'Вопрос о продукте',
+    hint: 'Характеристика или условие лицензии',
+    prompt: 'Какие операционные системы поддерживает ',
+    demoPrompt: 'Какая версия у артикула DEMO-ORBIT?',
   },
 ];
 
@@ -887,7 +895,8 @@ export function SoftlineChat() {
         {turns.length === 0 && !restoring && <div className="sl-starters">
           {starterPrompts.map(starter => <button type="button" className="secondary sl-starter"
             key={starter.title} disabled={sending} onClick={() => {
-              setDraft(starter.prompt);
+              const isJuryDemo = document.querySelector('[data-softline-jury="synthetic-r610"]') !== null;
+              setDraft(isJuryDemo ? starter.demoPrompt : starter.prompt);
               input.current?.focus();
             }}>
             <strong>{starter.title}</strong>

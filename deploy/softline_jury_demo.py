@@ -19,7 +19,7 @@ DEFAULT_STATE = ROOT / "data" / "softline" / "jury-demo-v1"
 DEFAULT_PORT = 18726
 MARKER = ".softline-jury-v1"
 REVISION = revision("a")
-BANNER = """<nav aria-label="Демонстрационный стенд" style="padding:.65rem 1rem;background:#173047;color:white;
+BANNER = """<nav data-softline-jury="synthetic-r610" aria-label="Демонстрационный стенд" style="padding:.65rem 1rem;background:#173047;color:white;
 font:500 16px/1.4 system-ui;display:flex;flex-wrap:wrap;gap:.45rem 1.4rem;align-items:center">
 <strong>Демо для жюри · 5 синтетических карточек</strong>
 <a href="/softline" style="color:white">Клиент</a>
