@@ -318,6 +318,12 @@ def contest_profile(root: Path):
                 response.headers["Cache-Control"] = "no-store"
                 return journal.recent()
 
+            @app.get("/api/softline/journal/manager/inbox", dependencies=[Depends(access.require_manager)])
+            def pending_manager_cases(response: Response, after: int = Query(0, ge=0, le=2**63 - 1)):
+                from .manager_inbox import pending_handoffs
+                response.headers["Cache-Control"] = "no-store"
+                return pending_handoffs(journal, after)
+
             @app.get("/api/softline/journal/manager/repeated-gaps", dependencies=[Depends(access.require_manager)])
             def repeated_gaps(response: Response, offset: int = Query(0, ge=0)):
                 response.headers["Cache-Control"] = "no-store"

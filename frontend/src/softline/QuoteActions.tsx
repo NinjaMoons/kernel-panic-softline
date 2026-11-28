@@ -622,6 +622,9 @@ export function QuoteManager() {
         <button type="submit" disabled={busy}>Войти</button>
       </form>}
     </section>
+    {authenticated && journalEnabled && <ManagerInbox version={gapsVersion}
+      onReplied={() => setGapsVersion(v => v + 1)}
+      renderCase={(id, done) => <ClientReply key={id} eventId={id} showGoal onReplied={done} />} />}
     {authenticated && journalEnabled && <RepeatedCatalogGaps refreshVersion={gapsVersion}
       renderCase={(id, onSaved) => <ClientReply key={id} eventId={id} showGoal
         onReplied={() => { onSaved(); setGapsVersion(v => v + 1); }} />} />}
@@ -646,3 +649,4 @@ export function QuoteManager() {
 }
 import { KnowledgeReview } from './KnowledgeReview';
 import { PilotMetrics } from './PilotMetrics';
+import { ManagerInbox } from './ManagerInbox';
