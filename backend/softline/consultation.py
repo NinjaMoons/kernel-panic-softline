@@ -2228,6 +2228,11 @@ def _consult_single(
             "В каталоге подходящая услуга пока не подтверждена. Уточните продукт и желаемый уровень поддержки.",
             state, "A", "unknown",
         )
+    if not (product_hint or discovery_hint):
+        from .manufacturer_code import fit_choice_turn
+
+        if picked := fit_choice_turn(catalog, message, current, selected_offer_id=selected_offer_id):
+            return picked
     if not (selected_offer_id or product_hint or discovery_hint):
         from .agent_evidence import exact_fit_answer
 
