@@ -23,7 +23,7 @@ from .catalog_agent import CatalogAgent, _REQUEST_QUOTE, catalog_agent_from_env,
 from .chat_history import mount_chat_history
 from .consultation import _state, consult, keyboard_confirmation
 from .decision import apply_decision
-from . import family_choice
+from . import comparison_resume, family_choice
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact, saved_receipt
@@ -51,6 +51,10 @@ class Turn(BaseModel):
 class FinishSession(BaseModel):
     model_config = ConfigDict(extra="forbid")
     watermark_event_id: UUID
+
+
+class ComparisonChanged(Exception):
+    """The client's explicit recheck no longer refers to the last retained owner event."""
 
 
 def _private_requirement_handoff(state):
@@ -302,7 +306,10 @@ def contest_profile(root: Path):
                 if state is None:
                     return None
                 result = {"event_id": continuation["event_id"], "state": state}
-                if state.get("family_choice"):
+                if (continuation.get("comparison_basis") or {}).get("purchase"):
+                    state["comparison_event_id"] = continuation["event_id"]
+                    result["actions"] = [comparison_resume.ACTION]
+                elif state.get("family_choice"):
                     actions = family_choice.resume_actions(catalog(), state, continuation.get("family_offers"))
                     if not actions:
                         return None
@@ -425,6 +432,29 @@ def contest_profile(root: Path):
         return {"offers": catalog().search(q, limit=limit)}
 
     def build_turn(body, previous, started, check_active=None, billing_operation=None, report_tool=None, owner_session=None):
+        if body.message == comparison_resume.RECHECK:
+            saved = journal.latest_continuation(*owner_session) if continuation_enabled and owner_session else None
+            marker = (body.state or {}).get("comparison_event_id")
+            if (not saved or not marker or marker != saved["event_id"] or body.selected_offer_id
+                    or (body.expected_event_id and str(body.expected_event_id) != marker)
+                    or not (saved.get("comparison_basis") or {}).get("purchase")):
+                raise ComparisonChanged
+            measured = TimedCatalog(catalog())
+            if measured.manifest()["revision"] != saved["revision"]:
+                raise ComparisonChanged
+            result = comparison_resume.recheck(measured, saved)
+            if result is None or catalog().manifest()["revision"] != saved["revision"]:
+                raise ComparisonChanged
+            current = journal.latest_continuation(*owner_session)
+            if not current or current["event_id"] != marker:
+                raise ComparisonChanged
+            saved.pop("event_id")
+            result["features"] = {"quote": quote_enabled}
+            result["telemetry"] = {"mode": "catalog_rules", "model_calls": 0, "model_applied": False,
+                                   "input_tokens": 0, "output_tokens": 0, "provider_cost_usd": "0",
+                                   "retrieval_calls": measured.calls, "retrieval_ms": round(measured.ms, 3),
+                                   "elapsed_ms": elapsed_ms(started)}
+            return result, saved, False
         state = body.state if agent is None else (previous or {}).get("state")
         selected = body.selected_offer_id
         if agent is not None and selected is not None:
@@ -437,6 +467,7 @@ def contest_profile(root: Path):
             saved = journal.latest_continuation(*owner_session) if continuation_enabled else None
             if saved:
                 saved.pop("event_id", None)
+                saved.pop("comparison_basis", None)
             result = {"path": "C", "status": "clarify" if actions else "answered", "answer": answer,
                       "state": _state(state), "case_status": receipt, "actions": actions, "offers": [], "sources": [],
                       "features": {"quote": quote_enabled},
@@ -559,6 +590,9 @@ def contest_profile(root: Path):
         if continuation_enabled and measured is not None and (saved_state := _continuation_state(result["state"])):
             try:
                 continuation = {"revision": measured.manifest()["revision"], "state": saved_state}
+                if owner_session and (basis := comparison_resume.capture(
+                        journal, owner_session, result, body.message, continuation["revision"])):
+                    continuation["comparison_basis"] = basis
                 if saved_state.get("family_choice") and result["status"] == "clarify":
                     # Only server-rendered sources are eligible for an owner-scoped resumption.
                     refs = [src["offer_id"] for src in result.get("sources", [])
@@ -630,6 +664,10 @@ def contest_profile(root: Path):
             except sqlite3.Error:
                 result["journal"] = {"status": "unavailable"}
             return result
+        except ComparisonChanged:
+            if claim is not None:
+                claims.abort(claim)
+            raise HTTPException(409, "Сравнение больше недоступно. Заново выберите две позиции.") from None
         except JournalSessionErased:
             raise HTTPException(409, "История диалога удалена. Начните новый диалог.") from None
         except ClaimConflict as error:
