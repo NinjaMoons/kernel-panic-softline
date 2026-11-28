@@ -552,6 +552,7 @@ export function QuoteManager() {
   const [inboxEnabled, setInboxEnabled] = useState(false);
   const [gapsVersion, setGapsVersion] = useState(0);
   const [knowledgeEnabled, setKnowledgeEnabled] = useState(false);
+  const [reviewQueueEnabled, setReviewQueueEnabled] = useState(false);
   const [draftEvent, setDraftEvent] = useState<string>();
   const selectedEvent = useRef<{ id: string }>();
   const journalRefreshSerial = useRef(0);
@@ -564,10 +565,13 @@ export function QuoteManager() {
     try {
       setQueue(await api<RequestRecord[]>(prefix + '/manager/queue'));
       setAuthenticated(true);
-      const health = await api<{ features?: { journal?: boolean; knowledge?: boolean; manager_inbox?: boolean } }>('/api/health');
+      const health = await api<{ features?: {
+        journal?: boolean; knowledge?: boolean; manager_inbox?: boolean; review_source_queue?: boolean
+      } }>('/api/health');
       setJournalEnabled(health.features?.journal === true);
       setInboxEnabled(health.features?.manager_inbox === true);
       setKnowledgeEnabled(health.features?.knowledge === true);
+      setReviewQueueEnabled(health.features?.review_source_queue === true);
     } catch (problem) {
       if (problem instanceof ApiError && problem.status === 401) setAuthenticated(false);
       else setError(errorText(problem));
@@ -680,7 +684,7 @@ export function QuoteManager() {
       </>}</JournalDetails>)}
     </section>}
     {authenticated && journalEnabled && <PilotMetrics />}
-    {authenticated && knowledgeEnabled && <KnowledgeReview eventId={draftEvent} />}
+    {authenticated && knowledgeEnabled && <KnowledgeReview eventId={draftEvent} sourceQueueEnabled={reviewQueueEnabled} />}
   </main>;
 }
 import { KnowledgeReview } from './KnowledgeReview';

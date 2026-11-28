@@ -61,7 +61,7 @@ function provenanceText(entry: Entry): string {
   return lines.join(' ');
 }
 
-export function KnowledgeReview({ eventId }: { eventId?: string }) {
+export function KnowledgeReview({ eventId, sourceQueueEnabled }: { eventId?: string; sourceQueueEnabled?: boolean }) {
   const [answer, setAnswer] = useState('');
   const [review, setReview] = useState<{ eventId: string; context: ReviewContext }>();
   const [records, setRecords] = useState<Entry[]>([]);
@@ -204,8 +204,8 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const shown = attention ? records.filter(entry => entry.revision === opened) : records;
   return <section aria-label="Проверенные ответы" className="panel pad">
     <h2>Проверенные ответы</h2>
-    <ReviewSourceQueue disabled={decisionsLocked} onActive={() => { setAttention(true); setOpened(''); }}
-      onOpen={revision => { setAttention(true); setOpened(revision); }} />
+    {sourceQueueEnabled && <ReviewSourceQueue disabled={decisionsLocked} onActive={() => { setAttention(true); setOpened(''); }}
+      onOpen={revision => { setAttention(true); setOpened(revision); }} />}
     {attention && <button type="button" className="secondary" onClick={() => { setAttention(false); setOpened(''); }}>Все карточки</button>}
     {conflictDetail && <p role="alert">{conflictDetail}</p>}
     {refreshError && <p role="alert">{refreshError}</p>}

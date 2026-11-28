@@ -221,7 +221,9 @@ def contest_profile(root: Path):
         knowledge.catalog_revision = lambda: catalog().manifest()["revision"]
         if reviewed_memory:
             from .reviewed_memory import ReviewedMemory
+            from .review_source_queue import mount_review_source_queue
             knowledge.reviewed_memory = ReviewedMemory(knowledge, journal, catalog)
+            mount_review_source_queue(app, knowledge, access)
 
     if quote_enabled:
         from .quote import mount_quote
@@ -376,6 +378,7 @@ def contest_profile(root: Path):
             features["session_memory"] = True
         if reviewed_memory:
             features["reviewed_memory"] = True
+            features["review_source_queue"] = True
         if verified_facts:
             features["verified_catalog_fact"] = True
         if worker_seconds:
