@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError, errorText } from '../api';
 import { ReviewSourceQueue } from './ReviewSourceQueue';
+import { SourceComparison } from './SourceComparison';
 
 const prefix = '/api/softline/knowledge/manager';
 
@@ -30,6 +31,7 @@ type Entry = {
   memory_candidate?: boolean;
   frequency?: number;
   catalog_fact?: CatalogFact;
+  source_comparison?: unknown;
 };
 
 function provenanceText(entry: Entry): string {
@@ -282,6 +284,7 @@ export function KnowledgeReview({ eventId, sourceQueueEnabled }: { eventId?: str
         data-catalog-field={entry.catalog_fact.field} data-catalog-revision={entry.catalog_fact.catalog_revision}
         data-catalog-status={entry.catalog_fact.status}
         data-catalog-disagreement={entry.catalog_fact.disagreement ? 'true' : 'false'}>{provenanceText(entry)}</p>}
+      {attention && <SourceComparison comparison={entry.source_comparison} />}
       <p><a href={entry.source_url} target="_blank" rel="noreferrer">Официальный источник</a>
         {' · '}{entry.revision.slice(0, 12)} · {{
           draft: 'Черновик', published: 'Опубликован', rejected: 'Отклонён', superseded: 'Снят',
