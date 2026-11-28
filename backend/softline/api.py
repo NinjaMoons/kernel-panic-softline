@@ -18,6 +18,7 @@ from backend.metrics import elapsed_ms
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
+from .availability_inquiry import COMMAND as AVAILABILITY_INQUIRY, availability_inquiry
 from .agent_evidence import assess_rules_selection, cite_rules_fact, exact_sku_license_fallback
 from .catalog_agent import CatalogAgent, _REQUEST_QUOTE, catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
@@ -205,7 +206,8 @@ def contest_profile(root: Path):
         journal_path = Path(os.getenv("IK5_SOFTLINE_JOURNAL_DB") or root / "data" / "softline" / "journal.sqlite3")
         idle = int(os.getenv("IK5_SOFTLINE_SESSION_IDLE_SECONDS", "120")) if memory_enabled else None
         journal = ConsultationJournal(journal_path, memory_idle_seconds=idle)
-    claims = RequestClaims(journal) if journal is not None and (agent is not None or planner is not None) else None
+    model_claims_enabled = agent is not None or planner is not None
+    receipts = RequestClaims(journal) if journal is not None and (model_claims_enabled or quote_enabled) else None
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -269,11 +271,11 @@ def contest_profile(root: Path):
     if journal is not None:
         mount_chat_history(app, journal, journal_owner)
 
-        if claims is not None:
+        if receipts is not None:
             @app.get("/api/softline/journal/sessions/{session_id}/requests/{request_id}/progress")
             def consultation_progress(session_id: UUID, request_id: UUID, request: Request, response: Response):
                 response.headers["Cache-Control"] = "no-store"
-                progress = claims.progress(journal_owner(request), session_id, request_id)
+                progress = receipts.progress(journal_owner(request), session_id, request_id)
                 if progress is None:
                     raise HTTPException(404, "Запрос не найден.", headers={"Cache-Control": "no-store"})
                 return progress
@@ -281,7 +283,7 @@ def contest_profile(root: Path):
             @app.get("/api/softline/journal/sessions/{session_id}/requests/{request_id}")
             def saved_consultation(session_id: UUID, request_id: UUID, request: Request, response: Response):
                 response.headers["Cache-Control"] = "no-store"
-                receipt = claims.receipt(journal_owner(request), session_id, request_id)
+                receipt = receipts.receipt(journal_owner(request), session_id, request_id)
                 if receipt is None:
                     raise HTTPException(404, "Сохранённого ответа нет.", headers={"Cache-Control": "no-store"})
                 return receipt
@@ -434,6 +436,16 @@ def contest_profile(root: Path):
         return {"offers": catalog().search(q, limit=limit)}
 
     def build_turn(body, previous, started, check_active=None, billing_operation=None, report_tool=None, owner_session=None):
+        if body.message == AVAILABILITY_INQUIRY:
+            measured = TimedCatalog(catalog())
+            result = availability_inquiry(measured, journal if quote_enabled else None, owner_session,
+                                          selected_offer_id=body.selected_offer_id, expected_event_id=body.expected_event_id)
+            result["features"] = {"quote": quote_enabled}
+            result["telemetry"] = {"mode": "catalog_rules", "model_applied": False, "model_calls": 0,
+                                   "retrieval_calls": measured.calls, "retrieval_ms": round(measured.ms, 3),
+                                   "elapsed_ms": elapsed_ms(started), "input_tokens": 0, "output_tokens": 0,
+                                   "provider_cost_usd": "0"}
+            return result, None, False
         if body.message == comparison_resume.RECHECK:
             saved = journal.latest_continuation(*owner_session) if continuation_enabled and owner_session else None
             marker = (body.state or {}).get("comparison_event_id")
@@ -639,9 +651,11 @@ def contest_profile(root: Path):
         started = perf_counter()
         response.headers["Cache-Control"] = "no-store"
         event_scope = None
+        stock_request = body.message == AVAILABILITY_INQUIRY
+        claims = receipts if model_claims_enabled or stock_request else None
         if journal is not None:
             owner = journal_owner(request)
-            if agent is not None and (body.session_id is None or body.request_id is None):
+            if (agent is not None or stock_request) and (body.session_id is None or body.request_id is None):
                 raise HTTPException(422, "Для этого диалога нужны session_id и request_id.")
             event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
         claim = None
