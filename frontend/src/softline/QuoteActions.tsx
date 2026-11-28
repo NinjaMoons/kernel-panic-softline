@@ -70,9 +70,20 @@ type QuoteSnapshot = {
 type Confirmation = QuoteSelection & { confirmation: string; request_id: string; confirmed: true };
 type Pending = {
   contextKey: string;
-  preview: QuoteSnapshot;
+  preview: QuoteSnapshot & { confirmation?: string };
   payload: Confirmation;
 };
+type HeldPreview = {
+  requestId: string;
+  epoch: number;
+  contextKey: string;
+  snapshot: QuoteSnapshot;
+};
+
+function snapshotForComparison(preview: QuoteSnapshot & { confirmation?: string }): QuoteSnapshot {
+  const { confirmation: _bearer, ...snapshot } = preview;
+  return snapshot;
+}
 type RequestRecord = Omit<QuoteSnapshot, 'status'> & {
   id: string;
   document_url: string;
@@ -176,7 +187,10 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
   const [available, setAvailable] = useState(false);
   const [cart, setCart] = useState<CartLine[]>([]);
   const [prepared, setPending] = useState<Pending>();
+  const [heldPreview, setHeldPreview] = useState<HeldPreview>();
   const [signedPreview, setSignedPreview] = useState<QuoteSnapshot>();
+  const contextNow = useRef(contextKey);
+  contextNow.current = contextKey;
   const [record, setRecord] = useState<RequestRecord>();
   const [previewing, setPreviewing] = useState(false);
   const [error, setError] = useState('');
@@ -207,6 +221,8 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
   useLayoutEffect(() => {
     activePreview.current = 0;
     setPending(undefined);
+    setHeldPreview(undefined);
+    setSignedPreview(undefined);
     setError('');
     setPreviewing(false);
   }, [contextKey]);
@@ -215,6 +231,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     setRecord(undefined);
     setAttempt(undefined);
     setPending(undefined);
+    setHeldPreview(undefined);
     setSignedPreview(undefined);
     setError('');
     setPreviewing(false);
@@ -350,7 +367,18 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
   async function confirm(payload: Confirmation) {
     if (confirming.current || activePreview.current || quantityBlocked) return;
     const epoch = currentReceiptEpoch();
-    const shown = pending?.preview;
+    const requestContext = contextKey;
+    const captured = pending?.payload.request_id === payload.request_id
+      ? snapshotForComparison(pending.preview) : undefined;
+    const retained = heldPreview
+      && heldPreview.requestId === payload.request_id
+      && heldPreview.epoch === epoch
+      && heldPreview.contextKey === requestContext
+      ? heldPreview.snapshot : undefined;
+    const snapshot = captured ?? retained;
+    setHeldPreview(snapshot
+      ? { requestId: payload.request_id, epoch, contextKey: requestContext, snapshot }
+      : undefined);
     confirming.current = true;
     setPending(undefined);
     setAttempt({ payload });
@@ -359,6 +387,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
       const saved = await api<RequestRecord>(prefix + '/confirm', payload);
       if (epoch !== currentReceiptEpoch()) return;
       setRecord(saved);
+      setHeldPreview(undefined);
       setSignedPreview(undefined);
       setAttempt(undefined);
       if (isOwnedReceipt(saved, saved?.id ?? '')) {
@@ -368,9 +397,11 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     } catch (problem) {
       if (epoch !== currentReceiptEpoch()) return;
       if (problem instanceof ApiError && problem.status === 409) {
-        if (shown) setSignedPreview(shown);
+        const sameBuyer = contextNow.current === requestContext && epoch === currentReceiptEpoch();
+        setHeldPreview(undefined);
         setAttempt(undefined);
         setError(errorText(problem));
+        setSignedPreview(snapshot && sameBuyer ? snapshot : undefined);
       } else {
         // The server may have committed before the response was lost.
         setAttempt({ payload, error: errorText(problem) });
@@ -413,7 +444,8 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     </div>
     {pending && <>
       <h3>Проверьте выбранные позиции</h3>
-      {signedPreview && <QuotePreviewComparison prior={signedPreview} current={pending.preview} />}
+      {signedPreview && <QuotePreviewComparison
+        prior={signedPreview} current={snapshotForComparison(pending.preview)} />}
       <QuoteDetails snapshot={pending.preview} />
       <button type="button" disabled={busy || quantityBlocked} onClick={() => void confirm(pending.payload)}>
         {pending.preview.status === 'needs_manager' ? 'Подтвердить заявку менеджеру' : 'Подтвердить черновик'}
