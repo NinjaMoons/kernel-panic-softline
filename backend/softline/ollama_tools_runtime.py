@@ -26,6 +26,34 @@ class _RequiredNativeRequest(dict):
     """Local marker for a request requiring a native call. Only dict entries are serialized to Ollama."""
 
 
+def _response_json(response):
+    if not response.is_success:
+        raise ResponsesError("model_not_found" if response.status_code == 404 else "provider_http_error")
+    try:
+        value = response.json()
+    except ValueError:
+        raise ResponsesError("invalid_response") from None
+    if not isinstance(value, dict) or value.get("error"):
+        raise ResponsesError("invalid_response")
+    return value
+
+
+def installed_gguf(client, model, pinned, *, capabilities):
+    tags = _response_json(client.get("/api/tags")).get("models")
+    row = next((r for r in tags if isinstance(r, dict) and r.get("name") == model), None) if isinstance(tags, list) else None
+    if (not row or not isinstance(row.get("digest"), str) or not _DIGEST.fullmatch(row["digest"])
+            or type(row.get("size")) is not int or row["size"] < 1):
+        raise ResponsesError("model_not_found")
+    if pinned and pinned != row["digest"]:
+        raise ResponsesError("model_digest_changed")
+    info = _response_json(client.post("/api/show", json={"model": model}))
+    details = info.get("details")
+    if (info.get("remote_host") or info.get("remote_model") or not isinstance(details, dict)
+            or details.get("format") != "gguf" or not capabilities.issubset(info.get("capabilities") or [])):
+        raise ResponsesError("local_tools_unavailable" if "tools" in capabilities else "local_model_unavailable")
+    return row["digest"]
+
+
 def _compact_schema(value):
     # Pydantic-generated property titles repeat argument names in the model prompt.
     if isinstance(value, dict):
@@ -128,33 +156,9 @@ class OllamaTools:
             body["format"] = text_format["schema"]
         return _RequiredNativeRequest(body) if require_native else body
 
-    @staticmethod
-    def _json(response):
-        if not response.is_success:
-            raise ResponsesError("model_not_found" if response.status_code == 404 else "provider_http_error")
-        try:
-            value = response.json()
-        except ValueError:
-            raise ResponsesError("invalid_response") from None
-        if not isinstance(value, dict) or value.get("error"):
-            raise ResponsesError("invalid_response")
-        return value
-
     def _installed(self, client):
-        tags = self._json(client.get("/api/tags")).get("models")
-        row = next((r for r in tags if isinstance(r, dict) and r.get("name") == self.model), None) if isinstance(tags, list) else None
-        if (not row or not isinstance(row.get("digest"), str) or not _DIGEST.fullmatch(row["digest"])
-                or type(row.get("size")) is not int or row["size"] < 1):
-            raise ResponsesError("model_not_found")
-        pinned = self.expected_digest or self.active_digest
-        if pinned and pinned != row["digest"]:
-            raise ResponsesError("model_digest_changed")
-        info = self._json(client.post("/api/show", json={"model": self.model}))
-        details = info.get("details")
-        if (info.get("remote_host") or info.get("remote_model") or not isinstance(details, dict)
-                or details.get("format") != "gguf" or not {"completion", "tools"}.issubset(info.get("capabilities") or [])):
-            raise ResponsesError("local_tools_unavailable")
-        self.active_digest = row["digest"]
+        self.active_digest = installed_gguf(client, self.model, self.expected_digest or self.active_digest,
+                                             capabilities={"completion", "tools"})
 
     def step(self, body):
         if body.get("model") != self.model:
@@ -165,7 +169,7 @@ class OllamaTools:
             with httpx.Client(base_url=self._base, transport=self._transport, timeout=self.timeout,
                               trust_env=False, follow_redirects=False) as client:
                 self._installed(client)
-                result = self._json(client.post("/api/chat", json=body))
+                result = _response_json(client.post("/api/chat", json=body))
         except httpx.TimeoutException:
             raise ResponsesError("timeout") from None
         except httpx.RequestError:

@@ -17,7 +17,9 @@ from .consultation import (
     BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration, consult, requires_exact_item,
 )
 from .journal import _redact
+from .ollama_tools_runtime import installed_gguf
 from .planner_tools import MODE, run_tool
+from .responses_runtime import ResponsesError
 from .license_devices import requested_devices
 from .photo_editing import perpetual_only
 from .references import SKU_REFERENCE
@@ -86,8 +88,9 @@ def _adapt(plan: Plan, message: str, state, selected_offer_id):
 class LocalPlanner:
     COOLDOWN_SECONDS = 15.0
 
-    def __init__(self, provider):
+    def __init__(self, provider, *, verify_model=None):
         self.provider = provider
+        self.verify_model = verify_model
         self.capacity = BoundedSemaphore(1)
         self.retry_after = 0.0
 
@@ -132,6 +135,9 @@ class LocalPlanner:
             "input_tokens": None, "output_tokens": None, "model_applied": False,
         }
         try:
+            if self.verify_model is not None:
+                trace["provider"] = "ollama"
+                trace["model_digest"] = self.verify_model()
             output = gateway.request("plan_catalog_turn", PROMPT, {
                 "message": message[:1000],
                 "has_selected_offer": bool(selected_offer_id or (state or {}).get("selected_offer_id")),
@@ -165,6 +171,10 @@ class LocalPlanner:
                 return candidate, trace
             trace["model_status"] = "unconfirmed"
             return baseline, trace
+        except ResponsesError as error:
+            self.retry_after = monotonic() + self.COOLDOWN_SECONDS
+            trace["model_status"] = error.kind
+            return baseline, trace
         except httpx.TimeoutException:
             self.retry_after = monotonic() + self.COOLDOWN_SECONDS
             trace["model_status"] = "timeout"
@@ -186,9 +196,23 @@ def local_planner():
     model = os.getenv("IK5_SOFTLINE_MODEL", "").strip()
     if not model:
         return None
-    if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,80}", model):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}", model) or "cloud" in model.casefold():
         raise ValueError("IK5_SOFTLINE_MODEL must name a local Ollama model")
+    port = os.getenv("IK5_SOFTLINE_OLLAMA_PORT", "11434")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ValueError("IK5_SOFTLINE_OLLAMA_PORT must be a TCP port")
+    digest = os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST") or None
+    if digest is not None and not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("IK5_SOFTLINE_OLLAMA_DIGEST must be a SHA-256 digest")
     timeout = float(os.getenv("IK5_SOFTLINE_MODEL_TIMEOUT", "45"))
-    provider = OllamaStructured(model, "http://127.0.0.1:11434", timeout)
+    provider = OllamaStructured(model, f"http://127.0.0.1:{int(port)}", timeout)
     provider.profile = "local"
-    return LocalPlanner(provider)
+
+    def verify_model():
+        nonlocal digest
+        with httpx.Client(base_url=provider.base_url, timeout=min(timeout, 5), trust_env=False,
+                          follow_redirects=False) as client:
+            digest = installed_gguf(client, model, digest, capabilities={"completion"})
+        return digest
+
+    return LocalPlanner(provider, verify_model=verify_model)
