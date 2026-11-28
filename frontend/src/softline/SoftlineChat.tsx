@@ -16,6 +16,7 @@ import {
 import { DialogHistory } from './DialogHistory';
 import { ConsultActivity } from './ConsultActivity';
 import { AnswerTrace } from './AnswerTrace';
+import { AVAILABILITY_INQUIRY, AvailabilityInquiry } from './AvailabilityInquiry';
 import { AssessmentPanel, validAssessment, type Assessment, type EvidenceSource } from './AssessmentPanel';
 import { SessionFinishControls } from './SessionFinishControls';
 import { CompareOfferPair } from './CompareOfferPair';
@@ -169,11 +170,12 @@ function FactList({ facts }: { facts: [string, string][] }) {
   </dl>;
 }
 
-function OfferCard({ offer, selected, position, onSelect }: {
+function OfferCard({ offer, selected, position, onSelect, onStockInquiry }: {
   offer: Offer;
   selected: boolean;
   position?: number;
   onSelect?: () => void;
+  onStockInquiry?: () => void;
 }) {
   const href = sourceUrl(offer.url);
   const facts = factsFrom(offer);
@@ -212,10 +214,11 @@ function OfferCard({ offer, selected, position, onSelect }: {
       <span>Справочно, не для заказа</span>
     </p>}
     {!hasPrice && <p className="muted">Цена требует уточнения</p>}
-    {(href || onSelect) && <div className="sl-offer-actions">
+    {(href || onSelect || onStockInquiry) && <div className="sl-offer-actions">
       {href && <a href={href} target="_blank" rel="noreferrer">Карточка в каталоге</a>}
       {onSelect && <button type="button" className="secondary" aria-pressed={selected}
         onClick={onSelect}>{selected ? 'Выбран для вопроса' : 'Уточнить по варианту'}</button>}
+      {onStockInquiry && <AvailabilityInquiry available={offer.available} onRequest={onStockInquiry} />}
     </div>}
   </article>;
 }
@@ -379,7 +382,7 @@ export function SoftlineChat() {
   const lateWatch = useRef(0);
   const sessionId = useRef<string>();
   useEffect(() => () => { lateWatch.current += 1; }, []);
-  const pendingRequest = useRef<{ id?: string; message: string; offerId?: string }>();
+  const pendingRequest = useRef<{ id?: string; message: string; offerId?: string; eventId?: string }>();
   const epoch = useRef(0);
   const memoryRead = useRef<{ id: string; token: number }>();
   const sessionMemoryEnabledRef = useRef(false);
@@ -566,12 +569,13 @@ export function SoftlineChat() {
     void send(draft);
   }
 
-  async function send(text: string, origin: 'composer' | 'goal' | 'offer-question' = 'composer') {
+  async function send(text: string, origin: 'composer' | 'goal' | 'offer-question' = 'composer',
+    card?: { offerId: string; eventId: string }) {
     const message = text.trim();
     if (!message || inFlight.current || restoring || erasing || dialogueErased) return;
     const goalAction = origin === 'goal';
     const offerQuestion = origin === 'offer-question';
-    const offerId = goalAction ? undefined : offerQuestion ? questionOfferId : pendingSelection;
+    const offerId = card?.offerId ?? (goalAction ? undefined : offerQuestion ? questionOfferId : pendingSelection);
     if (offerQuestion && !offerId) return;
     const requestState = goalAction ? clearSelectedOffer(state) : state;
     const token = ++epoch.current;
@@ -597,8 +601,9 @@ export function SoftlineChat() {
         if (isSessionUuid(sessionId.current)) {
           writeStoredSessionId(sessionId.current);
         }
-        if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== offerId) {
-          pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId };
+        if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== offerId
+          || pendingRequest.current?.eventId !== card?.eventId) {
+          pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId, eventId: card?.eventId };
         }
         if (isSessionUuid(sessionId.current) && pendingRequest.current?.id) {
           writePending({ session: sessionId.current, id: pendingRequest.current.id, at: Date.now() });
@@ -620,6 +625,7 @@ export function SoftlineChat() {
           : {}),
         ...(requestState !== undefined ? { state: requestState } : {}),
         ...(offerId ? { selected_offer_id: offerId } : {}),
+        ...(card ? { expected_event_id: card.eventId } : {}),
       }, 55000);
       if (token !== epoch.current) return;
       if (!result || typeof result.answer !== 'string' || !Array.isArray(result.offers)) {
@@ -942,8 +948,11 @@ export function SoftlineChat() {
               {response.offers.map(offer => {
                 const position = index === turns.length - 1 && !restored && !busy && !dialogueErased
                   ? candidatePosition(response.state, offer.offer_id) : undefined;
+                const event = response.journal?.status === 'saved' ? response.journal.event_id : undefined;
                 return <OfferCard key={offer.offer_id} offer={offer} position={position}
                   selected={selection?.offer_id === offer.offer_id}
+                  onStockInquiry={position !== undefined && journalEnabled && quoteEnabled && event && !draft.trim()
+                    ? () => void send(AVAILABILITY_INQUIRY, 'composer', { offerId: offer.offer_id, eventId: event }) : undefined}
                   onSelect={position === undefined ? undefined : () => choose(offer)} />;
               })}
             </div>}
