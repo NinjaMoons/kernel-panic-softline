@@ -15,7 +15,6 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend.access import Access
 from backend.metrics import elapsed_ms
-from backend.support_workflow.models import OperatorCommand
 from backend.support_workflow.resolver import InvalidTransition, RevisionConflict
 
 from .accounting_family import accounting_request
@@ -28,7 +27,7 @@ from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact, saved_receipt
 from .mail_scope import mail_attachment_reply
-from .manager_case import ManagerCases
+from .manager_case import ManagerCases, SoftlineOperatorCommand
 from .pdf_scope import pdf_request
 from .planning import local_planner
 from .request_claims import ClaimConflict, RequestClaims
@@ -338,7 +337,7 @@ def contest_profile(root: Path):
                     raise HTTPException(404, str(error)) from None
 
             @app.post("/api/softline/journal/manager/cases/{event_id}/operator", dependencies=[Depends(access.require_manager)])
-            def reply_to_client(event_id: UUID, command: OperatorCommand, response: Response):
+            def reply_to_client(event_id: UUID, command: SoftlineOperatorCommand, response: Response):
                 response.headers["Cache-Control"] = "no-store"
                 try:
                     return cases.reply(event_id, command)
