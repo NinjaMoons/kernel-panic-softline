@@ -555,6 +555,17 @@ class CatalogAgent:
         inputs = [{"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
         assessments, drafts, seen = {}, {}, set()
         native_price_reads = {}
+
+        def read_field(args):
+            ref = args["ref"]
+            observation = evidence.read(**args)
+            if args["field"] == "/price" and observation["status"] in {"verified", "unknown", "restricted"}:
+                native_price_reads[ref] = observation
+            if observation["status"] == "verified" and ref in assessments:
+                assessments.pop(ref)
+                seen.discard(("check", json.dumps({"ref": ref}, sort_keys=True, ensure_ascii=False)))
+            return observation
+
         def price_recovery(status):
             if amended or pending_quote or drafts or not native_price_reads:
                 return None
@@ -710,9 +721,36 @@ class CatalogAgent:
                         break
                     trace.update(model_status="ok", mode="open_weight_agent" if local else "api_agent", model_applied=True)
                     return result, trace
-                if len(turn.calls) != 1:
-                    trace["model_status"] = "invalid"
+                if len(trace["tool_names"]) + len(turn.calls) > MAX_STEPS:
+                    trace["model_status"] = "round_limit"
                     break
+                if len(turn.calls) > 1:
+                    # Only fetched references and distinct, approved fields are independent.
+                    # Validate the entire read batch before applying its first observation.
+                    reads = [normalize_tool_call(c.name, c.arguments, schemas={"read": Read}) for c in turn.calls]
+                    if getattr(self.provider, "profile", None) != "gemini" or not all(
+                        p.ok and p.name == "read" and p.arguments["ref"] in evidence.rows
+                        and p.arguments["field"] in evidence.allowed_fields for p in reads
+                    ):
+                        trace["model_status"] = "invalid"
+                        break
+                    signatures = {("read", json.dumps(p.arguments, sort_keys=True, ensure_ascii=False)) for p in reads}
+                    if len(signatures) != len(reads) or signatures & seen:
+                        trace["model_status"] = "no_progress"
+                        break
+                    seen.update(signatures)
+                    outputs = {}
+                    for call, proposal in zip(turn.calls, reads, strict=True):
+                        args = proposal.arguments
+                        observation = read_field(args)
+                        outputs[call.call_id] = observation
+                        trace["tool_names"].append("read")
+                        trace["repair_count"] += bool(proposal.repair_kinds)
+                        trace["tool_observations"].append(_tool_observation("read", "dispatch", observation, args["field"]))
+                        if report_tool is not None and observation["status"] == "verified":
+                            report_tool("read")
+                    inputs = turn.next_input(inputs, outputs)
+                    continue
                 call = turn.calls[0]
                 proposal = normalize_tool_call(call.name, call.arguments, schemas=SCHEMAS)
                 if not proposal.ok:
@@ -731,13 +769,7 @@ class CatalogAgent:
                     if name == "search":
                         observation = evidence.search(**args)
                     elif name == "read":
-                        observation = evidence.read(**args)
-                        if args["field"] == "/price" and observation["status"] in {"verified", "unknown", "restricted"}:
-                            native_price_reads[args["ref"]] = observation
-                        if observation["status"] == "verified" and args["ref"] in assessments:
-                            # read invalidates EvidenceTools' verified state for this reference.
-                            assessments.pop(args["ref"])
-                            seen.discard(("check", json.dumps({"ref": args["ref"]}, sort_keys=True, ensure_ascii=False)))
+                        observation = read_field(args)
                     elif name == "check":
                         observation = evidence.check(**args)
                         assessments[args["ref"]] = observation

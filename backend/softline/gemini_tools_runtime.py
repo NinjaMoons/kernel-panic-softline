@@ -41,22 +41,27 @@ def _id(value):
     return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_:.+=/-]{1,180}", value) else None
 
 
+MAX_PARALLEL_READS = 3
+
+
 @dataclass(frozen=True)
 class _GeminiTurn(ResponseTurn):
     def next_input(self, input_items, observations):
-        if self.status != "completed" or len(self.calls) != 1:
+        if self.status != "completed" or not self.calls:
             raise ValueError("no_completed_call")
-        call = self.calls[0]
-        if set(observations) != {call.call_id}:
+        if set(observations) != {call.call_id for call in self.calls}:
             raise ValueError("unmatched_call")
         content = self.continuation[0]
-        original = next(part["functionCall"] for part in content["parts"] if "functionCall" in part)
-        observation = observations[call.call_id]
-        reply = {"name": original["name"], "response": observation if isinstance(observation, dict) else {"result": observation}}
-        if "id" in original:
-            reply["id"] = original["id"]
+        originals = (part["functionCall"] for part in content["parts"] if "functionCall" in part)
+        replies = []
+        for call, original in zip(self.calls, originals, strict=True):
+            value = observations[call.call_id]
+            reply = {"name": original["name"], "response": value if isinstance(value, dict) else {"result": value}}
+            if "id" in original:
+                reply["id"] = original["id"]
+            replies.append({"functionResponse": reply})
         # Native content contains opaque thoughtSignatures, possibly on non-call parts.
-        return [*input_items, deepcopy(content), {"role": "user", "parts": [{"functionResponse": reply}]}]
+        return [*input_items, deepcopy(content), {"role": "user", "parts": replies}]
 
 
 class GeminiTools:
@@ -158,21 +163,31 @@ class GeminiTools:
         if not isinstance(parts, list) or content.get("role") != "model":
             raise ResponsesError("invalid_response", request_id, usage)
         calls, text = [], []
+        provider_ids = set()
         for part in parts:
             if not isinstance(part, dict):
                 raise ResponsesError("invalid_response", request_id, usage)
             if "functionCall" in part:
                 raw = part["functionCall"]
                 if (not isinstance(raw, dict) or not isinstance(raw.get("name"), str)
-                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw["name"]) or calls):
+                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw["name"])):
                     raise ResponsesError("invalid_tool_call", request_id, usage)
-                ref = raw.get("id", raw["name"])  # local lookup only when provider omits ID
+                if calls and (len(calls) >= MAX_PARALLEL_READS or raw["name"] != "read" or calls[0].name != "read"):
+                    raise ResponsesError("invalid_tool_call", request_id, usage)
+                ref = raw.get("id", raw["name"])
                 args = raw.get("args", {})
                 if not isinstance(ref, str) or not ref or not isinstance(args, dict):
                     raise ResponsesError("invalid_tool_call", request_id, usage)
+                if "id" in raw:
+                    if ref in provider_ids:
+                        raise ResponsesError("invalid_tool_call", request_id, usage)
+                    provider_ids.add(ref)
                 calls.append(NativeCall(ref, raw["name"], json.dumps(args)))
             if isinstance(part.get("text"), str) and not part.get("thought"):
                 text.append(part["text"])
         if not calls and not any(text):
             raise ResponsesError("empty_response", request_id, usage)
+        if len(calls) > 1:
+            # Positional IDs stay local; Gemini receives original IDs, or replies in request order.
+            calls = [NativeCall(f"part:{i}", call.name, call.arguments) for i, call in enumerate(calls)]
         return turn("completed", None, "".join(text), tuple(calls), (content,))
