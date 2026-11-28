@@ -35,8 +35,9 @@ type Offer = {
 };
 
 const PENDING_KEY = 'softline.journal.pendingRequest';
-const PENDING_TTL_MS = 150000;
-type PendingRecord = { session: string; id: string; message: string; at: number };
+const PENDING_TTL_MS = 900000;   // верхняя граница ожидания: сервер подтверждает pending через /progress
+// В браузере хранятся только идентификаторы и время отправки: текст реплики клиента не сохраняется.
+type PendingRecord = { session: string; id: string; at: number };
 function writePending(value: PendingRecord) {
   try { sessionStorage.setItem(PENDING_KEY, JSON.stringify(value)); } catch { /* хранилище недоступно */ }
 }
@@ -46,7 +47,7 @@ function clearPending() {
 function readPending(): PendingRecord | null {
   try {
     const value = JSON.parse(sessionStorage.getItem(PENDING_KEY) ?? 'null') as PendingRecord | null;
-    return value && isSessionUuid(value.session) && isSessionUuid(value.id) && typeof value.message === 'string'
+    return value && isSessionUuid(value.session) && isSessionUuid(value.id)
       && Number.isFinite(value.at) && Date.now() - value.at < PENDING_TTL_MS ? value : null;
   } catch { return null; }
 }
@@ -457,17 +458,8 @@ export function SoftlineChat() {
     const pending = readPending();
     if (!pending || pending.session !== saved || sessionId.current !== saved || inFlight.current) return;
     const token = epoch.current;
-    try {
-      const events = await api<JournalEvent[]>(`/api/softline/journal/sessions/${saved}`, undefined, 4000);
-      if (token !== epoch.current || sessionId.current !== saved) return;
-      if (Array.isArray(events) && events.some(event => event?.request_id === pending.id)) {
-        clearPending();            // ответ уже сохранён и показан восстановлением журнала
-        return;
-      }
-    } catch { /* журнал недоступен: наблюдение всё равно запускаем */ }
-    if (token !== epoch.current || sessionId.current !== saved) return;
-    pendingRequest.current = { id: pending.id, message: pending.message };
-    watchLateAnswer(pending.id, saved, pending.message, token);
+    pendingRequest.current = { id: pending.id, message: '' };
+    watchLateAnswer(pending.id, saved, undefined, token, pending.at);
   }
 
   useEffect(() => {
@@ -597,6 +589,9 @@ export function SoftlineChat() {
         if (pendingRequest.current?.message !== message || pendingRequest.current?.offerId !== offerId) {
           pendingRequest.current = { id: crypto.randomUUID?.(), message, offerId };
         }
+        if (isSessionUuid(sessionId.current) && pendingRequest.current?.id) {
+          writePending({ session: sessionId.current, id: pendingRequest.current.id, at: Date.now() });
+        }
         if (!journalReady.current) {
           try {
             await api('/api/softline/journal/bootstrap', undefined, 3000);
@@ -648,10 +643,10 @@ export function SoftlineChat() {
         && pendingRequest.current?.id && isSessionUuid(sessionId.current)) {
         // Сервер мог сохранить ответ после обрыва: ждём его в журнале с тем же request_id.
         setError('');
-        writePending({ session: sessionId.current, id: pendingRequest.current.id, message, at: Date.now() });
         watchLateAnswer(pendingRequest.current.id, sessionId.current, message, token);
         return;
       }
+      if (!(reason instanceof ApiError) || (reason.status !== 0 && reason.status !== 409)) clearPending();
       setError(reason instanceof ApiError && reason.status === 503
         ? 'Поиск временно недоступен. Повторите попытку после загрузки каталога.'
         : errorText(reason));
@@ -664,21 +659,49 @@ export function SoftlineChat() {
     }
   }
 
-  function watchLateAnswer(requestId: string, session: string, message: string, token: number) {
+  function watchLateAnswer(requestId: string, session: string, knownMessage: string | undefined, token: number,
+    startedAt = Date.now()) {
     const run = ++lateWatch.current;
-    const deadline = Date.now() + 150000;
     setLateWaiting(true);
+    let completedSeen = 0;
     const alive = () => run === lateWatch.current && token === epoch.current
       && sessionId.current === session && pendingRequest.current?.id === requestId;
     const stop = (failure?: string) => {
       if (run !== lateWatch.current) return;
+      clearPending();
       setLateWaiting(false);
       if (failure) setError(failure);
     };
+    const show = async (hit: JournalEvent) => {
+      const message = knownMessage ?? (typeof hit.question === 'string' ? hit.question : '');
+      let full: Consultation | undefined;
+      try {
+        const receipt = await api<Consultation>(
+          `/api/softline/journal/sessions/${session}/requests/${requestId}`, undefined, 4000);
+        if (receipt && typeof receipt.answer === 'string' && Array.isArray(receipt.offers)) full = receipt;
+      } catch { /* старая база: используем чтение журнала */ }
+      if (!alive()) return stop();
+      if (full) {
+        setTurns(previous => [...previous, { message, response: full! }]);
+        setState(full.state);
+        const chosen = selectedId(full.state);
+        setSelection(full.offers.find(offer => offer.offer_id === chosen) ?? null);
+        setExplicitSelection(undefined);
+        setPendingSelection(undefined);
+        if (full.journal?.status === 'saved') void refreshMemory(session, token);
+      } else {
+        setTurns(previous => [...previous, { message, restored: true,
+          response: { answer: hit.answer as string, state: undefined, offers: [] as [] } }]);
+      }
+      pendingRequest.current = undefined;
+      setDraft('');
+      setError('');
+      setHistoryVersion(value => value + 1);
+      stop();
+    };
     const tick = async () => {
       if (!alive()) return stop();
-      if (Date.now() > deadline) {
-        clearPending();
+      if (Date.now() - startedAt > PENDING_TTL_MS) {
         return stop('Ответ пока не получен. Повторите отправку: тот же запрос не будет продублирован.');
       }
       if (document.visibilityState === 'visible' && !inFlight.current) {
@@ -688,41 +711,28 @@ export function SoftlineChat() {
           const hit = Array.isArray(events) ? events.find(event => event?.request_id === requestId
             && event.outcome !== 'manager_reply' && event.actor_role !== 'manager'
             && typeof event.answer === 'string' && event.answer !== '') : undefined;
-          if (hit) {
-            // Полный исходный ответ: основание, offers, state, действия. Нет маршрута или записи — только текст из журнала.
-            let full: Consultation | undefined;
-            try {
-              const receipt = await api<Consultation>(
-                `/api/softline/journal/sessions/${session}/requests/${requestId}`, undefined, 4000);
-              if (receipt && typeof receipt.answer === 'string' && Array.isArray(receipt.offers)) full = receipt;
-            } catch { /* старая база: используем чтение журнала */ }
-            if (!alive()) return stop();
-            if (full) {
-              setTurns(previous => [...previous, { message, response: full! }]);
-              setState(full.state);
-              const chosen = selectedId(full.state);
-              setSelection(full.offers.find(offer => offer.offer_id === chosen) ?? null);
-              setExplicitSelection(undefined);
-              setPendingSelection(undefined);
-              if (full.journal?.status === 'saved') void refreshMemory(session, token);
-            } else {
-              const restored = turnsFromJournalEvents([{ ...hit, question: message }])[0];
-              if (restored) setTurns(previous => [...previous, { ...restored, restored: true }]);
-            }
-            pendingRequest.current = undefined;
-            clearPending();
-            setDraft('');
-            setError('');
-            setHistoryVersion(value => value + 1);
-            return stop();
+          if (hit) return void await show(hit);
+          // Ответа в журнале нет: продолжаем ждать, только пока сервер подтверждает pending.
+          const progress = await api<{ status: string }>(
+            `/api/softline/journal/sessions/${session}/requests/${requestId}/progress`, undefined, 4000)
+            .catch((reason: unknown) => (reason instanceof ApiError && reason.status === 404 ? { status: 'missing' }
+              : reason instanceof ApiError && [401, 403, 409, 428].includes(reason.status) ? { status: 'closed' }
+              : { status: 'unreachable' }));
+          if (!alive()) return stop();
+          if (progress.status === 'indeterminate') {
+            return stop('Обработка прервалась. Повторите отправку: тот же запрос не будет продублирован.');
+          }
+          if (progress.status === 'missing' || progress.status === 'closed') return stop();
+          if (progress.status === 'completed' && ++completedSeen > 3) {
+            return stop('Ответ получен сервером, но не найден в истории. Обновите диалог.');
           }
         } catch (reason) {
-          if (reason instanceof ApiError && [401, 404, 409].includes(reason.status)) { clearPending(); return stop(); }
+          if (reason instanceof ApiError && [401, 404, 409].includes(reason.status)) return stop();
         }
       }
-      window.setTimeout(() => void tick(), 4000);
+      window.setTimeout(() => void tick(), 3000);
     };
-    window.setTimeout(() => void tick(), 4000);
+    window.setTimeout(() => void tick(), 3000);
   }
 
   function reset(options?: { keepDraft?: boolean }) {
