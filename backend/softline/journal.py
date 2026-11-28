@@ -509,6 +509,19 @@ class ConsultationJournal:
                         replies[case["reply_request_id"]]["reply_to_event_id"] = case["case_id"]
             return events
 
+    def offered_source(self, owner, session_id, offer_id, *, selected, expected_event=None):
+        """Return the last retained selection basis from this owner and session only."""
+        latest = self.events(owner, session_id, limit=1)
+        if not latest:
+            return None
+        event = latest[0]
+        ids = event.get("offer_ids", [])
+        if expected_event and str(expected_event) != event["event_id"]:
+            return None
+        if not (selected == offer_id and offer_id in ids or selected is None and ids == [offer_id]):
+            return None
+        return next((s for s in event.get("sources", []) if s.get("offer_id") == offer_id), None)
+
     def latest_continuation(self, owner, session_id):
         owner_hash, session_id = _scope(owner, session_id)
         with self._db() as db:

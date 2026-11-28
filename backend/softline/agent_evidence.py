@@ -772,9 +772,9 @@ def exact_sku_license_fallback(catalog, result, message, needs):
     result["reason_code"] = "license_type_contradicted"
 
 
-def cite_rules_fact(catalog, result, message):
-    """Ground a single exact product-field answer even when the model is unavailable."""
-    from .memory_layers import catalog_question_field
+def cite_rules_fact(catalog, result, message, *, offered_source=None):
+    """Cite a visible scalar from the current row for a named or owner-selected item."""
+    from .memory_layers import catalog_question_field, selected_question_field
     if (result.get("path"), result.get("status")) != ("C", "answered"):
         return
     offers = result.get("offers") or []
@@ -782,17 +782,35 @@ def cite_rules_fact(catalog, result, message):
         return
     sku = offers[0].get("offer_id")
     field = catalog_question_field(message, sku)
-    if not field:
-        return
+    needs_selection = field is None
+    if needs_selection:
+        if offered_source is None or (result.get("state") or {}).get("selected_offer_id") != sku:
+            return
+        field = selected_question_field(message)
+        if not field:
+            return
     row = catalog.get(sku)
+    current_revision = catalog.manifest()["revision"] if row else None
+    if needs_selection:
+        prior = offered_source(sku)
+        if (not row or not prior or row.get("source_revision") != current_revision or row.get("url") != offers[0].get("url")
+                or (prior.get("revision"), prior.get("url")) != (current_revision, row.get("url"))):
+            from .consultation import _result, _state
+            result.clear()
+            result.update(_result("Выберите позицию из актуальной подборки, чтобы я проверил её характеристику.",
+                                  _state(None), "C", "clarify"))
+            return
     if not row or not _catalog_card_url(row.get("url"), sku):
         return
     anchor = _anchor(row, field)
-    if anchor is None or anchor.evidence.revision != catalog.manifest()["revision"]:
+    if anchor is None or anchor.evidence.revision != current_revision:
         return
     displayed = (offers[0].get("version") if field == "/version"
                  else (offers[0].get("attrs") or {}).get(field.removeprefix("/attrs/")))
-    if displayed != anchor.value:
+    label = "Версия" if field == "/version" else field.removeprefix("/attrs/")
+    field_text = f"{label} — {anchor.value.rstrip('.')}"
+    if displayed != anchor.value or not re.search(
+            rf"(?<!\w){re.escape(field_text)}(?:\.(?:\s|$)|$)", result.get("answer") or "", re.I):
         return
     sources = result.get("sources") or []
     if (any(s.get("locator") == field for s in sources)

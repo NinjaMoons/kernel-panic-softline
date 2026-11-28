@@ -105,7 +105,20 @@ def catalog_question_field(message, offer_id):
     sku = re.compile(rf"(?<![\w.-]){re.escape(offer_id.casefold())}(?![\w-]|\.[\w])")
     if len(list(sku.finditer(folded))) != 1:
         return None
-    wording = sku.sub(" ", folded)
+    return _unqualified_field(sku.sub(" ", folded))
+
+
+def selected_question_field(message):
+    """Recognize a single unqualified field; the caller must independently bind the selected offer."""
+    if not isinstance(message, str) or len(message) > 400:
+        return None
+    wording = message.casefold().replace("ё", "е")
+    wording = re.sub(r"\b(?:выбранн[а-я]+|этот|эту|этой|эта|этом)\s+"
+                     r"(?:позици[а-я]+|карточк[а-я]+|товар[а-я]*|программ[а-я]+|редакци[а-я]+)\b", " ", wording)
+    return _unqualified_field(wording)
+
+
+def _unqualified_field(wording):
     fields = [key for key, pattern in _FIELD_PATTERNS.items() if pattern.search(wording)]
     if len(fields) != 1 or re.search(r"[?!].*\w|[^a-zа-я\s?!.,:«»\"—–-]", wording):
         return None

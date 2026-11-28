@@ -538,8 +538,14 @@ def contest_profile(root: Path):
                                                     gate="unapproved_selection" if local_selection else "outbound_blocked")
                 elif planner is not None and agent is None:
                     result, planning = planner.refine(measured, body.message, state, selected, result)
-                if memory_enabled:
-                    cite_rules_fact(measured, result, body.message)
+                def offered_source(sku):
+                    try:
+                        return journal.offered_source(*owner_session, sku, selected=selected,
+                                                      expected_event=body.expected_event_id)
+                    except sqlite3.Error:
+                        return None
+
+                cite_rules_fact(measured, result, body.message, offered_source=offered_source if owner_session else None)
                 if needs:
                     assess_rules_selection(measured, result, needs)
                     exact_sku_license_fallback(measured, result, body.message, needs)
