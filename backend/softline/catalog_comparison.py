@@ -46,7 +46,7 @@ class PurchaseCheck:
 
 @dataclass(frozen=True, slots=True)
 class PairStep:
-    kind: Literal["open", "decline"]
+    kind: Literal["open", "ordinal", "decline"]
     position: int | None = None
 
 
@@ -118,7 +118,7 @@ _HAS_NEW = re.compile(r"(?:перв(?:ой|ичной|ую|ая)|нов(?:ой|�
 _HAS_USERS = re.compile(r"\d{1,6}\s+пользовател")
 _HAS_ALT = re.compile(r"\b(?:или|либо)\b")
 _OPEN = re.compile(
-    r"^(?:открыть вариант|выбрать вариант|подтверждаю открытие варианта) (?P<position>[12])$"
+    r"^(?:открыть вариант|выбрать вариант|подтверждаю открытие варианта) (?P<position>[1-9]\d?)$"
 )
 _NAMED_OPEN = re.compile(r"^(?:откройте|покажите) (?P<ordinal>первый|второй) вариант$")
 _DECLINE = re.compile(r"^(?:ни один не подходит|отказаться)$")
@@ -336,7 +336,7 @@ def pair_followup(message: str) -> PairStep | None:
     if match := _OPEN.fullmatch(text):
         return PairStep("open", int(match["position"]))
     if match := _NAMED_OPEN.fullmatch(text):
-        return PairStep("open", 1 if match["ordinal"] == "первый" else 2)
+        return PairStep("ordinal", 1 if match["ordinal"] == "первый" else 2)
     return None
 
 
@@ -563,6 +563,8 @@ def resolve_new_license_seats(
         return PairOutcome(
             "Выбор отменён. Карточка не открыта.", "answered", seats=seats, clear_pending=True,
         )
+    if step.kind == "ordinal" and list(positions) != [1, 2]:
+        return checked("Укажите номер из исходной подборки или нажмите кнопку рядом с нужным вариантом.")
     selected = None
     for sku in offer_ids:
         if cards[sku][0] == step.position:
