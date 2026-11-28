@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError, errorText } from '../api';
+import { ReviewSourceQueue } from './ReviewSourceQueue';
 
 const prefix = '/api/softline/knowledge/manager';
 
@@ -73,6 +74,8 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
   const [saveFailure, setSaveFailure] = useState<{ eventId: string; answer: string; detail: string }>();
   const [questions, setQuestions] = useState<Record<string, string>>({});
   const [notices, setNotices] = useState<Record<string, string>>({}); 
+  const [attention, setAttention] = useState(false);
+  const [opened, setOpened] = useState('');
   const deciding = useRef(false);
   const saving = useRef(false);
   const refreshSequence = useRef(0);
@@ -198,8 +201,12 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
     }
   }
 
+  const shown = attention ? records.filter(entry => entry.revision === opened) : records;
   return <section aria-label="Проверенные ответы" className="panel pad">
     <h2>Проверенные ответы</h2>
+    <ReviewSourceQueue disabled={decisionsLocked} onActive={() => { setAttention(true); setOpened(''); }}
+      onOpen={revision => { setAttention(true); setOpened(revision); }} />
+    {attention && <button type="button" className="secondary" onClick={() => { setAttention(false); setOpened(''); }}>Все карточки</button>}
     {conflictDetail && <p role="alert">{conflictDetail}</p>}
     {refreshError && <p role="alert">{refreshError}</p>}
     {entriesStale && <button type="button" disabled={busy} onClick={() => void retryEntries()}>Повторить обновление</button>}
@@ -215,7 +222,7 @@ export function KnowledgeReview({ eventId }: { eventId?: string }) {
       {saveError && <p role="alert">{saveError}</p>}
       <button type="submit" disabled={busy || acceptedHere}>Опубликовать ответ в базе знаний</button>
     </form>}
-    {records.map(entry => <article key={entry.revision} className="sl-selection">
+    {shown.map(entry => <article key={entry.revision} className="sl-selection">
       <h3>{entry.record.title}</h3>
       {entry.memory_candidate && entry.status === 'draft' && <p className="muted" data-memory-candidate="true">
         Предложено автоматически · встретилось {entry.frequency ?? 1} раз · черновик, проверьте перед публикацией</p>}
