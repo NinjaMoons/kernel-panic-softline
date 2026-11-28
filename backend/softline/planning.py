@@ -14,14 +14,18 @@ from backend.model_gateway import GuardedGateway
 
 from .backup_scope import excludes_cloud, requires_free
 from .consultation import (
-    BUDGET, COUNT, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration, consult, requires_exact_item,
+    ANTIVIRUS, BACKUP, BUDGET, COUNT, DOCUMENTS, PLATFORM_REQUIREMENT, TURN_CHANGE, _outside_catalog_duration,
+    consult, requires_exact_item,
 )
 from .journal import _redact
 from .ollama_tools_runtime import installed_gguf
 from .planner_tools import MODE, run_tool
 from .responses_runtime import ResponsesError
 from .license_devices import requested_devices
+from .license_facts import license_lifecycle
+from .mail_scope import MAIL_SERVER, secondary_line
 from .photo_editing import perpetual_only
+from .purpose import _SECONDARY
 from .references import SKU_REFERENCE
 
 
@@ -33,6 +37,38 @@ TOPICS = {
     "graphics": "редактор изображений",
     "virtualization": "виртуализация",
 }
+# A full-text hit in a description can name another class of software. Require
+# primary-category evidence before using a guessed goal to render a recommendation.
+DISCOVERY_CATEGORIES = {
+    "backup": BACKUP, "mail_server": MAIL_SERVER, "antivirus": ANTIVIRUS, "documents": DOCUMENTS,
+    "graphics": re.compile(r"\b(?:графическ\w*\s+редактор\w*|редактор\w*\s+изображен\w*|image editors?)\b"),
+    "virtualization": re.compile(r"\b(?:виртуализаци\w*|virtuali[sz]ation)\b"),
+}
+ANCILLARY = re.compile(r"\b(?:модул[ьяи]|modules?|training|семинар\w*|курс(?:ы|ов)?|аксессуар\w*|plug[ -]?in)\b")
+
+
+def _primary_discovery_set(topic, offers):
+    category = DISCOVERY_CATEGORIES[topic]
+    family_seen = False
+    for offer in offers:
+        title = _normalized(offer.get("name") or "")
+        kind = _normalized((offer.get("attrs") or {}).get("Тип лицензии") or "")
+        leaf = _normalized(offer.get("category") or "")
+        role = " ".join((title, kind, leaf))
+        license_kind = license_lifecycle(offer).kind
+        if _SECONDARY.search(role) or ANCILLARY.search(role) or license_kind in {"conflict", "renewal"}:
+            return False
+        if topic == "mail_server" and secondary_line(offer):
+            return False
+        if category.search(leaf):
+            family_seen = True
+        elif not (category.search(title) and license_kind == "new"):
+            return False
+    # Some first-party editions sit in general departments. Their own title
+    # and new-license evidence can supplement a category-confirmed shortlist.
+    return family_seen
+
+
 FIELDS = {
     "price": "Какая цена?",
     "availability": "Есть ли в наличии?",
@@ -164,6 +200,10 @@ class LocalPlanner:
                 return baseline, trace
             candidate = consult(catalog, query, state, **kwargs)
             trace["model_tool"] = tool
+            if (tool == "discover" and candidate["offers"]
+                    and not _primary_discovery_set(plan.target, candidate["offers"])):
+                trace["model_status"] = "unconfirmed"
+                return baseline, trace
             if candidate["status"] in {"results", "answered"} or (
                 tool == "discover" and baseline["path"] != "B" and candidate["status"] == "clarify"
             ):
