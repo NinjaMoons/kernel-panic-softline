@@ -221,6 +221,10 @@ def _approved_telemetry(raw):
         **({"answer_assembly": assembly} if (assembly := _enum(
             raw.get("answer_assembly"), {"server_from_native_check", "server_price_recovery"})) else {}),
         **{key: _count(raw.get(key)) for key in ("retrieval_calls", "model_calls", "input_tokens", "output_tokens")},
+        **({"hosted_gate": raw["hosted_gate"], "hosted_model_calls": 0}
+           if raw.get("provider") == "ollama" and _enum(raw.get("mode"), {"local_model", "model_fallback"})
+           and _enum(raw.get("hosted_gate"), {"outbound_blocked", "unapproved_selection"})
+           and type(raw.get("hosted_model_calls")) is int and raw["hosted_model_calls"] == 0 else {}),
         **({"native_retry_count": 1} if raw.get("provider") == "ollama" and type(raw.get("native_retry_count")) is int and raw["native_retry_count"] == 1 else {}),
         **({"parallel_read_rounds": raw["parallel_read_rounds"]} if google
            and type(raw.get("parallel_read_rounds")) is int and 1 <= raw["parallel_read_rounds"] <= 3 else {}),

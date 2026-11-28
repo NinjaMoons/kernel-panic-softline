@@ -485,7 +485,8 @@ def contest_profile(root: Path):
                 if hint_lookup and (enriched := hint_lookup.answer(measured, body.message, result)):
                     result, mode = enriched, "question_hint"
                 if local_on_deny and local_route and mode != "question_hint":
-                    result, planning = after_denial(planner, measured, body.message, state, selected, result, check_active)
+                    result, planning = after_denial(planner, measured, body.message, state, selected, result, check_active,
+                                                    gate="unapproved_selection" if local_selection else "outbound_blocked")
                 elif planner is not None and agent is None:
                     result, planning = planner.refine(measured, body.message, state, selected, result)
                 if memory_enabled:

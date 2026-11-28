@@ -43,7 +43,7 @@ def hosted_did_not_call(trace):
             and type(trace.get("model_calls")) is int and trace["model_calls"] == 0)
 
 
-def after_denial(planner, catalog, message, state, selected, baseline, check_active):
+def after_denial(planner, catalog, message, state, selected, baseline, check_active, *, gate):
     if check_active:
         check_active()
     try:
@@ -54,4 +54,6 @@ def after_denial(planner, catalog, message, state, selected, baseline, check_act
                                    "model_calls": None, "input_tokens": None, "output_tokens": None}
     if check_active:
         check_active()
+    if local.get("mode") in {"local_model", "model_fallback"}:
+        local = {**local, "hosted_gate": gate, "hosted_model_calls": 0}
     return result, {"model_applied": False, "model_status": "outbound_blocked", **local}
