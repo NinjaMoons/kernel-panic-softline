@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { CatalogSourceFacts } from './CatalogSourceFacts';
 import { api, ApiError, errorText } from '../api';
 import {
   clearStoredSessionId,
@@ -253,6 +254,7 @@ function AnswerSources({ sources, offers, comparisonOptions, referenceCards }: {
       })}
       {revision && <li>{sources.some(source => source.kind === 'knowledge') ? 'Версия справки' : 'Ревизия каталога'} {revision}</li>}
     </ul>
+    <CatalogSourceFacts sources={sources} sourceUrl={sourceUrl} />
   </details>;
 }
 
