@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api, ApiError, errorText } from '../api';
+import { sealReplyDrafts } from './managerReplyDrafts';
 
 type InboxPage = {
   cases: Array<{ event_id: string; created_at: string; question: string | null }>;
@@ -19,8 +20,10 @@ export function ManagerInbox({ version, renderCase, onReplied }: {
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<string>();
   const [notice, setNotice] = useState('');
+  const authDenied = useRef(false);
 
   useEffect(() => {
+    if (authDenied.current) return;
     let stopped = false;
     let pending = false;
     let timer = 0;
@@ -38,11 +41,17 @@ export function ManagerInbox({ version, renderCase, onReplied }: {
         setSelected(current => data.cases.some(item => item.event_id === current) ? current : undefined);
       }).catch(problem => {
         if (stopped) return;
-        setError(errorText(problem));
-        if (problem instanceof ApiError && (problem.status === 401 || problem.status === 403)) {
+        const rejected = problem instanceof ApiError && (problem.status === 401 || problem.status === 403);
+        if (rejected) {
+          authDenied.current = true;
           stopped = true;
           window.clearInterval(timer);
+          sealReplyDrafts();
+          setPage(undefined);
+          setSelected(undefined);
+          setNotice('');
         }
+        setError(errorText(problem));
       }).finally(() => { pending = false; });
     };
     const watch = () => {
