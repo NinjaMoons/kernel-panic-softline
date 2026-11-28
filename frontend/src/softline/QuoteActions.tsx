@@ -13,10 +13,11 @@ import {
 import { QuotePreviewComparison } from './QuotePreviewComparison';
 import { CatalogSourceFacts, quoteConflictSources } from './CatalogSourceFacts';
 import './softline.css';
+import { catalogPrice, type CatalogPrice } from './catalogPrice';
 
 const prefix = '/api/softline/quote';
 
-type OfferRef = { offer_id: string; name: string; price?: string | number | null };
+type OfferRef = CatalogPrice & { offer_id: string; name: string };
 type CartLine = OfferRef & { quantity: number };
 type QuoteLine = {
   offer_id: string;
@@ -422,7 +423,7 @@ export function QuoteActions({ offer, calculation, history = [], sessionId, enab
   const canPreview = Boolean(offer) || cart.length > 0;
   if (!enabled || (!available && !receiptNotice) || (!offer && !attempt && !record && !error && !receiptNotice)) return null;
   const selectedInCart = cart.some(item => item.offer_id === selected);
-  const simpleMissingPrice = offer && !cart.length && !(Number(offer.price) > 0);
+  const simpleMissingPrice = offer && !cart.length && !catalogPrice(offer);
   return <section aria-label="Черновик и уточнение цены" className="sl-selection">
     {offer && calculated !== undefined && !selectedInCart && !pending && !record &&
       <p>Количество для предпросмотра — {calculated}.</p>}

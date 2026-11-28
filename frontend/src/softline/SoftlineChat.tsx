@@ -17,21 +17,20 @@ import { DialogHistory } from './DialogHistory';
 import { ConsultActivity } from './ConsultActivity';
 import { AnswerTrace } from './AnswerTrace';
 import { AVAILABILITY_INQUIRY, AvailabilityInquiry } from './AvailabilityInquiry';
+import { catalogPrice, type CatalogPrice } from './catalogPrice';
 import { AssessmentPanel, validAssessment, type Assessment, type EvidenceSource } from './AssessmentPanel';
 import { SessionFinishControls } from './SessionFinishControls';
 import { CompareOfferPair } from './CompareOfferPair';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
 
-type Offer = {
+type Offer = CatalogPrice & {
   offer_id: string;
   name: string;
   url?: string | null;
   vendor?: string | null;
   category?: string | null;
   attrs?: Record<string, unknown> | null;
-  price?: string | number | null;
-  currency?: string | null;
   available?: boolean | null;
   family?: string | null;
   version?: string | null;
@@ -179,8 +178,7 @@ function OfferCard({ offer, selected, position, onSelect, onStockInquiry }: {
 }) {
   const href = sourceUrl(offer.url);
   const facts = factsFrom(offer);
-  const numericPrice = Number(offer.price);
-  const hasPrice = numericPrice > 0 && Number.isFinite(numericPrice) && Boolean(offer.currency);
+  const priceText = catalogPrice(offer);
   const feed = offer.available === true || offer.available === false || offer.available === null
     ? offer.available
     : undefined;
@@ -188,7 +186,6 @@ function OfferCard({ offer, selected, position, onSelect, onStockInquiry }: {
     : feed === true ? 'Доступна в выгрузке'
     : feed === null ? 'Наличие в выгрузке не указано'
     : undefined;
-  const priceText = `${String(offer.price)} ${offer.currency}`;
   return <article className={selected ? 'sl-offer sl-offer-selected' : 'sl-offer'} data-offer-id={offer.offer_id}
     aria-label={offer.name}>
     <div className="sl-offer-info">
@@ -205,15 +202,15 @@ function OfferCard({ offer, selected, position, onSelect, onStockInquiry }: {
       <FactList facts={facts.slice(4)} />
     </details>}
     {feedStatus && <p className="muted">{feedStatus}</p>}
-    {hasPrice && feed !== false && <p className="sl-price">
+    {priceText && feed !== false && <p className="sl-price">
       <strong>{priceText}</strong>
       <span>Цена в выгрузке</span>
     </p>}
-    {hasPrice && feed === false && <p className="sl-price">
+    {priceText && feed === false && <p className="sl-price">
       <span>{priceText}</span>
       <span>Справочно, не для заказа</span>
     </p>}
-    {!hasPrice && <p className="muted">Цена требует уточнения</p>}
+    {!priceText && <p className="muted">Цена требует уточнения</p>}
     {(href || onSelect || onStockInquiry) && <div className="sl-offer-actions">
       {href && <a href={href} target="_blank" rel="noreferrer">Карточка в каталоге</a>}
       {onSelect && <button type="button" className="secondary" aria-pressed={selected}
