@@ -82,3 +82,26 @@
   .sl-page.sl-client-workspace .sl-chat .sl-starter, .sl-page.sl-client-workspace .sl-heading > * { animation: none; }
   .sl-page.sl-client-workspace .sl-chat .sl-starter, .sl-page.sl-client-workspace .sl-card-arrow { transition: none; }
 }
+
+/* ——— оригинальный логотип Softline (brand/softline-logo.svg, используется по разрешению организатора) ——— */
+.sl-page.sl-client-workspace .sl-wordmark { gap: 0; }
+.sl-page.sl-client-workspace .sl-wordmark img { display: block; height: 28px; width: auto; }
+@media (max-width: 560px) { .sl-page.sl-client-workspace .sl-wordmark img { height: 18px; } }
+
+/* ——— кнопки-призраки в чате: при наведении остаются светлыми, текст читаем ——— */
+.sl-page.sl-client-workspace .sl-chat > section[aria-label="История диалогов"] button:hover:not(:disabled),
+.sl-page.sl-client-workspace .sl-chat > button:hover:not(:disabled),
+.sl-page.sl-client-workspace .sl-chat .sl-chat-actions button.secondary:hover:not(:disabled) {
+  background: #fff; color: var(--sl-accent); border-color: var(--sl-accent);
+}
+
+/* ——— счётчик каталога: карточка не обрезается ни на одной ширине ——— */
+.sl-page.sl-client-workspace .sl-catalog-count {
+  display: inline-flex; flex-direction: column; align-items: flex-start; gap: 0; width: max-content; max-width: 100%;
+  min-height: 0; height: auto; margin: 0; padding: 14px 22px; overflow: visible; border: 0; border-radius: 16px;
+}
+.sl-page.sl-client-workspace .sl-catalog-count > div:last-child { display: block; }
+.sl-page.sl-client-workspace .sl-catalog-count strong { display: block; font-size: clamp(1.7rem, 3vw, 2.4rem); line-height: 1.05; }
+.sl-page.sl-client-workspace .sl-catalog-count span { display: block; margin: 6px 0 0; font-size: .82rem; line-height: 1.3; white-space: nowrap; }
+.sl-page.sl-client-workspace.sl-has-turns .sl-catalog-count strong { font-size: 1.3rem; }
+@media (max-width: 700px) { .sl-page.sl-client-workspace .sl-heading { flex-direction: column; align-items: flex-start; gap: 20px; } }

@@ -866,8 +866,12 @@ export function QuoteManager() {
         {journalEnabled && <div id="manager-metrics" hidden={shown !== 'metrics'} tabIndex={-1}><PilotMetrics /></div>}
       </div>
     </div>}
-    {toast && <button type="button" className="manager-toast" role="status" onClick={() => { setActiveSection('quotes'); setToast(''); }}>
-      <span aria-hidden="true">●</span> {toast} — открыть</button>}
+    {toast && <div className="manager-toast" role="status">
+      <button type="button" className="manager-toast-close" aria-label="Закрыть уведомление" onClick={() => setToast('')}>×</button>
+      <strong>{toast}</strong>
+      <p>Клиент ждёт коммерческое предложение. Откройте заявку и подтвердите условия.</p>
+      <div className="manager-toast-actions"><button type="button" onClick={() => { setActiveSection('quotes'); setToast(''); }}>Открыть заявку</button></div>
+    </div>}
   </main>;
 }
 import { KnowledgeReview } from './KnowledgeReview';

@@ -24,6 +24,7 @@ import { CompareOfferPair } from './CompareOfferPair';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
 import './clientWorkspace.css';
+import softlineLogo from './brand/softline-logo.svg';
 
 type Offer = CatalogPrice & {
   offer_id: string;
@@ -855,7 +856,7 @@ export function SoftlineChat() {
   return <main className={`sl-page sl-client-workspace${turns.length ? ' sl-has-turns' : ''}`}>
     <div className="sl-topbar">
       <a className="sl-wordmark" href="/softline" aria-label="Softline — главная страница консультанта">
-        <span className="sl-wordmark-symbol" aria-hidden="true">S</span><strong>Softline</strong>
+        <img src={softlineLogo} alt="Softline" width="125" height="21" />
       </a>
       <nav aria-label="Рабочие места">
         <a href="#sl-conversation" aria-current="page">Консультация</a>
