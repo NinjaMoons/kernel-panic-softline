@@ -71,7 +71,7 @@ body:has(.sl-client-workspace) { background: #f6f5f3; }
 .sl-client-workspace .sl-composer-row textarea:focus { border-color: #9c435a; outline: 2px solid #edd0d8; }
 .sl-client-workspace .sl-composer-row button { min-height: 46px; padding: 10px 22px; border-radius: 12px; }
 .sl-client-workspace .sl-privacy { margin: 3px clamp(16px,2.7vw,36px) 17px; font-size: .76rem; color: #68646a; line-height: 1.45; }
-.sl-client-workspace .sl-has-turns .sl-log { min-height: 190px; }
+.sl-client-workspace.sl-has-turns .sl-log { min-height: 190px; }
 .sl-client-workspace.sl-has-turns .sl-heading { padding-block: 16px; margin-block: 12px; }
 .sl-client-workspace.sl-has-turns .sl-heading h1 { font-size: clamp(1.2rem,2.1vw,1.75rem); }
 .sl-client-workspace.sl-has-turns .sl-heading p, .sl-client-workspace.sl-has-turns .sl-catalog-sheets { display: none; }

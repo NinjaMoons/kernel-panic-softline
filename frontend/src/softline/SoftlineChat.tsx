@@ -854,12 +854,12 @@ export function SoftlineChat() {
 
   return <main className={`sl-page sl-client-workspace${turns.length ? ' sl-has-turns' : ''}`}>
     <div className="sl-topbar">
-      <a className="sl-wordmark" href="/softline" aria-label="Softline — главная страница консультанта">
+      <a className="sl-wordmark" href="#sl-conversation" aria-label="Softline — к текущей консультации">
         <span className="sl-wordmark-symbol" aria-hidden="true">S</span><strong>Softline</strong>
       </a>
       <nav aria-label="Рабочие места">
         <a href="#sl-conversation" aria-current="page">Консультация</a>
-        {quoteEnabled && <a href="/softline?manager=quote">Кабинет менеджера <span aria-hidden="true">↗</span></a>}
+        {quoteEnabled && <a href="/softline?manager=quote" target="_blank" rel="noopener noreferrer">Кабинет менеджера <span aria-hidden="true">↗</span></a>}
       </nav>
     </div>
     <header className="sl-heading">
