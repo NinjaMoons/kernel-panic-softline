@@ -2221,6 +2221,10 @@ def _consult_single(
                    if (fit.get("assessment") or {}).get("verdict") == "supported" else None)
             fit["state"] = _state({"requirements": text, "candidate_ids": [sku] if sku else [], "selected_offer_id": sku})
             return {**fit, "path": "A"}
+        from .manufacturer_code import lookup as manufacturer_lookup
+
+        if card := manufacturer_lookup(catalog, message):
+            return card
     if not (product_hint or discovery_hint or selected_offer_id or requires_exact_item(text)):
         if current["clarification"] == "pdf_scope":
             if refined := pdf_scope.pdf_refinement(text, current["requirements"]):

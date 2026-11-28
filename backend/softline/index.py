@@ -275,23 +275,38 @@ class Catalog:
         return [dict(_decode_offer_payload(payloads[ref]), source_revision=revision) if ref in payloads else None
                 for ref in offer_ids]
 
-    def exact_identifier(self, identifier: str, namespace: str | None = None) -> tuple[str, list[dict]]:
+    def exact_identifier(self, identifier: str, namespace: str | None = None, *,
+                         literal_limit: int | None = None) -> tuple[str, list[dict]]:
         """Read a whole-snapshot key without falling back to names, categories or FTS.
 
         Two indexed matches suffice to prove a collision. Callers must compare the
-        raw identifier too: normalized keys discard punctuation.
+        raw identifier too: normalized keys discard punctuation. With literal_limit,
+        punctuation-preserving matches are filtered before truncation in the same snapshot.
         """
         clauses = {"offer_id": "offer_key = ?", "vendor_code": "vendor_key = ?",
                    None: "(offer_key = ? OR vendor_key = ?)"}
         key = _key(identifier)
         if namespace not in clauses or not key:
             raise ValueError("Invalid identifier or namespace")
+        if literal_limit is not None and (type(literal_limit) is not int or not 1 <= literal_limit <= 32):
+            raise ValueError("Invalid literal match limit")
         with self._connect() as db:
             db.execute("BEGIN")
             revision = self._manifest(db)["revision"]
-            rows = db.execute("SELECT payload FROM offers WHERE " + clauses[namespace] + " LIMIT 2",
-                              (key, key) if namespace is None else (key,))
-            return revision, _records(rows, revision)
+            statement = "SELECT payload FROM offers WHERE " + clauses[namespace]
+            params = (key, key) if namespace is None else (key,)
+            if literal_limit is None:
+                return revision, _records(db.execute(statement + " LIMIT 2", params), revision)
+            fields = (namespace,) if namespace else ("offer_id", "vendor_code")
+            literal = identifier.strip().casefold()
+            matches = []
+            for (payload,) in db.execute(statement + " ORDER BY rowid", params):
+                row = _decode_offer_payload(payload)
+                if any(_field(row, field).strip().casefold() == literal for field in fields):
+                    matches.append(dict(row, source_revision=revision))
+                    if len(matches) == literal_limit:
+                        break
+            return revision, matches
 
     def variants(self, offer_id: str, *, limit: int = 8) -> list[dict]:
         """List only offers that share the explicitly supplied source group."""
