@@ -7,24 +7,34 @@ export type ReplyDraft = {
 };
 
 const drafts = new Map<string, ReplyDraft>();
-let accepting = true;
+let accepting = false;
+let epoch = 0;
 const limit = 86_400;
 
-export function openReplyDrafts() {
-  accepting = true;
+export function replyEpoch(): number {
+  return epoch;
 }
 
-export function sealReplyDrafts() {
+export function openReplyDrafts(): number {
+  epoch += 1;
+  accepting = true;
+  drafts.clear();
+  return epoch;
+}
+
+export function sealReplyDrafts(): number {
+  epoch += 1;
   accepting = false;
   drafts.clear();
+  return epoch;
 }
 
 export function replyDraft(eventId: string): ReplyDraft | undefined {
   return accepting ? drafts.get(eventId) : undefined;
 }
 
-export function rememberReplyDraft(eventId: string, draft: ReplyDraft) {
-  if (!accepting || !eventId) return;
+export function rememberReplyDraft(eventId: string, draft: ReplyDraft, seenEpoch: number) {
+  if (!accepting || seenEpoch !== epoch || !eventId) return;
   const text = draft.text.slice(0, 1200);
   if (!text.trim() && draft.activeSeconds === null) {
     drafts.delete(eventId);

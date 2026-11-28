@@ -5,7 +5,7 @@ import { isSessionUuid } from './sessionJournal';
 import { RepeatedCatalogGaps } from './RepeatedCatalogGaps';
 import { ReplyTimer, useReplyTimer } from './ReplyTimer';
 import {
-  forgetReplyDraft, keptActiveSeconds, openReplyDrafts, rememberReplyDraft, replyDraft, sealReplyDrafts,
+  forgetReplyDraft, keptActiveSeconds, openReplyDrafts, rememberReplyDraft, replyDraft, replyEpoch, sealReplyDrafts,
 } from './managerReplyDrafts';
 import {
   currentReceiptEpoch, forgetStoredQuoteRequestId, readStoredQuoteRequestId, rememberVerifiedQuoteRequestId,
@@ -471,6 +471,7 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
   const carried = useRef(restored.current?.activeSeconds ?? null);
   const released = useRef(false);
   const measured = useRef(false);
+  const epochRef = useRef(replyEpoch());
   textRef.current = text;
   checkedRef.current = checkedRevision;
   const stale = Boolean(card && text.trim() && checkedRevision !== null && checkedRevision !== card.revision);
@@ -487,7 +488,7 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
   useEffect(() => () => {
     if (released.current) return;
     const activeSeconds = keptActiveSeconds(carried.current, pauseTimer());
-    rememberReplyDraft(eventId, { text: textRef.current, revision: checkedRef.current, activeSeconds });
+    rememberReplyDraft(eventId, { text: textRef.current, revision: checkedRef.current, activeSeconds }, epochRef.current);
   }, [eventId, pauseTimer]);
 
   useEffect(() => {
@@ -506,7 +507,7 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
   function keep(value: string, revision: number | null) {
     rememberReplyDraft(eventId, {
       text: value, revision, activeSeconds: keptActiveSeconds(carried.current, timer.seconds),
-    });
+    }, epochRef.current);
   }
 
   function discard() {
@@ -529,6 +530,7 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
       pending.current = { request_id: crypto.randomUUID(), revision: card.revision,
         action: 'reply', text: text.trim(), active_seconds: activeSeconds };
     }
+    const seen = epochRef.current;
     setBusy(true);
     setError('');
     try {
@@ -536,6 +538,7 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
         `/api/softline/journal/manager/cases/${eventId}/operator`,
         pending.current,
       );
+      if (seen !== replyEpoch()) return;
       released.current = true;
       pending.current = undefined;
       carried.current = null;
@@ -547,13 +550,20 @@ function ReplyForm({ eventId, onReplied, showGoal }: ReplyCardProps) {
         ? 'Этот ответ уже записан в сессию клиента.'
         : 'Ответ записан в сессию клиента. Общая справка при этом не публикуется.');
       onReplied();
-      const refreshed = await api<ManagerCard>(`/api/softline/journal/manager/cases/${eventId}`);
-      setCard(refreshed);
+      try {
+        const refreshed = await api<ManagerCard>(`/api/softline/journal/manager/cases/${eventId}`);
+        if (seen !== replyEpoch()) return;
+        setCard(refreshed);
+      } catch (problem) {
+        if (seen !== replyEpoch()) return;
+        setError(errorText(problem));
+      }
     } catch (problem) {
+      if (seen !== replyEpoch()) return;
       setError(errorText(problem));
       keep(text, checkedRevision);
     } finally {
-      setBusy(false);
+      if (seen === replyEpoch()) setBusy(false);
     }
   }
 
