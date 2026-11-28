@@ -258,6 +258,23 @@ class Catalog:
                               source["revision"])
         return result[0] if result else None
 
+    def get_many(self, offer_ids: list[str] | tuple[str, ...]) -> list[dict | None]:
+        """Resolve a bounded shortlist in its original order, retaining missing positions."""
+        if not isinstance(offer_ids, (tuple, list)) or len(offer_ids) > 50 or not all(
+            isinstance(identifier, str) for identifier in offer_ids
+        ):
+            raise ValueError("Expected at most 50 catalog identifiers")
+        if not offer_ids:
+            return []
+        identifiers = tuple(dict.fromkeys(offer_ids))
+        slots = ",".join("?" for _ in identifiers)
+        with self._connect() as db:
+            db.execute("BEGIN")
+            revision = self._manifest(db)["revision"]
+            payloads = dict(db.execute(f"SELECT offer_id, payload FROM offers WHERE offer_id IN ({slots})", identifiers))
+        return [dict(_decode_offer_payload(payloads[ref]), source_revision=revision) if ref in payloads else None
+                for ref in offer_ids]
+
     def exact_identifier(self, identifier: str, namespace: str | None = None) -> tuple[str, list[dict]]:
         """Read a whole-snapshot key without falling back to names, categories or FTS.
 

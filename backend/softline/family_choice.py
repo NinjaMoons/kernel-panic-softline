@@ -131,6 +131,12 @@ def is_choice_reply(state, message):
     return bool(pending and _reply(pending["field"], _fold(message)))
 
 
+def _retained_rows(catalog, offer_ids):
+    if get_many := getattr(catalog, "get_many", None):
+        return get_many(offer_ids)
+    return [catalog.get(ref) for ref in offer_ids]
+
+
 def resume_actions(catalog, state, offer_ids):
     """Recheck the options shown to this session against the current source."""
     pending = state.get("family_choice")
@@ -138,7 +144,7 @@ def resume_actions(catalog, state, offer_ids):
         return []
     if not all(isinstance(ref, str) and 0 < len(ref) <= 128 for ref in offer_ids):
         return []
-    rows = [catalog.get(ref) for ref in offer_ids]
+    rows = _retained_rows(catalog, offer_ids)
     if not _same_group(rows, state["query"]) or rows[0]["source_revision"] != pending["revision"]:
         return []
     options = [_options(row)[pending["field"]] for row in rows]
@@ -155,7 +161,7 @@ def turn(catalog, text, current, *, named_spans, render, limit):
         key = pending["field"]
         value = _reply(key, text)
         if value:
-            rows = [catalog.get(ref) for ref in current["candidate_ids"]]
+            rows = _retained_rows(catalog, current["candidate_ids"])
             if not _same_group(rows, current["query"]) or rows[0]["source_revision"] != pending["revision"]:
                 return render("Подборка изменилась. Укажите название продукта, чтобы сверить актуальные варианты.",
                               {}, "A", "clarify")
@@ -187,7 +193,7 @@ def turn(catalog, text, current, *, named_spans, render, limit):
         rows = catalog.search(name, limit=limit + 1)
     elif current["candidate_ids"]:
         name = current["query"]
-        rows = [catalog.get(ref) for ref in current["candidate_ids"]]
+        rows = _retained_rows(catalog, current["candidate_ids"])
     else:
         return None
     if len(rows) < 3 or not _same_group(rows, name):
