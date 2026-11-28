@@ -11,13 +11,14 @@ from .enrichment_sources import _ALLOWED, _store_url, build_anchor
 from .journal import _catalog_card_url, _redact, _source_url
 from .license_facts import license_lifecycle
 from .local_discovery import LocalDiscovery
-from .references import SKU_REFERENCE
+from .references import PLATFORM, SKU_REFERENCE
 from .windows_family import desktop_windows_conflicts
 
 
 _IDENTIFIER = re.compile(r"[\w][\w.+:/-]{0,119}", re.UNICODE)
 _OS = "/attrs/Операционная система"
 _SEATS = "/attrs/К-во пользователей"
+_SEAT_LIMIT = "/attrs/К-во пользователей до"
 _LICENSE = "/attrs/Тип лицензии"
 _EXTRA = {"/price", "/currency", "/available", "/offer_id", "/vendor_code"}
 PUBLIC_CATALOG_FIELDS = tuple(sorted(set(_ALLOWED) | _EXTRA))
@@ -176,6 +177,22 @@ def _title_device_range(title):
 def _numeric_condition(key, target, anchor, title, row, license_kind=None):
     if type(target) is not int or not 1 <= target <= (120 if key == "term_months" else 999999):
         return "unknown"
+    if key == "seats":
+        attrs = row.get("attrs") or {}
+        ceiling = str(attrs.get("К-во пользователей до") or "").strip()
+        if ceiling:
+            if not re.fullmatch(_COUNT, ceiling):
+                return "unknown"
+            maximum = int(ceiling)
+            minimum = str(attrs.get("К-во пользователей от") or "").strip()
+            if minimum and (not re.fullmatch(_COUNT, minimum) or int(minimum) > maximum):
+                return "unknown"
+            if anchor.evidence.locator == _SEAT_LIMIT:
+                # An upper limit proves overflow. Smaller quantities may have undisclosed tiers.
+                return "contradicted" if target > maximum else "unknown"
+            bounds = _quantity_range(anchor.value, "seats")
+            if not bounds or bounds[1] != maximum or (minimum and int(minimum) != bounds[0]):
+                return "unknown"
     if key == "term_months":
         from .scientific import _DURATION_FIELD, _duration_phrases, _duration_value, requested_license_duration
 
@@ -350,6 +367,8 @@ class EvidenceTools:
                 continue
             locator = _OS if key == "platform" else _NUMERIC_FIELDS.get(key)
             anchor = self._anchor(row, locator) if locator in self.allowed_fields else None
+            if key == "seats" and anchor is None and not (row.get("attrs") or {}).get("К-во пользователей"):
+                anchor = self._anchor(row, _SEAT_LIMIT) if _SEAT_LIMIT in self.allowed_fields else None
             title = self._anchor(row, "/name") if key in {"devices", "term_months"} and "/name" in self.allowed_fields else None
             if (key == "devices" and anchor is None and title and _title_device_range(title.value)
                     and not (row.get("attrs") or {}).get("К-во устройств")):
@@ -477,7 +496,7 @@ class EvidenceTools:
 
 def assess_rules_selection(catalog, result, needs):
     """Check a rules answer locally when it actually selected one displayed offer."""
-    if not needs:
+    if not needs or (result.get("assessment") or {}).get("status") == "checked":
         return
     rejected = result.get("evaluated_offer_id") if result.get("status") == "unknown" else None
     offer_id = rejected or (result.get("state") or {}).get("selected_offer_id")
@@ -523,20 +542,127 @@ def _named_sku(message):
     return sku or None
 
 
-def _exact_offer(catalog, sku):
+def _exact_offer(catalog, sku, namespace=None):
     try:
-        revision, rows = catalog.exact_identifier(sku, None)
+        revision, rows = catalog.exact_identifier(sku, namespace)
         current = catalog.manifest()["revision"]
     except (sqlite3.Error, OSError, ValueError, AttributeError, KeyError, TypeError):
         return None
     if revision != current or len(rows) != 1:
         return None
     row = rows[0]
-    identifiers = {str(row.get(key) or "").casefold() for key in ("offer_id", "vendor_code")}
+    fields = (namespace,) if namespace else ("offer_id", "vendor_code")
+    identifiers = {str(row.get(key) or "").casefold() for key in fields}
     offer_id = row.get("offer_id")
     if sku.casefold() not in identifiers or not isinstance(offer_id, str):
         return None
     return row
+
+
+_VENDOR_CODE = re.compile(r"\b(?:код|артикул)(?:у|ом|а)?\s+производителя\s*[:№#]?\s+([\w./+-]{1,128})")
+_FIT_ASK = re.compile(r"\b(?:подход(?:ит|ят)|подойд(?:ет|ут)|хватит|достаточно|подтвержда\w*|"
+                      r"поддержива\w*|совместим\w*|проверь(?:те)?|проверим|оцените)\b")
+_FIT_DOMAIN = re.compile(r"\b(?:пользовател\w*|сотрудник\w*|специалист\w*|устройств\w*|компьютер\w*|пк|"
+                         r"мест\w*|ноутбук\w*|месяц\w*|мес|лет|года?|полгода|linux|windows)\b")
+_FIT_WORDS = re.compile(r"\b(?:нам|мне|мы|нуж\w*|требуется|лицензи\w*|для|под|на|по|с|со|в|и|ли|это|этот|"
+                        r"она?|позици\w*|товар\w*|услови\w*|пожалуйста|операционн\w*|систем\w*|ос|срок\w*)\b")
+_FIT_LABEL = {"seats": "число пользователей", "devices": "число устройств",
+              "platform": "операционная система", "term_months": "срок лицензии в месяцах"}
+
+
+def exact_fit_answer(catalog, message):
+    """Check only the stated SKU and distinguish unchecked conditions from incompatibility."""
+    if not _FIT_ASK.search(message) or not _FIT_DOMAIN.search(message) or not hasattr(catalog, "exact_identifier"):
+        return None
+    vendor = list(_VENDOR_CODE.finditer(message))
+    references = [m for m in SKU_REFERENCE.finditer(message) if not any(v.start() <= m.start() < v.end() for v in vendor)]
+    refs = vendor + references
+    if not refs:
+        # A bare code with separators is distinct from unmarked prices, seat counts and dates.
+        refs = [m for m in _PRODUCT_CODE.finditer(message.upper()) if any(ch.isalpha() for ch in m[0])]
+        if not refs:
+            return None
+    clarification = {"status": "clarify", "answer": "Уточните один точный артикул или код производителя.",
+                     "offers": [], "sources": []}
+    if len(refs) != 1:
+        return clarification
+    ref_match = refs[0]
+    rest = message[:ref_match.start()] + " " + message[ref_match.end():]
+    if len(set(PLATFORM.findall(rest))) > 1 and re.search(r"\bподдержива\w*\b", rest):
+        # Comparing the card's published platform list is already handled by the product-facts route.
+        return None
+    # A second, unlabelled SKU makes the scope ambiguous even if the first SKU exists.
+    if any(any(ch.isalpha() for ch in code) for code in _PRODUCT_CODE.findall(rest.upper())):
+        return clarification
+    if re.search(r"\b(?:менеджер\w*|оператор\w*|кп|счет\w*|скидк\w*|цен[ауые]|заказ\w*|купить)\b", rest):
+        return None
+    if re.search(r"\b(?:или|либо|кроме|вместо)\b", rest):
+        return {**clarification, "answer": "Какие условия должны выполняться одновременно для этой позиции?"}
+    sku = (ref_match[1] if ref_match.lastindex else ref_match[0]).rstrip(".")
+    row = _exact_offer(catalog, sku, "vendor_code" if vendor else None)
+    if row is None:
+        return clarification
+    from .agent_requirements import _COUNT as COUNT_REQUEST, _TERM as TERM_REQUEST
+    from .catalog_agent import requirements
+
+    needs = requirements(rest, None)
+    if not needs:
+        return {**clarification, "answer": "Уточните требуемый срок, ОС или точное число пользователей либо устройств."}
+    # Unparsed numbers, alternatives, negations or additional product features must never
+    # become a positive recommendation just because the supported subset matched.
+    remaining = COUNT_REQUEST.sub(" ", TERM_REQUEST.sub(" ", rest))
+    remaining = re.sub(r"\b(?:windows(?:\s+(?:server\s+)?(?:10|11|20\d\d))?|linux)\b", " ", remaining)
+    remaining = _FIT_WORDS.sub(" ", _FIT_ASK.sub(" ", remaining)).strip(" .,!?;:«»()\t")
+    revision = catalog.manifest()["revision"]
+    sku = row["offer_id"]
+    evidence = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
+                             requirements=needs, allowed_offer_ids={sku})
+    ref = "catalog:" + sku
+    if evidence.search("offer_id:" + sku, True)["status"] != "exact_found":
+        return clarification
+    identity = evidence.read(ref, "/name")
+    if identity["status"] != "verified":
+        return {**clarification, "status": "unknown", "answer": "Карточка с проверяемым источником недоступна."}
+    assessment = evidence.check(ref)
+    if assessment["status"] != "checked":
+        return {**clarification, "status": "unknown", "answer": "Данные позиции изменились. Требуется повторная проверка."}
+    sources = evidence.condition_sources(ref, assessment)
+    facts = {s["locator"]: s for s in sources}
+    lines = [f"Проверка артикула {sku}."]
+    for condition in assessment["conditions"]:
+        key = condition["key"]
+        label = _FIT_LABEL.get(key, "тип лицензии")
+        source = facts.get(condition.get("field"))
+        if condition["status"] == "unknown" or not source:
+            lines.append(f"Не подтверждено условие «{label}».")
+            if source and source["locator"] == _SEAT_LIMIT:
+                lines.append(f"В карточке верхняя граница — «{source['value']}». Полный диапазон не подтверждён.")
+            if key in {"seats", "devices"}:
+                other = "devices" if key == "seats" else "seats"
+                unit = evidence.read(ref, _NUMERIC_FIELDS[other])
+                if unit["status"] == "verified":
+                    lines.append(f"Отдельно указано {_FIT_LABEL[other]} — «{unit['value']}».")
+                    if unit["field"] not in facts:
+                        sources.append({"offer_id": sku, **unit["source"], "value": unit["value"]})
+        else:
+            match = "выполняется" if condition["status"] == "supported" else "не выполняется"
+            qualification = "верхняя граница" if source["locator"] == _SEAT_LIMIT else "значение"
+            lines.append(f"Условие «{label} — {needs[key]}» {match}. В карточке {qualification} — «{source['value']}».")
+    if evidence.check(ref) != assessment:
+        return {**clarification, "status": "unknown", "answer": "Данные позиции изменились. Требуется повторная проверка."}
+    if remaining:
+        assessment["conditions"].append({"key": "other", "status": "unknown"})
+        if assessment["verdict"] == "supported":
+            assessment["verdict"] = "unknown"
+        lines.append("Остальные условия запроса по этой проверке не подтверждены.")
+    if not sources:
+        sources.append({"offer_id": sku, **identity["source"], "value": identity["value"]})
+    verified = assessment["verdict"] == "supported"
+    from .consultation import _view
+
+    return {"status": "answered" if verified else "unknown", "answer": " ".join(lines), "assessment": assessment,
+            "sources": sources, "offers": [_view(evidence.rows[ref])] if verified else [],
+            **({"escalate": True} if assessment["verdict"] == "unknown" else {})}
 
 
 def exact_sku_license_fallback(catalog, result, message, needs):

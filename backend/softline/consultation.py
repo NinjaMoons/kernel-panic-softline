@@ -2162,6 +2162,14 @@ def _consult_single(
             "В каталоге подходящая услуга пока не подтверждена. Уточните продукт и желаемый уровень поддержки.",
             state, "A", "unknown",
         )
+    if not (selected_offer_id or product_hint or discovery_hint):
+        from .agent_evidence import exact_fit_answer
+
+        if fit := exact_fit_answer(catalog, text):
+            sku = (fit["assessment"]["ref"].removeprefix("catalog:")
+                   if (fit.get("assessment") or {}).get("verdict") == "supported" else None)
+            fit["state"] = _state({"requirements": text, "candidate_ids": [sku] if sku else [], "selected_offer_id": sku})
+            return {**fit, "path": "A"}
     if not (product_hint or discovery_hint or selected_offer_id or requires_exact_item(text)):
         if current["clarification"] == "pdf_scope":
             if refined := pdf_scope.pdf_refinement(text, current["requirements"]):
