@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, errorText } from '../api';
+import { api, ApiError, errorText } from '../api';
 
 type InboxPage = {
   cases: Array<{ event_id: string; created_at: string; question: string | null }>;
@@ -21,20 +21,43 @@ export function ManagerInbox({ version, renderCase, onReplied }: {
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
-    let active = true;
-    setError('');
-    void api<InboxPage>(`/api/softline/journal/manager/inbox?after=${after}`).then(data => {
-      if (!active) return;
-      if (after && data.cases.length === 0) {
-        setCursors([0]);
-        return;
-      }
-      setPage(data);
-      setSelected(current => data.cases.some(item => item.event_id === current) ? current : undefined);
-    }).catch(problem => {
-      if (active) { setError(errorText(problem)); setPage(undefined); }
-    });
-    return () => { active = false; };
+    let stopped = false;
+    let pending = false;
+    let timer = 0;
+    const pull = () => {
+      if (stopped || pending || document.visibilityState !== 'visible') return;
+      pending = true;
+      void api<InboxPage>(`/api/softline/journal/manager/inbox?after=${after}`).then(data => {
+        if (stopped) return;
+        setError('');
+        if (after && data.cases.length === 0) {
+          setCursors([0]);
+          return;
+        }
+        setPage(data);
+        setSelected(current => data.cases.some(item => item.event_id === current) ? current : undefined);
+      }).catch(problem => {
+        if (stopped) return;
+        setError(errorText(problem));
+        if (problem instanceof ApiError && (problem.status === 401 || problem.status === 403)) {
+          stopped = true;
+          window.clearInterval(timer);
+        }
+      }).finally(() => { pending = false; });
+    };
+    const watch = () => {
+      window.clearInterval(timer);
+      if (stopped || document.visibilityState !== 'visible') return;
+      pull();
+      timer = window.setInterval(pull, 5000);
+    };
+    watch();
+    document.addEventListener('visibilitychange', watch);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', watch);
+    };
   }, [after, version, refresh]);
 
   function navigate(next: number[]) {
