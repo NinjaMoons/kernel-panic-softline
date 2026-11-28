@@ -9,6 +9,12 @@ from .responses_runtime import NativeCall, ResponsesError
 class SchemaActionRequest(dict):
     """Python-side transport marker. This name never appears in the Ollama JSON payload."""
 
+    protocol_version = "ollama-schema-exact-field-v2"
+
+    def __init__(self, *, requested_field, **payload):
+        super().__init__(payload)
+        self.requested_field = requested_field
+
 
 _PROPERTIES = {
     "query": {"type": "string"}, "exact": {"type": "boolean"},
@@ -22,7 +28,8 @@ _OBSERVATION_FIELDS = {"status", "items", "ref", "field", "value", "verdict", "c
 _GUIDE = (
     "Ты выбираешь следующее действие для ответа по каталогу. Верни только один JSON. "
     "search(query,exact) ищет артикул без слов или префиксов; для артикула exact=true. "
-    "Для read(ref,field) скопируй полный ref из items и выбери полный путь поля из allowed_fields. "
+    "Сервер распознал одно запрошенное свойство и ограничил field его путём в allowed_fields. "
+    "Для read(ref,field) скопируй полный ref из items. "
     "check(ref) проверяет ранее прочитанную карточку. "
     "Вызов read подтверждает значение поля; после read карточка всё ещё не проверена. "
     "fact(ref,field,value) допустим только когда в наблюдениях отдельно есть check со статусом checked. "
@@ -32,9 +39,9 @@ _GUIDE = (
 )
 
 
-def _actions_schema(locators, refs):
-    # Ground the argument vocabulary without selecting an action, a field or a value.
-    types = {**_PROPERTIES, "field": {"type": "string", "enum": sorted(set(locators))}}
+def _actions_schema(field, refs):
+    # The server scopes the requested field. Action, product, answer and value are not supplied.
+    types = {**_PROPERTIES, "field": {"type": "string", "enum": [field]}}
     if refs:
         types["ref"] = {"type": "string", "enum": sorted(refs)}
     return {"oneOf": [
@@ -62,10 +69,14 @@ def build_schema_request(model, input_items, text_format, tools, max_tokens):
     if not isinstance(text, str) or data.get("amended_selection") or data.get("pending_quote_offer_id"):
         return None
     codes = SKU_REFERENCE.findall(text.casefold())
-    locators = data.get("allowed_fields") or ()
-    if len(codes) != 1 or catalog_question_field(text, codes[0].rstrip(".")) not in locators:
+    if len(codes) != 1:
         return None
-    messages = [{"role": "system", "content": _GUIDE}, input_items[0]]
+    field = catalog_question_field(text, codes[0].rstrip("."))
+    if field is None or field not in (data.get("allowed_fields") or ()):
+        return None
+    scoped = {**data, "allowed_fields": [field]}
+    messages = [{"role": "system", "content": _GUIDE},
+                {**input_items[0], "content": json.dumps(scoped, ensure_ascii=False)}]
     refs = set()
     for item in input_items[1:]:
         if item.get("role") != "tool":
@@ -81,12 +92,13 @@ def build_schema_request(model, input_items, text_format, tools, max_tokens):
         event = {"tool": item["tool_name"], "observation": filtered}
         messages.append({"role": "user", "content": json.dumps(event, ensure_ascii=False, separators=(",", ":"))})
     return SchemaActionRequest(
-        model=model, messages=messages, format=_actions_schema(locators, refs), think=False, stream=False, keep_alive="1m",
+        requested_field=field, model=model, messages=messages, format=_actions_schema(field, refs),
+        think=False, stream=False, keep_alive="1m",
         options={"temperature": 0, "seed": 17, "num_ctx": 4096, "num_predict": max_tokens},
     )
 
 
-def decode_schema_action(message, usage, turn_type):
+def decode_schema_action(message, usage, turn_type, requested_field):
     if message.get("tool_calls"):
         raise ResponsesError("invalid_tool_call", usage=usage)
     try:
@@ -95,6 +107,8 @@ def decode_schema_action(message, usage, turn_type):
         if name not in _FIELDS or set(action) != set(_FIELDS[name]):
             raise ValueError
         if any(type(value) is not (bool if key == "exact" else str) for key, value in action.items()):
+            raise ValueError
+        if "field" in action and action["field"] != requested_field:
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ResponsesError("invalid_response", usage=usage) from None

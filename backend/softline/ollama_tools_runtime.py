@@ -210,7 +210,7 @@ class OllamaTools:
         if not isinstance(message, dict) or message.get("role") != "assistant":
             raise ResponsesError("invalid_response", usage=usage)
         if isinstance(body, SchemaActionRequest):
-            return decode_schema_action(message, usage, OllamaTurn)
+            return decode_schema_action(message, usage, OllamaTurn, body.requested_field)
         calls = message.get("tool_calls", [])
         if not isinstance(calls, list) or len(calls) > 1:
             raise ResponsesError("invalid_tool_call", usage=usage)
