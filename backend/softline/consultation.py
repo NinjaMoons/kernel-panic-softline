@@ -2478,7 +2478,8 @@ def _consult_single(
             previous = windows_desktop_reply(previous_text) or WindowsDesktopRequest()
             return _select_windows_desktop(catalog, merge_windows_desktop(previous, reply))
     if not (selected_offer_id or current["selected_offer_id"] or product_hint):
-        office_followup = current["clarification"] == "office_family" and office_family_detail(text)
+        office_followup = (office_family_detail(text, current["requirements"])
+                          if current["clarification"] == "office_family" else None)
         family = None if office_followup else windows_family(text)
         if current["clarification"] == "windows_family":
             if current["query"] == "windows server":
@@ -2499,7 +2500,7 @@ def _consult_single(
             return _result(question, scope, "A", "clarify")
         office_request = text
         if office_followup:
-            office_request = current["requirements"].rstrip(" .!?") + " " + text
+            office_request = current["requirements"].rstrip(" .!?") + ", " + office_followup
         if question := office_family_question(office_request):
             scope = _state({"query": "microsoft office", "requirements": office_request, "clarification": "office_family"})
             if office_home_windows_request(office_request):

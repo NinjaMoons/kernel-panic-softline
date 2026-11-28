@@ -680,12 +680,40 @@ def exact_fit_answer(catalog, message, *, store_id_only=False):
     scope = _fit_scope(catalog, message, store_id_only=store_id_only)
     if not isinstance(scope, _FitScope):
         return scope
+    evidence = EvidenceTools(catalog, revision=catalog.manifest()["revision"], allowed_fields=PUBLIC_CATALOG_FIELDS,
+                             requirements=scope.needs, allowed_offer_ids={scope.row["offer_id"]})
+    return _checked_fit_answer(scope, evidence)
+
+
+def different_unit_handoff(evidence, message):
+    """Ground an exact quantity inquiry when the catalog only gives the other unit."""
+    if len(evidence.rows) != 1 or set(evidence.requirements) not in ({"seats"}, {"devices"}):
+        return None
+    from backend.intent import fold
+
+    scope = _fit_scope(evidence.catalog, fold(message))
+    if not isinstance(scope, _FitScope) or scope.remaining or scope.needs != evidence.requirements:
+        return None
+    sku = scope.row["offer_id"]
+    if "catalog:" + sku not in evidence.rows:
+        return None
+    scoped = EvidenceTools(evidence.catalog, revision=evidence.revision, allowed_fields=evidence.allowed_fields,
+                           requirements=scope.needs, allowed_offer_ids=evidence.allowed_ids)
+    result = _checked_fit_answer(scope, scoped)
+    key, = scope.needs
+    other = _NUMERIC_FIELDS["devices" if key == "seats" else "seats"]
+    if ((result.get("assessment") or {}).get("conditions") != [{"key": key, "status": "unknown"}]
+            or not any(source.get("locator") == other for source in result["sources"])):
+        return None
+    result["answer"] += " Передаю вопрос о покрытии лицензии менеджеру."
+    result.update(manager_offer_ids=[sku], manager_question=[{"offer_id": sku, "fields": [_FIT_LABEL[key]]}])
+    return result
+
+
+def _checked_fit_answer(scope, evidence):
     row, needs, remaining = scope
     clarification = _fit_clarification()
-    revision = catalog.manifest()["revision"]
     sku = row["offer_id"]
-    evidence = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
-                             requirements=needs, allowed_offer_ids={sku})
     ref = "catalog:" + sku
     if evidence.search("offer_id:" + sku, True)["status"] != "exact_found":
         return clarification

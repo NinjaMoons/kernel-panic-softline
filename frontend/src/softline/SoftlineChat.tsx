@@ -70,13 +70,22 @@ type CatalogComparison = {
   fields: { label: string; left: string | null; right: string | null }[];
 };
 
+type ChoiceAction = { label: string; message: string; matching_offers?: { id: string; name: string }[] };
+
+function choiceMatches(action: ChoiceAction) {
+  const items = action.matching_offers;
+  if (!Array.isArray(items) || !items.length || items.length > 6
+      || !items.every(item => item && typeof item.id === 'string' && typeof item.name === 'string' && item.name.trim())) return [];
+  return items;
+}
+
 type Consultation = {
   answer: string;
   state: unknown;
   offers: Offer[];
   path?: string;
   status?: string;
-  actions?: { label: string; message: string }[];
+  actions?: ChoiceAction[];
   comparison?: CatalogComparison;
   sources?: (Source & EvidenceSource)[];
   assessment?: Assessment;
@@ -959,12 +968,22 @@ export function SoftlineChat() {
             </> : response.answer ? <p>{response.answer}</p> : <p className="muted">Ответ в журнале не сохранён.</p>}
             {index === turns.length - 1 && !busy && !dialogueErased && !draft.trim() && actions.length > 0
               && <div className="sl-chat-actions" role="group" aria-label="Уточнения для подбора">
-                {actions.map(({ label, message: reply }) => <button type="button" className="secondary"
-                  key={reply} onClick={() => {
-                    if (inFlight.current) return;
-                    setDraft(reply);
-                    void send(reply, 'goal');
-                  }}>{label}</button>)}
+                {actions.map(action => {
+                  const matches = choiceMatches(action);
+                  return <button type="button" className={matches.length ? 'secondary sl-choice-preview' : 'secondary'}
+                    key={action.message} onClick={() => {
+                      if (inFlight.current) return;
+                      setDraft(action.message);
+                      void send(action.message, 'goal');
+                    }}>
+                    {action.label}
+                    {matches.length > 0 && <span className="sl-choice-items">
+                      <span>{matches.length === 1 ? '1 позиция' : matches.length < 5 ? matches.length + ' позиции' : matches.length + ' позиций'}</span>
+                      {matches.slice(0, 2).map(item => <span key={item.id}>{item.name}</span>)}
+                      {matches.length > 2 && <span>и ещё {matches.length - 2}</span>}
+                    </span>}
+                  </button>;
+                })}
               </div>}
             {!response.comparison && response.offers.length > 0 && <div className="sl-offers" aria-label="Варианты из каталога">
               {response.offers.map(offer => {

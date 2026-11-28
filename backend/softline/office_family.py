@@ -41,6 +41,11 @@ _KNOWN_HOME_REQUEST_WORDS = re.compile(
     r"\b(?:здравствуйте|пожалуйста|нуж(?:ен|на|но)|хочу|купить|подберите|подобрать|лицензи[яю]|для|на|под|ос)\b"
 )
 _HOME_EDITION = re.compile(r"\bmicrosoft\s+office\s+для\s+дома\b(?!\s+и\s+бизнеса)")
+_DEVICE_QUESTION = ("На сколько устройств нужна лицензия?", ("1 устройство",))
+_DETAIL = re.compile("|".join(f"(?:{pattern.pattern})" for pattern in (
+    _PLATFORM, _HOME, _ORGANIZATION, DEVICE_COUNT, _ONE_DEVICE,
+)))
+_DETAIL_CONNECTORS = re.compile(r"\b(?:под|на|для|ос|и)\b")
 
 
 def _normalize(text: str) -> str:
@@ -51,8 +56,8 @@ def _has_requirement(pattern: re.Pattern[str], text: str) -> bool:
     return any(not _DENIED.search(text, 0, match.start()) for match in pattern.finditer(text))
 
 
-def office_family_question(text: str) -> str | None:
-    """Return a clarification for a shopping request without an Office edition."""
+def _next_question(text: str) -> tuple[str, tuple[str, ...]] | None:
+    """Ask for the first missing buying condition and keep free-text answers available."""
     text = _normalize(text)
     family = _FAMILY.search(text)
     if not family or _DENIED.search(text, 0, family.start()):
@@ -64,17 +69,26 @@ def office_family_question(text: str) -> str | None:
             or _OTHER_INTENT.search(text) or _ALREADY_OWNED.search(text)):
         return None
 
-    questions = []
     if not _has_requirement(_PLATFORM, text):
-        questions.append("На какой операционной системе будет работать Office?")
+        return "На какой операционной системе будет работать Office?", ("Windows", "macOS")
     home = _has_requirement(_HOME, text)
     organization = _has_requirement(_ORGANIZATION, text)
     if home == organization:
-        questions.append("Лицензия нужна для личного использования или для организации?")
+        return "Лицензия нужна для личного использования или для организации?", ("Для дома", "Для организации")
     devices, ambiguous = requested_devices(text)
     if ambiguous or (devices is None and not _has_requirement(_ONE_DEVICE, text)):
-        questions.append("На сколько устройств нужна лицензия?")
-    return " ".join(questions) or "Уточните редакцию Microsoft Office или приложения, которые вам нужны."
+        return _DEVICE_QUESTION
+    return "Уточните редакцию Microsoft Office или приложения, которые вам нужны.", ()
+
+
+def office_family_question(text: str) -> str | None:
+    step = _next_question(text)
+    return step[0] if step else None
+
+
+def office_family_actions(text: str) -> list[dict[str, str]]:
+    step = _next_question(text)
+    return [{"label": option, "message": option} for option in step[1]] if step else []
 
 
 def office_home_windows_request(text: str) -> bool:
@@ -94,9 +108,22 @@ def office_home_windows_request(text: str) -> bool:
     return not _KNOWN_HOME_REQUEST_WORDS.sub(" ", remainder).strip(" ,.;:!?")
 
 
-def office_family_detail(text: str) -> bool:
-    text = _normalize(text).rstrip(" .!?")
-    return any(pattern.fullmatch(text) for pattern in (_PLATFORM, _HOME, _ORGANIZATION, DEVICE_COUNT, _ONE_DEVICE))
+def office_family_detail(text: str, previous: str) -> str | None:
+    if re.fullmatch(r"[1-9][0-9]{0,5}", text):
+        if _next_question(previous) != _DEVICE_QUESTION:
+            return None
+        count = int(text)
+        unit = "устройств"
+        if count % 100 not in range(11, 15):
+            if count % 10 == 1:
+                unit = "устройство"
+            elif count % 10 in (2, 3, 4):
+                unit = "устройства"
+        return f"{text} {unit}"
+    remaining, count = _DETAIL.subn(" ", _normalize(text))
+    if count and not _DETAIL_CONNECTORS.sub(" ", remaining).strip(" ,.;:!?"):
+        return text
+    return None
 
 
 def office_home_edition(name: str) -> bool:

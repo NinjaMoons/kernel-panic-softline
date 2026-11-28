@@ -107,3 +107,19 @@ body:has(.sl-client-workspace) { background: #f6f5f3; }
   .sl-client-workspace .sl-composer-row button { padding: 10px 12px; }
 }
 @media (prefers-reduced-motion: reduce) { .sl-client-workspace * { transition-duration: 0s !important; } }
+.sl-client-workspace .sl-chat-actions:has(.sl-choice-preview) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  align-items: stretch;
+}
+.sl-client-workspace .sl-chat-actions .sl-choice-preview {
+  display: block;
+  height: auto;
+  padding: 12px 15px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-weight: 700;
+}
+.sl-choice-items { display: grid; gap: 2px; margin-top: 6px; color: #51464e; font-size: .82rem; font-weight: 400; }
+.sl-choice-items > :first-child { color: #70233f; font-weight: 600; }
