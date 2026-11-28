@@ -787,11 +787,29 @@ export function QuoteManager() {
   ];
   const [activeSection, setActiveSection] = useState('');
   const shown = activeSection || sections[0][0];
+  const knownQueue = useRef(0);
+  const [toast, setToast] = useState('');
+  useEffect(() => {
+    if (queue.length > knownQueue.current && knownQueue.current >= 0 && authenticated) {
+      setToast(queue.length === 1 ? 'Новая заявка на КП' : `Заявок на КП: ${queue.length}`);
+      const timer = window.setTimeout(() => setToast(''), 6000);
+      knownQueue.current = queue.length;
+      return () => window.clearTimeout(timer);
+    }
+    knownQueue.current = queue.length;
+  }, [queue.length, authenticated]);
 
   return <main className="sl-page sl-manager-workspace">
     <header className="manager-top">
       <div><p className="manager-context">Кабинет менеджера</p><h1>Уточнения для менеджера</h1></div>
-      {authenticated && <button type="button" className="secondary manager-exit" onClick={() => void logout()}>Выйти</button>}
+      {authenticated && <div className="manager-top-actions">
+        <button type="button" className="manager-bell" aria-label={queue.length ? `Заявки на КП: ${queue.length}` : 'Заявки на КП: новых нет'}
+          onClick={() => setActiveSection('quotes')}>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3a6 6 0 0 0-6 6v3.6L4.5 16h15L18 12.6V9a6 6 0 0 0-6-6zm-2 15a2 2 0 0 0 4 0" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          {queue.length > 0 && <span className="manager-bell-count">{queue.length}</span>}
+        </button>
+        <button type="button" className="secondary manager-exit" onClick={() => void logout()}>Выйти</button>
+      </div>}
     </header>
     {!authenticated ? <section className="manager-login" aria-label="Очередь уточнений">
       <h2>Вход в кабинет</h2>
@@ -848,6 +866,8 @@ export function QuoteManager() {
         {journalEnabled && <div id="manager-metrics" hidden={shown !== 'metrics'} tabIndex={-1}><PilotMetrics /></div>}
       </div>
     </div>}
+    {toast && <button type="button" className="manager-toast" role="status" onClick={() => { setActiveSection('quotes'); setToast(''); }}>
+      <span aria-hidden="true">●</span> {toast} — открыть</button>}
   </main>;
 }
 import { KnowledgeReview } from './KnowledgeReview';

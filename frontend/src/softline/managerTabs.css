@@ -40,3 +40,52 @@
 .sl-manager-workspace .manager-content button.secondary { min-height: 40px; border-radius: 8px; font-family: inherit; font-weight: 600; }
 @keyframes sl-tab-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .sl-manager-workspace .manager-content { animation: none; } .sl-manager-workspace .manager-nav a::after { transition: none; } }
+
+/* ——— шапка: колокольчик заявок и всплывающее уведомление ——— */
+.sl-manager-workspace .manager-top-actions { display: flex; align-items: center; gap: 10px; }
+.sl-manager-workspace .manager-bell {
+  position: relative; display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
+  border: 1px solid #dfdce0; border-radius: 12px; background: #fff; color: #272630; cursor: pointer;
+  transition: border-color .15s, color .15s;
+}
+.sl-manager-workspace .manager-bell:hover { border-color: var(--manager-accent); color: var(--manager-accent); }
+.sl-manager-workspace .manager-bell-count {
+  position: absolute; top: -6px; right: -6px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px;
+  background: var(--manager-accent); color: #fff; font: 700 .72rem/20px "Onest", sans-serif; text-align: center;
+}
+.sl-manager-workspace .manager-toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 20; display: flex; align-items: center; gap: 10px;
+  min-height: 48px; padding: 12px 18px; border: 0; border-radius: 14px; background: #272630; color: #fff;
+  font: 600 .92rem/1.2 "Onest", sans-serif; box-shadow: 0 18px 36px -14px #27263099; cursor: pointer; animation: sl-tab-in .22s ease-out both;
+}
+.sl-manager-workspace .manager-toast span { color: #ff6b81; font-size: .7rem; }
+.sl-manager-workspace .manager-toast:hover { background: #3a3945; }
+
+/* ——— карточка ответа клиенту: без наслоения строк ——— */
+.sl-manager-workspace .manager-content form { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.sl-manager-workspace .manager-content form > p, .sl-manager-workspace .manager-content form > label,
+.sl-manager-workspace .manager-content form > fieldset { flex: 1 1 100%; margin: 0; min-width: 0; }
+.sl-manager-workspace .manager-content form > p {
+  padding: 9px 13px; border-radius: 9px; background: #f6f5f3; color: #5a5762; font-size: .88rem; line-height: 1.45;
+}
+.sl-manager-workspace .manager-content form > p[role="alert"] { background: #fcecef; color: #a4192d; }
+.sl-manager-workspace .manager-content form > p[role="status"] { background: #eef7f2; color: #1f6b4a; }
+.sl-manager-workspace .manager-content form fieldset {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 14px; border: 1px dashed #cfcbd1; border-radius: 10px;
+}
+.sl-manager-workspace .manager-content form legend { padding: 0 6px; font: 600 .72rem/1 "Onest", sans-serif; letter-spacing: .04em; text-transform: uppercase; color: #5a5762; }
+.sl-manager-workspace .manager-content form fieldset span { font-size: .88rem; color: #272630; font-variant-numeric: tabular-nums; }
+.sl-manager-workspace .manager-content form fieldset button:not(.secondary) {
+  min-height: 34px; padding: 6px 12px; background: #fff; color: #272630; border: 1px solid #dfdce0; border-radius: 8px; font-size: .84rem;
+}
+.sl-manager-workspace .manager-content form fieldset button:not(.secondary):hover:not(:disabled) { border-color: var(--manager-accent); color: var(--manager-accent); background: #fff; }
+.sl-manager-workspace .manager-content form > label { display: grid; gap: 6px; font: 600 .86rem/1.3 "Onest", sans-serif; color: #272630; }
+.sl-manager-workspace .manager-content form textarea {
+  width: 100%; min-height: 110px; padding: 12px 14px; border: 1px solid #dfdce0; border-radius: 12px; background: #faf9f8;
+  font: 400 .96rem/1.5 "Onest", sans-serif; resize: vertical; box-sizing: border-box;
+}
+.sl-manager-workspace .manager-content form textarea:focus { outline: 0; background: #fff; border-color: var(--manager-accent); box-shadow: 0 0 0 4px #b8203722; }
+.sl-manager-workspace .manager-content details { border: 1px solid #e6e3e1; border-radius: 12px; background: #fff; padding: 4px 14px; margin-top: 10px; }
+.sl-manager-workspace .manager-content details > summary { background: transparent; min-height: 44px; display: flex; align-items: center; font-weight: 600; cursor: pointer; }
+.sl-manager-workspace .manager-content details[open] { padding-bottom: 14px; }
+.sl-manager-workspace .manager-content details > p { margin: 8px 0 0; color: #5a5762; font-size: .9rem; line-height: 1.5; }

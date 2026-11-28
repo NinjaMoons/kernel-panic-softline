@@ -1,0 +1,84 @@
+/* Главная страница клиента: светлая шапка вместо тёмной плашки, чистый чат, карточки-подсказки.
+   Только CSS; разметка не менялась. Анимации — opacity/transform ≤ 240 мс, отключаются при prefers-reduced-motion.
+   Приёмы (точечная сетка с маской, ступенчатое появление, подъём карточки) — в духе React Bits, но без JS и зависимостей. */
+.sl-page.sl-client-workspace { background: #f6f5f3; }
+.sl-page.sl-client-workspace .sl-topbar { padding-block: 14px; border-bottom: 1px solid #e6e3e1; background: transparent; }
+.sl-page.sl-client-workspace .sl-wordmark strong { font: 700 1.12rem/1 var(--sl-font); letter-spacing: -.02em; }
+.sl-page.sl-client-workspace .sl-wordmark-symbol { border-radius: 9px; background: var(--sl-accent); }
+.sl-page.sl-client-workspace .sl-topbar nav a { font-family: var(--sl-font); font-weight: 600; color: #5a5762; }
+.sl-page.sl-client-workspace .sl-topbar nav a[aria-current] { background: #fff; box-shadow: inset 0 0 0 1px #dfdce0; color: #272630; }
+
+/* ——— шапка-героя ——— */
+.sl-page.sl-client-workspace .sl-heading {
+  position: relative; isolation: isolate; overflow: hidden;
+  margin: 28px 0 22px; padding: clamp(28px, 5vw, 56px) clamp(22px, 4vw, 52px);
+  border: 1px solid #e3e0de; border-radius: 24px; color: #272630;
+  background:
+    radial-gradient(520px 260px at 100% 0%, #b8203729, transparent 70%),
+    radial-gradient(420px 220px at 0% 100%, #b8203714, transparent 70%),
+    #ffffff;
+  box-shadow: 0 1px 0 #2726300a, 0 18px 40px -28px #27263033;
+}
+.sl-page.sl-client-workspace .sl-heading::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; opacity: .55; pointer-events: none;
+  background-image: radial-gradient(#27263026 1px, transparent 1.2px); background-size: 22px 22px;
+  -webkit-mask-image: linear-gradient(115deg, transparent 35%, #000 100%); mask-image: linear-gradient(115deg, transparent 35%, #000 100%);
+}
+.sl-page.sl-client-workspace .sl-heading h1 {
+  font: 700 clamp(2rem, 4.4vw, 3.6rem)/1.06 var(--sl-font); letter-spacing: -.04em; color: #272630; max-width: 14ch;
+}
+.sl-page.sl-client-workspace .sl-heading p { color: #5a5762; font: 400 clamp(.98rem, 1.3vw, 1.12rem)/1.55 var(--sl-font); max-width: 46ch; margin-top: 16px; }
+.sl-page.sl-client-workspace .sl-catalog-count {
+  border: 0; padding: 0; gap: 0; align-self: flex-end;
+  background: #fff; box-shadow: inset 0 0 0 1px #dfdce0; border-radius: 16px; padding: 14px 20px;
+}
+.sl-page.sl-client-workspace .sl-catalog-sheets { display: none; }
+.sl-page.sl-client-workspace .sl-catalog-count strong { font: 700 clamp(1.7rem, 3vw, 2.4rem)/1 var(--sl-font); color: var(--sl-accent); letter-spacing: -.03em; }
+.sl-page.sl-client-workspace .sl-catalog-count span { color: #5a5762; font: 500 .8rem/1.3 var(--sl-font); margin-top: 6px; }
+
+/* ——— чат ——— */
+.sl-page.sl-client-workspace .sl-chat { border: 1px solid #e3e0de; border-radius: 24px; background: #fff; box-shadow: 0 24px 48px -36px #27263055; }
+.sl-page.sl-client-workspace .sl-chat-header { background: #fff; border-bottom: 1px solid #efedeb; }
+.sl-page.sl-client-workspace .sl-chat-header h2 { font: 650 1rem/1.2 var(--sl-font); }
+.sl-page.sl-client-workspace .sl-chat-dot { border-color: var(--sl-accent); }
+.sl-page.sl-client-workspace .sl-log { background: #fff; }
+.sl-page.sl-client-workspace .sl-chat > section[aria-label="История диалогов"] button, .sl-page.sl-client-workspace .sl-chat > button { background: #fff; color: #272630; border: 1px solid #dfdce0; font: 600 .86rem/1 var(--sl-font); min-height: 38px; }
+
+/* ——— карточки-подсказки ——— */
+.sl-page.sl-client-workspace .sl-starters { gap: 14px; }
+.sl-page.sl-client-workspace .sl-chat .sl-starter {
+  min-height: 150px; padding: 20px; border: 1px solid #e3e0de; border-radius: 18px; background: #fff;
+  font-family: var(--sl-font); text-align: left; box-shadow: none;
+  transition: transform .2s ease-out, border-color .2s, box-shadow .2s;
+  animation: sl-up .24s ease-out both;
+}
+.sl-page.sl-client-workspace .sl-chat .sl-starter:nth-child(2) { animation-delay: .05s; }
+.sl-page.sl-client-workspace .sl-chat .sl-starter:nth-child(3) { animation-delay: .1s; }
+.sl-page.sl-client-workspace .sl-chat .sl-starter:hover:not(:disabled) {
+  transform: translateY(-3px); border-color: var(--sl-accent); background: #fff;
+  box-shadow: 0 16px 28px -20px #b8203788;
+}
+.sl-page.sl-client-workspace .sl-starter strong { font: 650 1.08rem/1.3 var(--sl-font); color: #272630; }
+.sl-page.sl-client-workspace .sl-starter > span:not(.sl-starter-icon) { color: #5a5762; font: 400 .9rem/1.45 var(--sl-font); }
+.sl-page.sl-client-workspace .sl-card-arrow { color: #a9a5ad; transition: transform .2s ease-out, color .2s; }
+.sl-page.sl-client-workspace .sl-starter:hover .sl-card-arrow { transform: translate(3px, -3px); color: var(--sl-accent); }
+
+/* ——— сообщения и ввод ——— */
+.sl-page.sl-client-workspace .sl-user-message { background: #272630; font-family: var(--sl-font); border-radius: 16px 16px 4px 16px; }
+.sl-page.sl-client-workspace .sl-answer { background: #faf9f8; border: 1px solid #ece9e7; font-family: var(--sl-font); }
+.sl-page.sl-client-workspace .sl-composer { border-top: 1px solid #efedeb; }
+.sl-page.sl-client-workspace .sl-composer-row textarea {
+  border: 1px solid #dfdce0; border-radius: 14px; background: #faf9f8; font: 400 .98rem/1.45 var(--sl-font); transition: border-color .15s, box-shadow .15s, background-color .15s;
+}
+.sl-page.sl-client-workspace .sl-composer-row textarea:focus { background: #fff; border-color: var(--sl-accent); outline: 0; box-shadow: 0 0 0 4px #b8203722; }
+.sl-page.sl-client-workspace .sl-composer-row button { border-radius: 14px; background: var(--sl-accent); border-color: var(--sl-accent); font: 650 .95rem/1 var(--sl-font); }
+.sl-page.sl-client-workspace .sl-chat button:not(.secondary):hover:not(:disabled) { background: #8d1628; }
+
+.sl-page.sl-client-workspace .sl-heading > * { animation: sl-up .26s ease-out both; }
+.sl-page.sl-client-workspace .sl-heading > *:nth-child(2) { animation-delay: .06s; }
+@keyframes sl-up { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@media (max-width: 700px) { .sl-page.sl-client-workspace .sl-heading { margin-top: 16px; } .sl-page.sl-client-workspace .sl-catalog-count { align-self: flex-start; } }
+@media (prefers-reduced-motion: reduce) {
+  .sl-page.sl-client-workspace .sl-chat .sl-starter, .sl-page.sl-client-workspace .sl-heading > * { animation: none; }
+  .sl-page.sl-client-workspace .sl-chat .sl-starter, .sl-page.sl-client-workspace .sl-card-arrow { transition: none; }
+}
