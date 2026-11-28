@@ -861,6 +861,7 @@ export function SoftlineChat() {
       </a>
       <nav aria-label="Рабочие места">
         <a href="#sl-conversation" aria-current="page">Консультация</a>
+        <a href="/softline?catalog=demo">Демокаталог</a>
         {quoteEnabled && <a href="/softline?manager=quote" target="_blank" rel="noopener noreferrer">Кабинет менеджера <span aria-hidden="true">↗</span></a>}
       </nav>
     </div>

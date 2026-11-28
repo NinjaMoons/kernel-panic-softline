@@ -914,12 +914,15 @@ const manager = window.location.pathname === '/manager';
 const journey = window.location.pathname === '/journey';
 const automation = window.location.pathname === '/automation';
 const SoftlineChat = lazy(() => import('./softline/SoftlineChat').then(module => ({ default: module.SoftlineChat })));
+const PublicDemoCatalog = lazy(() => import('./softline/PublicDemoCatalog'));
 const QuoteManager = lazy(() => import('./softline/QuoteActions').then(module => ({ default: module.QuoteManager })));
 const competition = window.location.pathname === '/softline';
-const quoteManager = new URLSearchParams(window.location.search).get('manager') === 'quote';
+const query = new URLSearchParams(window.location.search);
+const quoteManager = query.get('manager') === 'quote';
+const demoCatalog = query.get('catalog') === 'demo';
 createRoot(document.getElementById('root')!).render(competition ? (
   <Suspense fallback={<main role="status">Загружаем рабочее место…</main>}>
-    {quoteManager ? <QuoteManager /> : <SoftlineChat />}
+    {quoteManager ? <QuoteManager /> : demoCatalog ? <PublicDemoCatalog /> : <SoftlineChat />}
   </Suspense>
 ) : <>
   <Header manager={manager} />
