@@ -1,0 +1,164 @@
+/* Кабинет менеджера: вкладки вместо боковой панели. Показывается один раздел, остальные скрыты.
+   Шрифт и цвета те же, что в catalogResults.css (Onest, акцент #b82037 — временный до комплекта бренда). */
+.sl-manager-workspace {
+  --manager-accent: #b82037;
+  font-family: "Onest", "Segoe UI", system-ui, Arial, sans-serif;
+}
+.sl-manager-workspace [hidden] { display: none !important; }
+.sl-manager-workspace .manager-layout { display: block; }
+.sl-manager-workspace .manager-nav {
+  position: sticky; top: 0; z-index: 5;
+  display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none;
+  margin: 0 0 18px; padding: 0;
+  background: #f7f6f5; border-bottom: 1px solid #dfdce0;
+}
+.sl-manager-workspace .manager-nav::-webkit-scrollbar { display: none; }
+.sl-manager-workspace .manager-nav a {
+  position: relative; flex: none; min-height: 46px; padding: 0 16px;
+  border: 0; border-radius: 0; background: transparent;
+  font: 600 .92rem/1 "Onest", "Segoe UI", system-ui, sans-serif; color: #5a5762;
+  transition: color .15s;
+}
+.sl-manager-workspace .manager-nav a::after {
+  content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px;
+  background: var(--manager-accent); transform: scaleX(0); transform-origin: left;
+  transition: transform .18s ease-out;
+}
+.sl-manager-workspace .manager-nav a:hover { color: #272630; background: transparent; }
+.sl-manager-workspace .manager-nav a[aria-current] { color: #272630; background: transparent; border: 0; }
+.sl-manager-workspace .manager-nav a[aria-current]::after { transform: scaleX(1); }
+.sl-manager-workspace .manager-nav a:focus-visible { outline: 3px solid #b8203766; outline-offset: -3px; }
+.sl-manager-workspace .manager-content { display: block; animation: sl-tab-in .18s ease-out both; }
+.sl-manager-workspace h1 { letter-spacing: -.03em; font-weight: 700; }
+.sl-manager-workspace .panel.pad, .sl-manager-workspace .manager-login {
+  border: 1px solid #dfdce0; border-radius: 12px; box-shadow: none; background: #fff;
+}
+.sl-manager-workspace .manager-content button:not(.secondary) {
+  min-height: 40px; border-radius: 8px; background: var(--manager-accent); border-color: var(--manager-accent);
+  font: 600 .88rem/1.2 "Onest", "Segoe UI", system-ui, sans-serif;
+}
+.sl-manager-workspace .manager-content button.secondary { min-height: 40px; border-radius: 8px; font-family: inherit; font-weight: 600; }
+@keyframes sl-tab-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .sl-manager-workspace .manager-content { animation: none; } .sl-manager-workspace .manager-nav a::after { transition: none; } }
+
+/* ——— шапка: колокольчик заявок и всплывающее уведомление ——— */
+.sl-manager-workspace .manager-top-actions { display: flex; align-items: center; gap: 10px; }
+.sl-manager-workspace .manager-bell {
+  position: relative; display: grid; place-items: center; width: 44px; height: 44px; padding: 0;
+  border: 1px solid #dfdce0; border-radius: 12px; background: #fff; color: #272630; cursor: pointer;
+  transition: border-color .15s, color .15s;
+}
+.sl-manager-workspace .manager-bell:hover { border-color: var(--manager-accent); color: var(--manager-accent); }
+.sl-manager-workspace .manager-bell-count {
+  position: absolute; top: -6px; right: -6px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px;
+  background: var(--manager-accent); color: #fff; font: 700 .72rem/20px "Onest", sans-serif; text-align: center;
+}
+/* Всплывающее окно справа внизу — по образцу уведомления на softlinegroup.com: белая карточка, мягкая тень, красная кнопка-«пилюля». */
+.sl-manager-workspace .manager-toast {
+  position: fixed; right: 24px; bottom: 24px; z-index: 20; width: min(380px, calc(100vw - 32px));
+  padding: 22px 24px 22px; background: #fff; border: 1px solid #e2e8f0; border-radius: 22px;
+  box-shadow: 0 25px 40px -12px #00000040, 0 2px 6px #0000000d; animation: sl-toast-in .26s ease-out both;
+}
+.sl-manager-workspace .manager-toast strong { display: block; padding-right: 28px; font: 700 1.15rem/1.3 "Onest", sans-serif; color: #40454e; }
+.sl-manager-workspace .manager-toast p { margin: 8px 0 18px; font: 400 .92rem/1.5 "Onest", sans-serif; color: #40454e; }
+.sl-manager-workspace .manager-toast-actions { display: flex; justify-content: flex-end; }
+.sl-manager-workspace .manager-toast-actions button {
+  min-height: 44px; padding: 10px 26px; border: 0; border-radius: 48px; background: #a50f2d; color: #fff;
+  font: 600 .95rem/1 "Onest", sans-serif; cursor: pointer; transition: background-color .15s, transform .15s;
+}
+.sl-manager-workspace .manager-toast-actions button:hover { background: #82102a; transform: scale(.98); }
+.sl-manager-workspace .manager-toast-close {
+  position: absolute; top: 12px; right: 12px; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: #5a5762; font-size: 1.4rem; line-height: 1; cursor: pointer;
+}
+.sl-manager-workspace .manager-toast-close:hover { background: #f1efee; color: #272630; }
+@keyframes sl-toast-in { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .sl-manager-workspace .manager-toast { animation: none; } }
+
+/* ——— карточка ответа клиенту: без наслоения строк ——— */
+.sl-manager-workspace .manager-content form { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.sl-manager-workspace .manager-content form > p, .sl-manager-workspace .manager-content form > label,
+.sl-manager-workspace .manager-content form > fieldset { flex: 1 1 100%; margin: 0; min-width: 0; }
+.sl-manager-workspace .manager-content form > p {
+  padding: 9px 13px; border-radius: 9px; background: #f6f5f3; color: #5a5762; font-size: .88rem; line-height: 1.45;
+}
+.sl-manager-workspace .manager-content form > p[role="alert"] { background: #fcecef; color: #a4192d; }
+.sl-manager-workspace .manager-content form > p[role="status"] { background: #eef7f2; color: #1f6b4a; }
+.sl-manager-workspace .manager-content form fieldset {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 14px; border: 1px dashed #cfcbd1; border-radius: 10px;
+}
+.sl-manager-workspace .manager-content form legend { padding: 0 6px; font: 600 .72rem/1 "Onest", sans-serif; letter-spacing: .04em; text-transform: uppercase; color: #5a5762; }
+.sl-manager-workspace .manager-content form fieldset span { font-size: .88rem; color: #272630; font-variant-numeric: tabular-nums; }
+.sl-manager-workspace .manager-content form fieldset button:not(.secondary) {
+  min-height: 34px; padding: 6px 12px; background: #fff; color: #272630; border: 1px solid #dfdce0; border-radius: 8px; font-size: .84rem;
+}
+.sl-manager-workspace .manager-content form fieldset button:not(.secondary):hover:not(:disabled) { border-color: var(--manager-accent); color: var(--manager-accent); background: #fff; }
+.sl-manager-workspace .manager-content form > label { display: grid; gap: 6px; font: 600 .86rem/1.3 "Onest", sans-serif; color: #272630; }
+.sl-manager-workspace .manager-content form textarea {
+  width: 100%; min-height: 110px; padding: 12px 14px; border: 1px solid #dfdce0; border-radius: 12px; background: #faf9f8;
+  font: 400 .96rem/1.5 "Onest", sans-serif; resize: vertical; box-sizing: border-box;
+}
+.sl-manager-workspace .manager-content form textarea:focus { outline: 0; background: #fff; border-color: var(--manager-accent); box-shadow: 0 0 0 4px #b8203722; }
+.sl-manager-workspace .manager-content details { border: 1px solid #e6e3e1; border-radius: 12px; background: #fff; padding: 4px 14px; margin-top: 10px; }
+.sl-manager-workspace .manager-content details > summary { background: transparent; min-height: 44px; display: flex; align-items: center; font-weight: 600; cursor: pointer; }
+.sl-manager-workspace .manager-content details[open] { padding-bottom: 14px; }
+.sl-manager-workspace .manager-content details > p { margin: 8px 0 0; color: #5a5762; font-size: .9rem; line-height: 1.5; }
+
+/* ——— показатели: плитки с крупными числами вместо столбика ——— */
+.sl-manager-workspace .manager-content dl {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; margin: 16px 0;
+}
+.sl-manager-workspace .manager-content dl > div {
+  display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 6px;
+  padding: 16px 18px; border: 1px solid #e6e3e1; border-radius: 14px; background: #faf9f8;
+}
+.sl-manager-workspace .manager-content dt { font: 500 .82rem/1.35 "Onest", sans-serif; color: #5a5762; }
+.sl-manager-workspace .manager-content dd {
+  margin: 0; font: 700 1.7rem/1.1 "Onest", sans-serif; letter-spacing: -.03em; color: #272630; font-variant-numeric: tabular-nums;
+}
+.sl-manager-workspace .manager-content dd:is(:only-child) { font-size: 1.7rem; }
+.sl-manager-workspace .manager-content section > p { color: #5a5762; font-size: .9rem; line-height: 1.5; margin: 8px 0; }
+.sl-manager-workspace .manager-content section h3 {
+  margin: 22px 0 0; font: 650 .78rem/1 "Onest", sans-serif; letter-spacing: .05em; text-transform: uppercase; color: #5a5762;
+}
+.sl-manager-workspace .manager-content ul[aria-label="Режимы ответов"] { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 14px 0 0; padding: 0; }
+.sl-manager-workspace .manager-content ul[aria-label="Режимы ответов"] li {
+  padding: 8px 14px; border-radius: 99px; background: #fbecef; color: #8d1628; font: 600 .86rem/1 "Onest", sans-serif;
+}
+
+/* ——— карточка ответа: компактнее, замер времени рядом с кнопками, а не отдельным блоком ——— */
+.sl-manager-workspace .manager-content form { gap: 8px; }
+.sl-manager-workspace .manager-content form > p {
+  padding: 0 0 0 12px; background: transparent; border-left: 2px solid #e6e3e1; border-radius: 0; color: #5a5762; font-size: .87rem;
+}
+.sl-manager-workspace .manager-content form > p:first-of-type { border-left-color: var(--manager-accent); color: #272630; font-weight: 600; font-size: .95rem; }
+.sl-manager-workspace .manager-content form > p[role="alert"] { padding: 9px 13px; background: #fcecef; border-left-color: #a4192d; border-radius: 9px; }
+.sl-manager-workspace .manager-content form > p[role="status"] { padding: 9px 13px; background: #eef7f2; border-left-color: #1f6b4a; border-radius: 9px; }
+.sl-manager-workspace .manager-content form > label { order: 1; margin-top: 8px; }
+.sl-manager-workspace .manager-content form > fieldset { order: 2; flex: 1 1 100%; }
+.sl-manager-workspace .manager-content form > button { order: 3; }
+.sl-manager-workspace .manager-content form > .manager-reply-note, .sl-manager-workspace .manager-content form > p[role="status"] { order: 4; }
+.sl-manager-workspace .manager-content form fieldset {
+  display: flex; align-items: center; gap: 10px; margin: 0; padding: 8px 12px; border: 0; border-radius: 10px; background: #f6f5f3;
+}
+.sl-manager-workspace .manager-content form fieldset::before {
+  content: "Замер времени"; font: 600 .78rem/1 "Onest", sans-serif; color: #5a5762; margin-right: auto;
+}
+.sl-manager-workspace .manager-content form legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; padding: 0; }
+.sl-manager-workspace .manager-content form fieldset span { font: 600 .88rem/1 "Onest", sans-serif; color: #272630; font-variant-numeric: tabular-nums; }
+.sl-manager-workspace .manager-content form fieldset button:not(.secondary) { min-height: 32px; padding: 5px 12px; font-size: .82rem; }
+.sl-manager-workspace .manager-content form > button[type="submit"] { margin-top: 4px; padding-inline: 20px; }
+.sl-manager-workspace .manager-content form > button[type="submit"]:disabled { background: #e7c4cb; border-color: #e7c4cb; color: #fff; cursor: not-allowed; }
+.sl-manager-workspace .manager-content form > button.secondary { margin-top: 4px; }
+
+/* ——— колокольчик: состояния наведения/фокуса/нажатия заданы явно, иначе подхватывается тёмно-синяя кнопка по умолчанию ——— */
+.sl-manager-workspace .manager-top-actions .manager-bell,
+.sl-manager-workspace .manager-top-actions .manager-bell:hover,
+.sl-manager-workspace .manager-top-actions .manager-bell:active,
+.sl-manager-workspace .manager-top-actions .manager-bell:focus { background: #fff; color: #272630; border: 1px solid #dfdce0; box-shadow: none; }
+.sl-manager-workspace .manager-top-actions .manager-bell:hover { border-color: var(--manager-accent); color: var(--manager-accent); }
+.sl-manager-workspace .manager-top-actions .manager-bell:focus-visible { outline: 3px solid #b8203766; outline-offset: 2px; }
+.sl-manager-workspace .manager-top-actions .manager-bell svg { display: block; width: 20px; height: 20px; stroke: currentColor; }
+.sl-manager-workspace .manager-top-actions .manager-bell-count { background: var(--manager-accent); color: #fff; border: 2px solid #fff; box-sizing: content-box; top: -8px; right: -8px; }
+.sl-manager-workspace .manager-top-actions .manager-exit { min-height: 44px; border-radius: 12px; font: 600 .9rem/1 "Onest", sans-serif; background: #fff; color: #272630; border: 1px solid #dfdce0; }
+.sl-manager-workspace .manager-top-actions .manager-exit:hover { border-color: var(--manager-accent); color: var(--manager-accent); background: #fff; }

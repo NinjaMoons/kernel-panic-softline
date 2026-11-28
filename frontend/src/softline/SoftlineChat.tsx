@@ -25,6 +25,7 @@ import { CompareOfferPair } from './CompareOfferPair';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
 import './clientWorkspace.css';
+import './clientHome.css';
 
 type Offer = CatalogPrice & {
   offer_id: string;
@@ -1052,5 +1053,9 @@ export function SoftlineChat() {
           enabled linkEpoch={quoteLinkEpoch} onReceipt={setQuoteReceiptId} />
       </Suspense>}
     </section>
+    <footer className="sl-prototype-credit">
+      <BrandMark width={125} />
+      <span>Конкурсный прототип · KERNEL PANIC</span>
+    </footer>
   </main>;
 }

@@ -14,6 +14,8 @@ type Metrics = {
   mean_per_priced_turn_usd: string | null; modes: Record<keyof typeof modeLabels, number>;
 };
 
+// Показываем сумму без хвоста нулей («0.00000000» → «0»), но не теряем малые значения: до 6 знаков.
+const usd = (value: number | string) => Number(value).toLocaleString('ru-RU', { maximumFractionDigits: 6 }) + ' USD';
 export function PilotMetrics() {
   const [snapshot, setSnapshot] = useState<Metrics>();
   const [error, setError] = useState('');
@@ -42,13 +44,13 @@ export function PilotMetrics() {
     {snapshot && <>
       <p>Сохранённые обращения с {date(snapshot.from)} по {date(snapshot.through)}.</p>
       <dl>
-        <dt>Сообщения клиентов</dt><dd>{snapshot.consultations}</dd>
-        <dt>Передано менеджеру</dt><dd>{snapshot.manager_requests}</dd>
-        <dt>Ответы менеджеров</dt><dd>{snapshot.manager_replies}</dd>
-        <dt>Оценка вызовов провайдера</dt>
-        <dd>{snapshot.known_provider_usd === null ? 'Нет данных' : snapshot.known_provider_usd + ' USD'}</dd>
-        <dt>В среднем на обращение с известной стоимостью</dt>
-        <dd>{snapshot.mean_per_priced_turn_usd === null ? 'Нет данных' : snapshot.mean_per_priced_turn_usd + ' USD'}</dd>
+        <div><dt>Сообщения клиентов</dt><dd>{snapshot.consultations}</dd></div>
+        <div><dt>Передано менеджеру</dt><dd>{snapshot.manager_requests}</dd></div>
+        <div><dt>Ответы менеджеров</dt><dd>{snapshot.manager_replies}</dd></div>
+        <div><dt>Оценка вызовов провайдера</dt>
+        <dd>{snapshot.known_provider_usd === null ? 'Нет данных' : usd(snapshot.known_provider_usd)}</dd></div>
+        <div><dt>В среднем на обращение с известной стоимостью</dt>
+        <dd>{snapshot.mean_per_priced_turn_usd === null ? 'Нет данных' : usd(snapshot.mean_per_priced_turn_usd)}</dd></div>
       </dl>
       <p>Известна стоимость {snapshot.priced_turns} обращений. Без оценки — {snapshot.unknown_cost_turns}.
         {' '}Инфраструктура и рабочее время в сумму не входят.</p>
