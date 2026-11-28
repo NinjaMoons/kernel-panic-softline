@@ -1,6 +1,6 @@
 """Private continuation of a pair actually shown to the owner, without persisting an offer action."""
 
-from .catalog_comparison import ComparisonChoice, check_purchase_pair, comparison_choice
+from .catalog_comparison import ComparisonChoice, comparison_choice
 from .consultation import _answer_comparison_choice, _state
 
 RECHECK = "Перепроверить сравнение по текущему каталогу"
@@ -48,7 +48,9 @@ def capture(journal, owner_session, result, message, revision):
     if (message in _PURCHASE_MESSAGES and choice.criterion == "license_kind" and choice.target in {"new", "renewal"}
             and result["status"] == "answered" and result.get("actions")
             and any(s.get("content_sha256") and s.get("revision") == revision for s in result.get("sources", []))):
-        return {**pair, "purchase": choice.target}
+        if prior.get("displayed_ids") == state["candidate_ids"]:
+            return {**pair, "displayed_ids": prior["displayed_ids"], "purchase": choice.target}
+        return {**pair, "purchase": "ask"}
     return {**pair, "purchase": "ask"}
 
 
@@ -59,20 +61,27 @@ def recheck(catalog, saved):
     result = {"path": "C", "state": state, "offers": [], "sources": [], "actions": [], "status": "clarify",
               "answer": "Заново выберите две позиции и уточните все условия сравнения."}
     kind = basis.get("purchase")
+    if kind not in {"new", "renewal", "new_seats"}:
+        return result
+    ids, positions = basis["ids"], basis["positions"]
+    if len(ids) != 2 or len(positions) != 2 or any(type(pos) is not int for pos in positions):
+        return result
+    shown = basis.get("displayed_ids")
+    if shown is None and sorted(positions) == [1, 2]:
+        # Older receipts stored only the two identifiers and their original positions.
+        shown = [sku for _, sku in sorted(zip(positions, ids))]
+    if not isinstance(shown, list) or any(not 1 <= pos <= len(shown) or shown[pos - 1] != sku
+                                          for pos, sku in zip(positions, ids)):
+        return result
+    choice = ComparisonChoice("license_kind", kind)
     if kind == "new_seats":
-        shown = basis.get("displayed_ids")
         seats = basis.get("seats")
-        if (not isinstance(shown, list) or type(seats) is not int or not 1 <= seats <= 999999
-                or len(basis["ids"]) != 2 or len(basis["positions"]) != 2
-                or any(type(pos) is not int or not 1 <= pos <= len(shown) or shown[pos - 1] != sku
-                       for pos, sku in zip(basis["positions"], basis["ids"]))):
+        if type(seats) is not int or not 1 <= seats <= 999999:
             return result
-        state.update(candidate_ids=shown, compared_offers={"offer_ids": basis["ids"], "revision": saved["revision"]})
-        return _answer_comparison_choice(catalog, state, ComparisonChoice("new_seats", seats))
-    if kind in {"new", "renewal"}:
-        checked = check_purchase_pair(catalog, ComparisonChoice("license_kind", kind), basis["ids"],
-                                      saved["revision"], basis["positions"])
-        if checked is None:
-            return None
-        result["answer"], result["status"], result["sources"], result["actions"] = checked
-    return result
+        choice = ComparisonChoice("new_seats", seats)
+    state.update(candidate_ids=shown, compared_offers={"offer_ids": ids, "revision": saved["revision"]})
+    checked = _answer_comparison_choice(catalog, state, choice)
+    if kind != "new_seats":
+        # Preserve the saved single-criterion response's field-receipt contract.
+        checked["sources"] = [source for source in checked["sources"] if source.get("content_sha256")]
+    return checked
