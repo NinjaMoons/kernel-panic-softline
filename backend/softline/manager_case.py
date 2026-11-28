@@ -116,7 +116,7 @@ def _basis(journal: ConsultationJournal, db, owner_hash: str, session_id: str) -
     parts = []
     for row in rows:
         body = json.loads(row["payload"])
-        if body.get("outcome") == "manager_reply":
+        if body.get("outcome") == "manager_reply" or (body.get("telemetry") or {}).get("mode") == "owner_case_status":
             continue
         parts.append(f"{row['event_id']}\n{body.get('question')}\n{body.get('answer')}")
     return sha256("\n".join(parts).encode()).hexdigest()

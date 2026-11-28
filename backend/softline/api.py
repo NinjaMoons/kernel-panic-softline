@@ -27,6 +27,7 @@ from . import family_choice
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact, saved_receipt
+from .owner_case_status import lookup as owner_case_status
 from .planner_routing import after_denial, cloud_history, exportable_fact, hosted_did_not_call, policy_stamp
 from .mail_scope import mail_attachment_reply
 from .manager_case import ManagerCases, SoftlineOperatorCommand
@@ -418,7 +419,7 @@ def contest_profile(root: Path):
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
         return {"offers": catalog().search(q, limit=limit)}
 
-    def build_turn(body, previous, started, check_active=None, billing_operation=None, report_tool=None):
+    def build_turn(body, previous, started, check_active=None, billing_operation=None, report_tool=None, owner_session=None):
         state = body.state if agent is None else (previous or {}).get("state")
         selected = body.selected_offer_id
         if agent is not None and selected is not None:
@@ -426,6 +427,18 @@ def contest_profile(root: Path):
             shown = {row.get("offer_id") for row in (previous or {}).get("offers", []) if isinstance(row, dict)}
             if selected not in shown and selected not in known["candidate_ids"] and selected != known["selected_offer_id"]:
                 raise HTTPException(409, "Этой позиции нет в текущей подборке. Обновите диалог.")
+        if owner_session and (status := owner_case_status(journal, *owner_session, body.message)):
+            receipt, answer, actions = status
+            saved = journal.latest_continuation(*owner_session) if continuation_enabled else None
+            if saved:
+                saved.pop("event_id", None)
+            result = {"path": "C", "status": "clarify" if actions else "answered", "answer": answer,
+                      "state": _state(state), "case_status": receipt, "actions": actions, "offers": [], "sources": [],
+                      "features": {"quote": quote_enabled},
+                      "telemetry": {"mode": "owner_case_status", "model_applied": False, "model_calls": 0,
+                                    "input_tokens": 0, "output_tokens": 0, "provider_cost_usd": "0",
+                                    "retrieval_calls": 0, "retrieval_ms": 0, "elapsed_ms": elapsed_ms(started)}}
+            return result, saved, False
         measured = None
         result = None
         planning = {}
@@ -578,6 +591,7 @@ def contest_profile(root: Path):
                             body = body.model_copy(update={"state": {**state, "candidate_ids": refs}})
             result, continuation, knowledge_lookup = build_turn(
                 body, claim.previous_result if claim else None, started,
+                owner_session=event_scope[:2] if event_scope else None,
                 check_active=(lambda: claims.check_active(claim)) if claim else None,
                 report_tool=(lambda name: claims.observed_tool(claim, name)) if claim else None,
                 billing_operation=uuid5(NAMESPACE_URL, "|".join(claim.key)).hex if claim else None,
