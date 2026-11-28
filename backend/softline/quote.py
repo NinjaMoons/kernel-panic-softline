@@ -25,6 +25,7 @@ from backend.store import now, rows
 
 from .commercial import commercial_policy
 from .journal import _redact
+from .quote_fit import append_fit, retained_requirements
 from .snapshots import SnapshotError
 
 
@@ -62,6 +63,7 @@ class Selection(BaseModel):
     requirements: str | None = Field(default=None, max_length=1000)
     customer: str | None = Field(default=None, max_length=160)
     history: list[str] = Field(default_factory=list, max_length=8)
+    session_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Confirmation(Selection):
@@ -173,7 +175,7 @@ def _line(offer: dict, quantity: int) -> dict:
     }
 
 
-def _snapshot(catalog, body: Selection):
+def _snapshot(catalog, body: Selection, fit_context=None):
     ids = [item.offer_id for item in body.items]
     if len(set(ids)) != len(ids):
         raise HTTPException(422, "Объедините повторяющиеся позиции в одну строку.")
@@ -189,6 +191,7 @@ def _snapshot(catalog, body: Selection):
         if revision != offer["source_revision"]:
             raise HTTPException(409, STALE)
         line = _line(offer, item.quantity)
+        append_fit(catalog, revision, line, fit_context)
         lines.append(line)
         if line["amount"] is not None:
             subtotals[line["currency"]] += Decimal(line["amount"])
@@ -227,8 +230,11 @@ def _snapshot(catalog, body: Selection):
     }
 
 
-def _signature(secret, owner, expires, snapshot):
-    return sign(secret, _json([owner, expires, snapshot]).encode(), "sha256").hex()
+def _signature(secret, owner, expires, snapshot, session_id=None, context=None):
+    signed = [owner, expires, snapshot]
+    if session_id is not None:
+        signed.extend([str(session_id), context.requirements])
+    return sign(secret, _json(signed).encode(), "sha256").hex()
 
 
 @contextmanager
@@ -310,9 +316,15 @@ def _draft(current, *, title="Черновик коммерческого пре
             values = [values]
         if not isinstance(values, (list, tuple)):
             return ""
-        return ", ".join(
-            escape(str(item)) for item in values if item is not None and str(item) != ""
-        )
+        reasons = [escape(str(item)) for item in values if item is not None and str(item) != ""]
+        if line.get("fit_status") == "not_assessed":
+            reasons.append("Пригодность для условий консультации не проверена.")
+        for warning in line.get("fit_warnings", []):
+            source = warning["source"]
+            if url := _source_url(source.get("url")):
+                reasons.append(f'<a href="{escape(url, quote=True)}">Карточка товара'
+                               f' ({escape(source["locator"])})</a>')
+        return ", ".join(reasons)
 
     def money_cell(line, key):
         return escaped(line.get(key))
@@ -370,7 +382,7 @@ def _invoice(current):
     return _draft(current, title="Счёт")
 
 
-def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=None):
+def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=None, journal_provider=None):
     """Add only quote routes. The legacy commerce and automation routers remain independent."""
     if not access.protected:
         raise ValueError("Quote routes require protected access.")
@@ -385,6 +397,12 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
             raise HTTPException(401, "Сначала откройте форму черновика.")
         return bound
 
+    def bound_context(client, body):
+        if body.session_id is None:
+            return None
+        journal = journal_provider() if journal_provider is not None else None
+        return retained_requirements(journal, client, body.session_id)
+
     @router.get("/access")
     def bootstrap(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
@@ -393,9 +411,10 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
     @router.post("/preview")
     def preview(body: Selection, request: Request, response: Response):
         client = owner(request)
-        snapshot = _snapshot(catalog(), body)
+        context = bound_context(client, body)
+        snapshot = _snapshot(catalog(), body, context)
         expires = int(time()) + 900
-        token = _signature(secret, client, expires, snapshot)
+        token = _signature(secret, client, expires, snapshot, body.session_id, context)
         response.headers["Cache-Control"] = "no-store"
         return {**_with_redacted_context(snapshot), "confirmation": f"{expires}.{token}"}
 
@@ -423,14 +442,15 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
                 raise HTTPException(409, "Это подтверждение уже использовано. Повторите исходную заявку.")
             if expires <= time():
                 raise HTTPException(409, "Время подтверждения истекло. Обновите предпросмотр.")
+            context = bound_context(client, body)
             try:
                 active = catalog()
-                snapshot = _snapshot(active, body)
+                snapshot = _snapshot(active, body, context)
             except HTTPException as error:
                 if error.status_code == 404:
                     raise HTTPException(409, STALE) from error
                 raise
-            if not compare_digest(token, _signature(secret, client, expires, snapshot)):
+            if not compare_digest(token, _signature(secret, client, expires, snapshot, body.session_id, context)):
                 raise HTTPException(409, STALE)
             record = {
                 "id": str(uuid4()), "owner": client, "request_id": request_id,
