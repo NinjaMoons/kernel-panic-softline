@@ -252,22 +252,27 @@ def _amended_fit(evidence, sku, needs, assessments):
     if current.get("status") != "checked":
         return None
     sources = evidence.condition_sources(ref, current)
+    return _render_checked_fit(sku, needs, current, sources, amended=True)
+
+
+def _render_checked_fit(sku, needs, current, sources, *, amended):
     labels = dict(_HANDOFF_QUESTIONS)
     statuses = {"supported": "подтверждено", "contradicted": "не подходит", "unknown": "не подтверждено"}
     values = {"new": "новая лицензия", "renewal": "продление", "unresolved": "нужно уточнить"}
-    lines = [f"Проверка обновлённых условий для {sku}:"]
+    lines = [f"Проверка обновлённых условий для {sku}:" if amended else f"Проверка артикула {sku}."]
     for condition in current["conditions"]:
         key = condition["key"]
         target = needs.get(key)
         line = f"{labels.get(key, key)} — {values.get(target, target)}: {statuses[condition['status']]}"
         source = next((s for s in sources if s["locator"] == condition.get("field")), None)
         if source:
-            line += f" (в карточке «{source['value']}»)"
+            prefix = "верхняя граница в карточке" if source["locator"] == "/attrs/К-во пользователей до" else "в карточке"
+            line += f" ({prefix} «{source['value']}»)"
         lines.append(line + ".")
     unknown = [labels.get(c["key"], c["key"]) for c in current["conditions"] if c["status"] == "unknown"]
     if unknown:
         lines.append("Передаю менеджеру условия, для которых в карточке недостаточно сведений.")
-    state = _state({"candidate_ids": [sku], "selected_offer_id": sku})
+    state = _state({"candidate_ids": [sku], "selected_offer_id": sku} if amended else None)
     result = _result("\n".join(lines), state, "A", "unknown" if unknown else "answered")
     result.update(assessment=current, sources=sources, agent_requirements=needs)
     if unknown:
@@ -501,7 +506,7 @@ class CatalogAgent:
 
     def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None,
             billing_operation=None, report_tool=None):
-        from .agent_evidence import EvidenceTools
+        from .agent_evidence import EvidenceTools, direct_mismatch_sources
         from .journal import _tool_observation
 
         local = getattr(self.provider, "profile", "") == "ollama"
@@ -740,6 +745,14 @@ class CatalogAgent:
                         report_tool(name)
                 if safe:
                     trace["tool_observations"].append(safe)
+                if (proposal.ok and proposal.name == "check" and not amended and not pending_quote
+                        and not drafts and not handoff and (sources := direct_mismatch_sources(
+                            evidence, message, observation, selected=selected_offer_id))):
+                    sku = evidence.rows[observation["ref"]]["offer_id"]
+                    result = _render_checked_fit(sku, needs, observation, sources, amended=False)
+                    trace.update(model_status="ok", mode="open_weight_agent" if local else "api_agent",
+                                 model_applied=True, answer_assembly="server_from_native_check")
+                    return result, trace
                 inputs = turn.next_input(inputs, {call.call_id: observation})
             else:
                 trace["model_status"] = "round_limit"

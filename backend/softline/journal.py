@@ -217,6 +217,8 @@ def _approved_telemetry(raw):
     response_id = raw.get("provider_response_id") or raw.get("response_id")
     return {
         **{key: _enum(raw.get(key), choices) for key, choices in _TELEMETRY.items()},
+        **({"answer_assembly": "server_from_native_check"}
+           if raw.get("answer_assembly") == "server_from_native_check" else {}),
         **{key: _count(raw.get(key)) for key in ("retrieval_calls", "model_calls", "input_tokens", "output_tokens")},
         **({"native_retry_count": 1} if raw.get("provider") == "ollama" and type(raw.get("native_retry_count")) is int and raw["native_retry_count"] == 1 else {}),
         **{key: _milliseconds(raw.get(key)) for key in ("retrieval_ms", "model_ms", "elapsed_ms")},

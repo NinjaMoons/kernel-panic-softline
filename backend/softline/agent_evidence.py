@@ -570,8 +570,18 @@ _FIT_LABEL = {"seats": "число пользователей", "devices": "чи
               "platform": "операционная система", "term_months": "срок лицензии в месяцах"}
 
 
-def exact_fit_answer(catalog, message):
-    """Check only the stated SKU and distinguish unchecked conditions from incompatibility."""
+class _FitScope(NamedTuple):
+    row: dict
+    needs: dict
+    remaining: str
+
+
+def _fit_clarification():
+    return {"status": "clarify", "answer": "Уточните один точный артикул или код производителя.",
+            "offers": [], "sources": []}
+
+
+def _fit_scope(catalog, message):
     if not _FIT_ASK.search(message) or not _FIT_DOMAIN.search(message) or not hasattr(catalog, "exact_identifier"):
         return None
     vendor = list(_VENDOR_CODE.finditer(message))
@@ -582,8 +592,7 @@ def exact_fit_answer(catalog, message):
         refs = [m for m in _PRODUCT_CODE.finditer(message.upper()) if any(ch.isalpha() for ch in m[0])]
         if not refs:
             return None
-    clarification = {"status": "clarify", "answer": "Уточните один точный артикул или код производителя.",
-                     "offers": [], "sources": []}
+    clarification = _fit_clarification()
     if len(refs) != 1:
         return clarification
     ref_match = refs[0]
@@ -621,6 +630,39 @@ def exact_fit_answer(catalog, message):
         # Combined constraints and a missing platform stay in the fit assessment.
         if FACT_QUESTION.search(message) or _exact_sku_platform_ask(message):
             return None
+    return _FitScope(row, needs, remaining)
+
+
+def direct_mismatch_sources(evidence, message, checked, *, selected=None):
+    """Only a complete native check of the single item and exact question asked can finish early."""
+    if (checked.get("status") != "checked" or checked.get("verdict") != "contradicted"
+            or len(checked["conditions"]) != 1):
+        return None
+    from backend.intent import fold
+    scope = _fit_scope(evidence.catalog, fold(message))
+    if not isinstance(scope, _FitScope) or scope.remaining or scope.needs != evidence.requirements:
+        return None
+    sku = scope.row["offer_id"]
+    ref = "catalog:" + sku
+    if ((selected and selected != sku) or checked.get("ref") != ref or checked.get("revision") != evidence.revision or
+            checked != evidence.check(ref)):
+        return None
+    sources = evidence.condition_sources(ref, checked)
+    anchored = {(s["locator"], s["content_sha256"]) for s in sources}
+    condition, = checked["conditions"]
+    if (condition["status"] != "contradicted" or set(scope.needs) != {condition["key"]} or
+            (condition.get("field"), condition.get("content_sha256")) not in anchored):
+        return None
+    return sources
+
+
+def exact_fit_answer(catalog, message):
+    """Check only the stated SKU and distinguish unchecked conditions from incompatibility."""
+    scope = _fit_scope(catalog, message)
+    if not isinstance(scope, _FitScope):
+        return scope
+    row, needs, remaining = scope
+    clarification = _fit_clarification()
     revision = catalog.manifest()["revision"]
     sku = row["offer_id"]
     evidence = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
