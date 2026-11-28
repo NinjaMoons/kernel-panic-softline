@@ -26,6 +26,7 @@ from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, p
 from .mail_scope import MAIL_SERVER
 from .office_family import office_family_detail, office_family_question, office_home_edition, office_home_windows_request
 from .purpose import desktop_guest_detail, desktop_guest_question, discover_purpose, purpose_conflict
+from .quote import catalog_display_price
 from .recovery import title_has_name
 from .name_keyboard import confirmable_search
 from .references import PLATFORM, SKU_CORRECTION, SKU_REFERENCE
@@ -406,6 +407,7 @@ def _view(offer: Mapping[str, Any]) -> Offer:
         "version": _fact(offer.get("version"), 120) or None,
         "price": _short(str(price), 40) if price is not None else None,
         "currency": _short(offer.get("currency"), 12) or None,
+        "display_price": catalog_display_price(offer),
         "available": available if isinstance(available, bool) else None,
         "license_evidence": (
             {"kind": license_type.kind, "locator": license_type.locator, "value": _fact(license_type.value, 250)}
@@ -924,14 +926,9 @@ def _matches_title(row: Offer, query: str) -> bool:
 def _proven_fields(offer: Mapping[str, Any], field: str, keys: re.Pattern) -> list[str]:
     view = _view(offer)
     if field == "price":
-        try:
-            amount = Decimal(view["price"] or "")
-        except InvalidOperation:
+        if view["display_price"] is None:
             return []
-        currency = view["currency"] or ""
-        if not amount.is_finite() or amount <= 0 or not re.fullmatch(r"[A-Za-z]{3}|[₽€$]", currency):
-            return []
-        return [f'{view["price"]} {currency}']
+        return [f'{view["price"]} {view["currency"]}']
     if field == "availability":
         flag = view["available"]
         if flag is None:

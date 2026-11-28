@@ -1,6 +1,7 @@
 """Quote drafts and a local price-clarification queue for the contest profile."""
 
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from decimal import Decimal
 from hashlib import sha256
@@ -127,11 +128,24 @@ def _purchase_limits(offer: dict) -> list[dict]:
     return limits
 
 
-def _line(offer: dict, quantity: int) -> dict:
+def catalog_price_parts(offer: Mapping) -> tuple[Decimal | None, str | None]:
+    """Parse the catalog amount and currency separately, retaining the quote's unresolved-field semantics."""
     reported = str(offer.get("price") or "")
     price = Decimal(reported) if PRICE.fullmatch(reported) else None
     price = price if price and price > 0 else None
     currency = CURRENCY.get(str(offer.get("currency") or "").strip().upper())
+    return price, currency
+
+
+def catalog_display_price(offer: Mapping) -> dict[str, str] | None:
+    price, currency = catalog_price_parts(offer)
+    if price is None or currency is None:
+        return None
+    return {"amount": money(price), "currency": currency}
+
+
+def _line(offer: dict, quantity: int) -> dict:
+    price, currency = catalog_price_parts(offer)
     period = _attr(offer, "Срок действия", "Период лицензии")
     unit = _attr(offer, *UNIT_FIELDS)
     available = _availability(offer)

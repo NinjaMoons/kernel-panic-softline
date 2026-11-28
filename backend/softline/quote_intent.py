@@ -17,11 +17,10 @@ immediately after ``apply_decision(...)``, call::
 """
 
 import re
-from decimal import Decimal
 
 from backend.intent import fold
 
-from .quote import CURRENCY, PRICE
+from .quote import catalog_display_price
 from .references import SKU_REFERENCE
 
 
@@ -141,12 +140,8 @@ def _limits(result, selected):
 
 
 def _shown_price(offer):
-    """Same catalog amount and currency gate as a quote line, without a new total."""
-    reported = str(offer.get("price") or "")
-    amount = Decimal(reported) if PRICE.fullmatch(reported) else None
-    amount = amount if amount and amount > 0 else None
-    currency = CURRENCY.get(str(offer.get("currency") or "").strip().upper())
-    return amount is not None and currency is not None
+    # A public view may have shortened or stripped the raw text after the original validation.
+    return offer.get("display_price", True) is not None and catalog_display_price(offer) is not None
 
 
 def _source_line(result, selected):
