@@ -10,6 +10,7 @@ import {
 import {
   currentReceiptEpoch, forgetStoredQuoteRequestId, readStoredQuoteRequestId, rememberVerifiedQuoteRequestId,
 } from './quoteReceipt';
+import { QuotePreviewComparison } from './QuotePreviewComparison';
 import './softline.css';
 
 const prefix = '/api/softline/quote';
@@ -175,6 +176,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
   const [available, setAvailable] = useState(false);
   const [cart, setCart] = useState<CartLine[]>([]);
   const [prepared, setPending] = useState<Pending>();
+  const [signedPreview, setSignedPreview] = useState<QuoteSnapshot>();
   const [record, setRecord] = useState<RequestRecord>();
   const [previewing, setPreviewing] = useState(false);
   const [error, setError] = useState('');
@@ -213,6 +215,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     setRecord(undefined);
     setAttempt(undefined);
     setPending(undefined);
+    setSignedPreview(undefined);
     setError('');
     setPreviewing(false);
     activePreview.current = 0;
@@ -347,6 +350,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
   async function confirm(payload: Confirmation) {
     if (confirming.current || activePreview.current || quantityBlocked) return;
     const epoch = currentReceiptEpoch();
+    const shown = pending?.preview;
     confirming.current = true;
     setPending(undefined);
     setAttempt({ payload });
@@ -355,6 +359,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
       const saved = await api<RequestRecord>(prefix + '/confirm', payload);
       if (epoch !== currentReceiptEpoch()) return;
       setRecord(saved);
+      setSignedPreview(undefined);
       setAttempt(undefined);
       if (isOwnedReceipt(saved, saved?.id ?? '')) {
         rememberVerifiedQuoteRequestId(saved.id, epoch);
@@ -363,6 +368,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     } catch (problem) {
       if (epoch !== currentReceiptEpoch()) return;
       if (problem instanceof ApiError && problem.status === 409) {
+        if (shown) setSignedPreview(shown);
         setAttempt(undefined);
         setError(errorText(problem));
       } else {
@@ -407,6 +413,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     </div>
     {pending && <>
       <h3>Проверьте выбранные позиции</h3>
+      {signedPreview && <QuotePreviewComparison prior={signedPreview} current={pending.preview} />}
       <QuoteDetails snapshot={pending.preview} />
       <button type="button" disabled={busy || quantityBlocked} onClick={() => void confirm(pending.payload)}>
         {pending.preview.status === 'needs_manager' ? 'Подтвердить заявку менеджеру' : 'Подтвердить черновик'}
