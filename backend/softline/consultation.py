@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import backup_scope, discovery_goals, file_history, license_devices, mail_scope, pdf_scope, photo_editing
+from . import backup_scope, discovery_goals, family_choice, file_history, license_devices, mail_scope, pdf_scope, photo_editing
 from .accounting_family import AccountingRequest, accounting_request, matches_primary
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .commercial import after_sale_decision, card_attribute, commercial_policy
@@ -439,6 +439,8 @@ def _state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             result["compared_offers"] = {"offer_ids": pair.copy(), "revision": revision}
     if pending := discovery_goals.retained(raw.get("deferred_goals")):
         result["deferred_goals"] = pending
+    if result["clarification"] == "family_choice" and (choice := family_choice.retained(raw.get("family_choice"))):
+        result["family_choice"] = choice
     if raw.get("mail_expiry") in ("active", "expired"):
         result["mail_expiry"] = raw["mail_expiry"]
     if type(raw.get("cal_year")) is int and 2000 <= raw["cal_year"] <= 2099:
@@ -2166,6 +2168,10 @@ def _consult_single(
             current = _state(None)
             selected_offer_id = None
     if not product_hint and not discovery_hint:
+        if not (selected_offer_id or current["selected_offer_id"] or current.get("deferred_goals")):
+            if family := family_choice.turn(catalog, text, current, named_spans=_named_spans, render=_result,
+                                            limit=MAX_CANDIDATES):
+                return family
         if comparison := comparison_positions(text, len(current["candidate_ids"])):
             return _compare_candidates(catalog, current, comparison)
         if choice := comparison_choice(text):
