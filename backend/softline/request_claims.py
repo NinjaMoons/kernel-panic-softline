@@ -196,9 +196,13 @@ class RequestClaims:
             base = self._revision(db, owner_hash, session_id, cutoff)
             if expected is not None and expected != base:
                 raise ClaimConflict("stale_revision")
+            # Status checks advance the journal revision and can be replayed, but are
+            # not purchase decisions. Resume from the last substantive owner turn.
             previous = db.execute("""SELECT c.response FROM softline_request_claims c JOIN softline_journal j
                                   ON j.event_id=c.event_id WHERE c.owner_hash=? AND c.session_id=?
-                                  AND c.status='completed' ORDER BY j.number DESC LIMIT 1""",
+                                  AND c.status='completed'
+                                  AND json_extract(j.payload,'$.telemetry.mode') IS NOT 'owner_case_status'
+                                  ORDER BY j.number DESC LIMIT 1""",
                                   (owner_hash, session_id)).fetchone()
             last = json.loads(previous["response"]) if previous else None
             if last and last.get("support_topic"):
