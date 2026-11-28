@@ -1,10 +1,14 @@
-"""Next step for an explicit quote request on the card the buyer already selected.
+"""Next step for an explicit quote request on the one card the buyer selected.
 
-The ordinary rules chat treats «Составьте КП» as a catalog-fact question. When the
-card has no extra characteristics, the buyer hears that, even though the quote
-form is already available. This module only rewrites that answer from the
-current result. It does not open, price or store a quote, and it does not
-change a verdict.
+The ordinary rules chat treats a quote request as a catalog-fact question. When
+the card has no extra characteristics, the buyer hears that, even though the
+quote form is already available. A request is a cue plus a quote noun aimed at
+that one current card, including a polite question. Past or expired documents,
+negation, another article, alternatives, ambiguous terms and financial promises
+stay on the original answer.
+
+Prices use the catalog quote parser. This module does not open, price or store
+a quote, and it does not change a verdict, an assessment status or a source.
 
 The shared router is intentionally not modified. On the rules branch,
 immediately after ``apply_decision(...)``, call::
@@ -13,36 +17,39 @@ immediately after ``apply_decision(...)``, call::
 """
 
 import re
+from decimal import Decimal
 
 from backend.intent import fold
 
+from .quote import CURRENCY, PRICE
 from .references import SKU_REFERENCE
 
 
 _NEGATION = re.compile(r"\b(?:не|нет|без|ни)\b")
-_EXISTING = re.compile(
-    r"которое\s+(?:вы\s+)?(?:прислал\w*|отправил\w*|выслал\w*|состав\w*)|"
-    r"\bуже\b|"
-    r"\b(?:где|когда|сколько|какой|какое|какая|каков\w*|есть\s+ли)\b|"
-    r"\b(?:готово\w+|прежн\w+|прошл\w+|существующ\w+|мое|мой|наше|ваш\w*)\s+(?:кп|коммерческ)"
+_PAST = re.compile(
+    r"\b(?:уже|прежн\w*|прошл\w*|старо\w*|истек\w*|просроч\w*|ранее)\b|"
+    r"которое\s+(?:вы\s+)?(?:прислал\w*|отправил\w*|выслал\w*|состав\w*|действу\w*)|"
+    r"\b(?:где|когда|сколько)\b|\bесть\s+ли\b"
 )
-_QUOTE_WORDS = frozenset({"кп", "коммерческое", "предложение"})
-_FILLERS = frozenset({
-    "пожалуйста", "прошу", "можно", "мне", "нам", "нужно", "надо", "хочу",
-    "новое", "новый", "новую", "нового", "новом", "черновик",
+_ALTERNATIVE = re.compile(r"\b(?:или|либо)\b")
+_AMBIGUOUS = re.compile(
+    r"\b(?:какой|какая|какое|какие|каков\w*|любой|любая|любое|примерно|около|"
+    r"некий|некая|некое|какой-нибудь|что-нибудь)\b"
+)
+_PROMISE = re.compile(
+    r"\b(?:скидк\w*|бесплатн\w*|гарантир\w*|фиксирован\w*|подар\w*|дешевле|дороже|"
+    r"бюджет\w*|руб(?:\.|л\w*)?|доллар\w*|евро|юан\w*|процент\w*)\b|\d+\s*%"
+)
+_QUOTE = re.compile(r"\bкп\b|коммерческ\w*\s+предложени\w*")
+_DEICTIC = r"(?:эт(?:от|а|у|о|ой|ого|ом|и)|выбранн\w*|текущ\w*|указанн\w*|данн\w*)"
+_PRODUCT = r"(?:программ\w*|лицензи\w*|модул\w*|товар\w*|продукт\w*|позици\w*|вариант\w*|карточк\w*)"
+_SELECTED_REF = re.compile(rf"\b(?:на|по|для)\s+{_DEICTIC}\s+{_PRODUCT}\b")
+_REQUEST = ("состав", "подготов", "оформ", "пришл", "присла", "сдела", "сформир", "вышл", "высла",
+            "мож", "прошу", "нужно", "надо", "хочу", "хотим")
+_GLUE = frozenset({
+    "пожалуйста", "мне", "нам", "ли", "новое", "новый", "новую", "нового", "новом", "черновик",
     "на", "по", "для",
-    "эту", "этот", "это", "этой", "этого", "этом",
-    "выбранную", "выбранный", "выбранное", "выбранной", "выбранного",
-    "программу", "программа", "программы",
-    "лицензию", "лицензия", "лицензии",
-    "модуль", "модуля",
-    "товар", "товара",
-    "позицию", "позиция", "позиции",
-    "вариант", "варианта",
-    "карточку", "карточка", "карточки",
 })
-_CUES = ("состав", "подготов", "оформ", "пришл", "присла", "сдела", "сформир", "вышл", "высла",
-         "можно", "прошу", "нужно", "надо", "хочу")
 _LABELS = {
     "platform": "операционная система",
     "seats": "число пользователей",
@@ -62,36 +69,31 @@ def describe_selected_quote(result, message, selected, quote_enabled):
     if (not isinstance(state, dict) or state.get("selected_offer_id") != selected
             or not isinstance(offers, list)):
         return result
-    matched = [offer for offer in offers if isinstance(offer, dict) and offer.get("offer_id") == selected]
-    if len(matched) != 1:
+    cards = [offer for offer in offers if isinstance(offer, dict)]
+    if len(cards) != 1 or cards[0].get("offer_id") != selected:
         return result
-    result["answer"] = _guidance(result, matched[0], selected)
+    result["answer"] = _guidance(result, cards[0], selected)
     return result
 
 
 def _explicit(message, selected):
+    """A request cue, a quote noun, and no competing product, aimed at one card."""
     if not isinstance(message, str) or not isinstance(selected, str) or not selected:
         return False
     text = fold(message)
-    if _NEGATION.search(text) or _EXISTING.search(text) or _foreign(text, selected):
+    if (_NEGATION.search(text) or _PAST.search(text) or _ALTERNATIVE.search(text)
+            or _AMBIGUOUS.search(text) or _PROMISE.search(text) or _foreign(text, selected)):
         return False
-    for match in SKU_REFERENCE.finditer(text):
-        text = text.replace(match.group(0), " ", 1)
-    tokens = re.sub(r"[^a-zа-я0-9]+", " ", text).split()
-    if not tokens:
+    if not _QUOTE.search(text):
         return False
-    has_quote = "кп" in tokens or {"коммерческое", "предложение"} <= set(tokens)
-    has_cue = False
-    for token in tokens:
-        if token in _QUOTE_WORDS or token in _FILLERS:
-            if token in {"можно", "прошу", "нужно", "надо", "хочу"}:
-                has_cue = True
-            continue
-        if any(token.startswith(stem) for stem in _CUES):
-            has_cue = True
-            continue
+    stripped = _SELECTED_REF.sub(" ", _QUOTE.sub(" ", text))
+    for match in SKU_REFERENCE.finditer(stripped):
+        if match.group(1).rstrip(".").casefold() == selected.casefold():
+            stripped = stripped.replace(match.group(0), " ", 1)
+    tokens = re.sub(r"[^a-zа-я0-9]+", " ", stripped).split()
+    if not any(token.startswith(_REQUEST) for token in tokens):
         return False
-    return has_quote and has_cue
+    return all(token.startswith(_REQUEST) or token in _GLUE for token in tokens)
 
 
 def _foreign(text, selected):
@@ -139,16 +141,12 @@ def _limits(result, selected):
 
 
 def _shown_price(offer):
-    price = offer.get("price")
-    currency = offer.get("currency")
-    if isinstance(price, bool) or not isinstance(price, (int, float, str)):
-        return False
-    if not isinstance(currency, str) or not currency.strip():
-        return False
-    try:
-        return float(str(price).replace(" ", "").replace(",", ".")) > 0
-    except ValueError:
-        return False
+    """Same catalog amount and currency gate as a quote line, without a new total."""
+    reported = str(offer.get("price") or "")
+    amount = Decimal(reported) if PRICE.fullmatch(reported) else None
+    amount = amount if amount and amount > 0 else None
+    currency = CURRENCY.get(str(offer.get("currency") or "").strip().upper())
+    return amount is not None and currency is not None
 
 
 def _source_line(result, selected):
