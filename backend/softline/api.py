@@ -448,13 +448,25 @@ def contest_profile(root: Path):
         result = None
         planning = {}
         catalog_mode = None
-        if reviewed_memory and selected is None and not (previous or {}).get("agent_requirements"):
+        if reviewed_memory and not (previous or {}).get("agent_requirements"):
             from .feedback import REVIEW_TTL
             measured = TimedCatalog(catalog())
-            result = knowledge.reviewed_memory.answer(body.message, measured, REVIEW_TTL)
+            fact_question = body.message
+            if selected is not None:
+                from .verified_catalog_fact import selected_fact_question
+                receipt = previous
+                if receipt is None and owner_session:
+                    latest = journal.events(*owner_session, limit=1)
+                    receipt = latest[0] if latest else None
+                    if body.expected_event_id and (receipt or {}).get("event_id") != str(body.expected_event_id):
+                        receipt = None
+                fact_question = selected_fact_question(body.message, selected, receipt, measured.manifest()["revision"])
+            if fact_question:
+                result = knowledge.reviewed_memory.answer(fact_question, measured, REVIEW_TTL)
             if result:
                 sku = result["sources"][0]["offer_id"]
-                result["state"] = _state({"candidate_ids": [sku], "selected_offer_id": sku})
+                result["state"] = _state(state) if selected else _state(None)
+                result["state"].update(candidate_ids=[sku], selected_offer_id=sku)
                 catalog_mode = "reviewed_memory"
         if verified_facts and result is None and selected is None and not (previous or {}).get("agent_requirements"):
             from .verified_catalog_fact import verified_catalog_fact
@@ -463,7 +475,7 @@ def contest_profile(root: Path):
             if result is not None:
                 catalog_mode = "catalog_verified_fact"
                 planning["model_applied"] = False
-        if (hosted and catalog_mode in {"catalog_verified_fact", "reviewed_memory"}
+        if (hosted and selected is None and catalog_mode in {"catalog_verified_fact", "reviewed_memory"}
                 and exportable_fact(agent.policy, body.message, measured.manifest()["revision"], result)):
             planning["hosted_context_policy"] = hosted_policy
         agent_previous, context_approved = cloud_history(previous, hosted_policy) if hosted else (previous, True)

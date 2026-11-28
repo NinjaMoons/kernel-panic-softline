@@ -4,12 +4,27 @@ import sqlite3
 from collections.abc import Mapping
 
 from .agent_evidence import _anchor, _numeric_condition, _observation, _quantity_range
-from .consultation import _state
+from .consultation import _SELECTED_CARD_REFERENCE, _state
 from .journal import _catalog_card_url, _redact
 from .license_facts import license_lifecycle
 from .memory_layers import _COUNT_VALUE, _FIELDS, _PUBLIC_VALUES, catalog_question_field
 from .references import PLATFORM, SKU_REFERENCE
 from .scientific import _DURATION_FIELD, _duration_value
+
+
+def selected_fact_question(message, sku, receipt, revision):
+    """Resolve a single field against a card shown in this buyer's latest retained turn."""
+    if not receipt or not isinstance(sku, str) or len(message) > 400:
+        return None
+    sources = receipt.get("sources") or ()
+    if not any(s.get("offer_id") == sku and s.get("revision") == revision for s in sources):
+        return None
+    if catalog_question_field(message, sku):
+        return message
+    # Keep every other word: qualifications, another SKU, numbers and mixed intents must still fail.
+    wording = _SELECTED_CARD_REFERENCE.sub(" ", message.casefold())
+    qualified = f"{sku} {wording}"
+    return qualified if catalog_question_field(qualified, sku) else None
 
 
 def _named_field(message):
