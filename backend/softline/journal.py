@@ -44,6 +44,7 @@ _ACTORS = {"client", "manager"}
 _STATUSES = {"answered", "results", "clarify", "unknown"}
 _OUTCOMES = _STATUSES | {"fallback", "error", "manager_request", "manager_reply"}
 _TELEMETRY = {
+    "model_finish_reason": {"max_output_tokens", "missing_native_call", "content_filter"},
     "repeated_tool": {"search", "read", "check", "draft", "handoff"},
     "provider_error_phase": {"connect_timeout", "read_timeout", "write_timeout", "pool_timeout",
                              "remote_protocol", "proxy", "connect", "read", "write", "network", "http_5xx",

@@ -192,7 +192,8 @@ def catalog_agent_from_env():
                                port=int(os.getenv("IK5_SOFTLINE_OLLAMA_PORT", "11434")),
                                expected_digest=os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST"),
                                retry_missing_native=os.getenv("IK5_SOFTLINE_OLLAMA_NATIVE_RETRY") == "1",
-                               guide_exact_facts=discovery)
+                               guide_exact_facts=discovery,
+                               direct_fields=os.getenv("IK5_SOFTLINE_OLLAMA_DIRECT_FIELDS") == "1")
         if discovery:
             policy = LocalDiscovery(provider, os.getenv("IK5_SOFTLINE_LOCAL_REVISION", ""))
         return CatalogAgent(provider, None, None, policy)
@@ -640,6 +641,8 @@ class CatalogAgent:
                         continue
                 if turn.status != "completed":
                     trace["model_status"] = "incomplete"
+                    if turn.reason in {"max_output_tokens", "missing_native_call", "content_filter"}:
+                        trace["model_finish_reason"] = turn.reason
                     break
                 if check_active is not None:
                     check_active()

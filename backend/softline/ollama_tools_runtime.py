@@ -39,6 +39,10 @@ def _response_json(response):
 
 
 def installed_gguf(client, model, pinned, *, capabilities):
+    return _installed_model(client, model, pinned, capabilities)[0]
+
+
+def _installed_model(client, model, pinned, capabilities):
     tags = _response_json(client.get("/api/tags")).get("models")
     row = next((r for r in tags if isinstance(r, dict) and r.get("name") == model), None) if isinstance(tags, list) else None
     if (not row or not isinstance(row.get("digest"), str) or not _DIGEST.fullmatch(row["digest"])
@@ -51,7 +55,7 @@ def installed_gguf(client, model, pinned, *, capabilities):
     if (info.get("remote_host") or info.get("remote_model") or not isinstance(details, dict)
             or details.get("format") != "gguf" or not capabilities.issubset(info.get("capabilities") or [])):
         raise ResponsesError("local_tools_unavailable" if "tools" in capabilities else "local_model_unavailable")
-    return row["digest"]
+    return row["digest"], info
 
 
 def _compact_schema(value):
@@ -88,7 +92,8 @@ class OllamaTools:
     effort = None
 
     def __init__(self, model, *, port=11434, expected_digest=None, max_output_tokens=256, timeout=120,
-                 transport: httpx.BaseTransport | None = None, retry_missing_native=False, guide_exact_facts=False):
+                 transport: httpx.BaseTransport | None = None, retry_missing_native=False, guide_exact_facts=False,
+                 direct_fields=False):
         if (not isinstance(model, str) or not _NAME.fullmatch(model) or "cloud" in model.casefold()
                 or model.startswith(("/", ".")) or "//" in model or ".." in model):
             raise ValueError("invalid_local_model")
@@ -102,6 +107,7 @@ class OllamaTools:
         self.model = model
         self.retry_missing_native = retry_missing_native
         self.guide_exact_facts = guide_exact_facts
+        self.direct_fields = direct_fields
         self.max_output_tokens = max_output_tokens
         self.expected_digest = expected_digest
         self.active_digest = None
@@ -116,6 +122,7 @@ class OllamaTools:
         declarations = []
         repeat_native = instructions.endswith(NATIVE_RETRY_GUIDANCE)
         require_native = False
+        guided_field = False
         for spec in tools:
             if spec.get("type") != "function" or spec.get("strict") is not True or spec.get("name") == _FINAL:
                 raise ValueError("invalid_function_tool")
@@ -140,6 +147,7 @@ class OllamaTools:
                 name, constraints, guidance = stage
                 selected = [tool for tool in declarations if tool["function"]["name"] == name]
                 if selected:
+                    guided_field = True
                     declarations = selected
                     for prop, values in constraints.items():
                         declarations[0]["function"]["parameters"]["properties"][prop]["enum"] = values
@@ -154,11 +162,14 @@ class OllamaTools:
                 "options": {"temperature": 0, "seed": 17, "num_ctx": 4096, "num_predict": self.max_output_tokens}}
         if text_format is not None and not declarations:
             body["format"] = text_format["schema"]
+        if self.direct_fields and guided_field:
+            body["think"] = False
         return _RequiredNativeRequest(body) if require_native else body
 
     def _installed(self, client):
-        self.active_digest = installed_gguf(client, self.model, self.expected_digest or self.active_digest,
-                                             capabilities={"completion", "tools"})
+        self.active_digest, info = _installed_model(client, self.model, self.expected_digest or self.active_digest,
+                                                     {"completion", "tools"})
+        return info
 
     def step(self, body):
         if body.get("model") != self.model:
@@ -168,8 +179,13 @@ class OllamaTools:
         try:
             with httpx.Client(base_url=self._base, transport=self._transport, timeout=self.timeout,
                               trust_env=False, follow_redirects=False) as client:
-                self._installed(client)
-                result = _response_json(client.post("/api/chat", json=body))
+                info = self._installed(client)
+                wire = body
+                if body.get("think") is False:
+                    supported = (info.get("thinking") or {}).get("values") or []
+                    if not any(value is False for value in supported):
+                        wire = {k: v for k, v in body.items() if k != "think"}
+                result = _response_json(client.post("/api/chat", json=wire))
         except httpx.TimeoutException:
             raise ResponsesError("timeout") from None
         except httpx.RequestError:
