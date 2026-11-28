@@ -1,0 +1,158 @@
+.sl-page.sl-manager-workspace {
+  --manager-ink: #20232b;
+  --manager-muted: #595d68;
+  --manager-border: #d9dbe1;
+  --manager-red: #bd253a;
+  box-sizing: border-box;
+  display: block;
+  width: min(1240px, 100%);
+  min-width: 0;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 36px clamp(16px, 3.5vw, 48px) 64px;
+  color: var(--manager-ink);
+  font: 16px/1.5 "Segoe UI", Arial, sans-serif;
+  background: #f8f8fa;
+  overflow-wrap: anywhere;
+}
+.sl-manager-workspace *, .sl-manager-workspace *::before, .sl-manager-workspace *::after { box-sizing: border-box; }
+.sl-manager-workspace .manager-top,
+.sl-manager-workspace .manager-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.sl-manager-workspace .manager-top {
+  padding-bottom: 22px;
+  margin-bottom: 24px;
+  border-bottom: 2px solid var(--manager-ink);
+}
+.sl-manager-workspace .manager-context {
+  margin: 0 0 4px;
+  color: var(--manager-red);
+  font-weight: 650;
+  font-size: .9rem;
+}
+.sl-manager-workspace h1 {
+  margin: 0;
+  color: var(--manager-ink);
+  font: 650 clamp(1.8rem, 4vw, 2.9rem)/1.12 "Segoe UI", Arial, sans-serif;
+  letter-spacing: -.035em;
+}
+.sl-manager-workspace h2 {
+  margin: 0 0 16px;
+  font: 650 clamp(1.15rem, 2vw, 1.5rem)/1.3 "Segoe UI", Arial, sans-serif;
+  color: var(--manager-ink);
+}
+.sl-manager-workspace .manager-layout {
+  display: grid;
+  grid-template-columns: clamp(172px,19vw,225px) minmax(0,1fr);
+  align-items: start;
+  gap: clamp(16px,2.4vw,32px);
+}
+.sl-manager-workspace .manager-nav {
+  display: grid;
+  order: 0;
+  position: sticky;
+  top: 16px;
+  gap: 5px;
+}
+.sl-manager-workspace .manager-nav a {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-weight: 600;
+  color: var(--manager-ink);
+  text-decoration: none;
+}
+.sl-manager-workspace .manager-nav a:hover { background: #eaeaf0; }
+.sl-manager-workspace .manager-nav a[aria-current] { color: #9b1730; background: #fbecef; border-color: #e9b7bf; }
+.sl-manager-workspace .manager-content { display: grid; order: 1; min-width: 0; gap: 16px; }
+.sl-manager-workspace .manager-content > * { min-width: 0; scroll-margin-top: 16px; }
+.sl-manager-workspace .panel.pad,
+.sl-manager-workspace .manager-login {
+  display: block;
+  min-width: 0;
+  margin: 0;
+  padding: clamp(16px,2.4vw,28px);
+  border: 1px solid var(--manager-border);
+  border-radius: 12px;
+  background: white;
+  color: var(--manager-ink);
+  box-shadow: 0 2px 6px rgb(28 35 49 / 4%);
+}
+.sl-manager-workspace .panel.manager-inbox { border-top: 3px solid var(--manager-red); }
+.sl-manager-workspace .manager-section-heading { margin-bottom: 14px; }
+.sl-manager-workspace .manager-section-heading h2 { margin: 0; }
+.sl-manager-workspace .manager-empty { color: var(--manager-muted); margin: 0; padding: 12px 0 4px; }
+.sl-manager-workspace .manager-inbox-list { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
+.sl-manager-workspace .manager-inbox-list > li {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #e2e2e8;
+  border-radius: 9px;
+  background: #fbfbfc;
+}
+.sl-manager-workspace time { display: block; color: var(--manager-muted); font-size: .83rem; }
+.sl-manager-workspace button, .sl-manager-workspace input, .sl-manager-workspace textarea, .sl-manager-workspace select {
+  max-width: 100%;
+  min-width: 0;
+  font: inherit;
+}
+.sl-manager-workspace button {
+  min-height: 40px;
+  padding: 7px 12px;
+  border: 1px solid var(--manager-red);
+  border-radius: 7px;
+  background: var(--manager-red);
+  color: white;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sl-manager-workspace button.secondary {
+  color: var(--manager-ink);
+  background: white;
+  border-color: #b9bcc5;
+}
+.sl-manager-workspace button:not(:disabled):hover { filter: brightness(.95); }
+.sl-manager-workspace button:disabled { opacity: .55; cursor: not-allowed; }
+.sl-manager-workspace .manager-inbox-open.secondary {
+  display: block;
+  width: 100%;
+  padding: 6px 0;
+  margin: 2px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--manager-ink);
+  text-align: left;
+  font-weight: 650;
+}
+.sl-manager-workspace .manager-inbox-open::after { content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 0 3px 10px; border: solid var(--manager-red); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.sl-manager-workspace .manager-inbox-open[aria-expanded="true"]::after { transform: rotate(225deg); }
+.sl-manager-workspace :is(a,button,summary,input,textarea,select,[tabindex]):focus-visible {
+  outline: 3px solid #9e263b;
+  outline-offset: 3px;
+}
+.sl-manager-workspace summary { cursor: pointer; font-weight: 600; padding-block: 8px; }
+.sl-manager-workspace textarea, .sl-manager-workspace input[type="password"] { width: 100%; padding: 9px; }
+.sl-manager-workspace :is(pre, table) { display: block; max-width: 100%; overflow: auto; }
+.sl-manager-workspace [role="alert"] { color: #98152c; }
+.sl-manager-workspace .manager-login { max-width: 450px; }
+.sl-manager-workspace .manager-login form { display: grid; gap: 14px; }
+.sl-manager-workspace .manager-login label { display: grid; gap: 6px; }
+.sl-manager-workspace .manager-login button { justify-self: start; min-width: 110px; }
+
+@media (max-width: 760px) {
+  .sl-page.sl-manager-workspace { padding: 22px 14px 44px; }
+  .sl-manager-workspace .manager-top { display: grid; grid-template-columns: minmax(0,1fr) auto; margin-bottom: 14px; padding-bottom: 16px; }
+  .sl-manager-workspace .manager-layout { grid-template-columns: minmax(0,1fr); gap: 14px; }
+  .sl-manager-workspace .manager-nav { position: static; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+  .sl-manager-workspace .manager-nav a { padding: 8px 10px; border-color: var(--manager-border); background: white; }
+  .sl-manager-workspace .manager-section-heading { gap: 8px; }
+  .sl-manager-workspace .manager-content > * { scroll-margin-top: 8px; }
+}

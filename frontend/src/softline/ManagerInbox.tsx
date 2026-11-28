@@ -75,16 +75,17 @@ export function ManagerInbox({ version, renderCase, onReplied }: {
     setCursors(next);
   }
 
-  return <section className="panel pad" aria-label="Ждут ответа менеджера">
-    <h2>Ждут ответа менеджера</h2>
-    <button type="button" className="secondary" onClick={() => setRefresh(n => n + 1)}>Обновить очередь</button>
+  return <section className="panel pad manager-inbox" aria-label="Ждут ответа менеджера">
+    <div className="manager-section-heading"><h2>Ждут ответа менеджера</h2>
+      <button type="button" className="secondary" onClick={() => setRefresh(n => n + 1)}>Обновить очередь</button>
+    </div>
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error}</p>}
     {!page && !error && <p role="status">Загружаем обращения…</p>}
-    {page?.cases.length === 0 && <p>Открытых обращений нет.</p>}
-    {!!page?.cases.length && <ol>{page.cases.map(item => <li key={item.event_id}>
+    {page?.cases.length === 0 && <p className="manager-empty">Открытых обращений нет.</p>}
+    {!!page?.cases.length && <ol className="manager-inbox-list">{page.cases.map(item => <li key={item.event_id}>
       <time dateTime={item.created_at}>{new Date(item.created_at).toLocaleString('ru-RU')}</time>{' '}
-      <button type="button" className="secondary" aria-expanded={selected === item.event_id}
+      <button type="button" className="secondary manager-inbox-open" aria-expanded={selected === item.event_id}
         onClick={() => { setNotice(''); setSelected(selected === item.event_id ? undefined : item.event_id); }}>
         {item.question || 'Открыть обращение'}
       </button>

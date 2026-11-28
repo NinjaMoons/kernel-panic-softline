@@ -778,16 +778,66 @@ export function QuoteManager() {
     }
   }
 
-  return <main className="sl-page">
-    <header className="sl-heading"><div>
-      <h1>Уточнения для менеджера</h1>
-      <p>Заявки из локальной консультации по каталогу</p>
-    </div></header>
-    <section aria-label="Очередь уточнений" className="panel pad">
+  const sections = [
+    ...(inboxEnabled ? [['inbox', 'Входящие']] : []),
+    ['quotes', 'Заявки на КП'],
+    ...(journalEnabled ? [['journal', 'Журнал'], ['repeated', 'Повторные вопросы']] : []),
+    ...(knowledgeEnabled ? [['knowledge', 'База знаний']] : []),
+    ...(journalEnabled ? [['metrics', 'Показатели']] : []),
+  ];
+  const [activeSection, setActiveSection] = useState('');
+  const sectionIds = sections.map(([id]) => id).join(',');
+  useEffect(() => {
+    if (!authenticated) return;
+    const ids = sectionIds.split(',');
+    function trackScroll() {
+      const current = ids.filter(id => {
+        const section = document.getElementById('manager-' + id);
+        return section && section.getBoundingClientRect().top <= 110;
+      });
+      setActiveSection(current.length ? current[current.length - 1] : ids[0]);
+    }
+    trackScroll();
+    window.addEventListener('scroll', trackScroll, { passive: true });
+    return () => window.removeEventListener('scroll', trackScroll);
+  }, [authenticated, sectionIds]);
+
+  return <main className="sl-page sl-manager-workspace">
+    <header className="manager-top">
+      <div><p className="manager-context">Кабинет менеджера</p><h1>Уточнения для менеджера</h1></div>
+      {authenticated && <button type="button" className="secondary manager-exit" onClick={() => void logout()}>Выйти</button>}
+    </header>
+    {!authenticated ? <section className="manager-login" aria-label="Очередь уточнений">
+      <h2>Вход в кабинет</h2>
       {error && <p role="alert">{error}</p>}
-      {authenticated ? <>
-        <button type="button" className="secondary" onClick={() => void refresh()}>Обновить очередь</button>
-        <button type="button" className="secondary" onClick={() => void logout()}>Выйти</button>
+      <form onSubmit={login}>
+        <label>Пароль менеджера <input autoComplete="current-password" type="password"
+          required value={password} onChange={event => setPassword(event.target.value)} /></label>
+        <button type="submit" disabled={busy}>Войти</button>
+      </form>
+    </section> : <div className="manager-layout">
+      <nav className="manager-nav" aria-label="Разделы кабинета">
+        {sections.map(([id, name]) => <a key={id} href={'#manager-' + id}
+          aria-current={(activeSection || sections[0][0]) === id ? 'location' : undefined}
+          onClick={event => {
+            const target = document.getElementById('manager-' + id);
+            if (target) {
+              event.preventDefault();
+              target.scrollIntoView({ block: 'start' });
+              target.focus({ preventScroll: true });
+              setActiveSection(id);
+            }
+          }}>{name}</a>)}
+      </nav>
+      <div className="manager-content">
+        {inboxEnabled && <div id="manager-inbox" tabIndex={-1}><ManagerInbox version={gapsVersion}
+          onReplied={() => setGapsVersion(v => v + 1)}
+          renderCase={(id, done) => <ClientReply key={id} eventId={id} showGoal onReplied={done} />} /></div>}
+        <section id="manager-quotes" tabIndex={-1} aria-label="Очередь уточнений" className="panel pad">
+          <div className="manager-section-heading"><h2>Заявки на КП</h2>
+            <button type="button" className="secondary" onClick={() => void refresh()}>Обновить очередь</button>
+          </div>
+          {error && <p role="alert">{error}</p>}
         {queue.length === 0 && <p>Заявок пока нет.</p>}
         {queue.map(item => <details key={item.id} data-quote-request-id={item.id}>
           <summary>{item.lines[0]?.name} · требуется уточнение</summary>
@@ -797,19 +847,8 @@ export function QuoteManager() {
           {!!item.history.length && <ul aria-label="История запроса">{item.history.map((entry, i) =>
             <li key={i}>{entry}</li>)}</ul>}
         </details>)}
-      </> : <form onSubmit={login}>
-        <label>Пароль менеджера <input autoComplete="current-password" type="password"
-          required value={password} onChange={event => setPassword(event.target.value)} /></label>
-        <button type="submit" disabled={busy}>Войти</button>
-      </form>}
-    </section>
-    {authenticated && inboxEnabled && <ManagerInbox version={gapsVersion}
-      onReplied={() => setGapsVersion(v => v + 1)}
-      renderCase={(id, done) => <ClientReply key={id} eventId={id} showGoal onReplied={done} />} />}
-    {authenticated && journalEnabled && <RepeatedCatalogGaps refreshVersion={gapsVersion}
-      renderCase={(id, onSaved) => <ClientReply key={id} eventId={id} showGoal
-        onReplied={() => { onSaved(); setGapsVersion(v => v + 1); }} />} />}
-    {authenticated && journalEnabled && <section aria-label="Журнал консультаций" className="panel pad">
+        </section>
+        {journalEnabled && <section id="manager-journal" tabIndex={-1} aria-label="Журнал консультаций" className="panel pad">
       <h2>Журнал консультаций</h2>
       <button type="button" className="secondary" onClick={() => void refreshJournal()}>Загрузить записи</button>
       {journal?.length === 0 && <p>Записей пока нет.</p>}
@@ -823,11 +862,17 @@ export function QuoteManager() {
         {knowledgeEnabled && event.outcome === 'manager_request' && <button type="button"
           onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </>}</JournalDetails>)}
-    </section>}
-    {authenticated && journalEnabled && <PilotMetrics />}
-    {authenticated && knowledgeEnabled && <KnowledgeReview eventId={draftEvent} sourceQueueEnabled={reviewQueueEnabled} />}
+        </section>}
+        {journalEnabled && <div id="manager-repeated" tabIndex={-1}><RepeatedCatalogGaps refreshVersion={gapsVersion}
+          renderCase={(id, onSaved) => <ClientReply key={id} eventId={id} showGoal
+            onReplied={() => { onSaved(); setGapsVersion(v => v + 1); }} />} /></div>}
+        {knowledgeEnabled && <div id="manager-knowledge" tabIndex={-1}><KnowledgeReview eventId={draftEvent} sourceQueueEnabled={reviewQueueEnabled} /></div>}
+        {journalEnabled && <div id="manager-metrics" tabIndex={-1}><PilotMetrics /></div>}
+      </div>
+    </div>}
   </main>;
 }
 import { KnowledgeReview } from './KnowledgeReview';
 import { PilotMetrics } from './PilotMetrics';
 import { ManagerInbox } from './ManagerInbox';
+import './managerWorkspace.css';
