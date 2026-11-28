@@ -1,0 +1,238 @@
+.sl-dialog-history {
+  --slh-ink: #2c3036;
+  --slh-muted: #5c636b;
+  --slh-line: #d8dbe0;
+  --slh-paper: #fff;
+  --slh-wash: #f6f7f8;
+  --slh-accent: #b82037;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: .75rem clamp(.75rem, 3vw, 1.25rem) 0;
+  color: var(--slh-ink);
+  container-type: inline-size;
+}
+
+.sl-dialog-history button.sl-history-toggle,
+.sl-dialog-history button.sl-history-row,
+.sl-dialog-history button.sl-history-more,
+.sl-chat .sl-dialog-history button.sl-history-toggle,
+.sl-chat .sl-dialog-history button.sl-history-row,
+.sl-chat .sl-dialog-history button.sl-history-more,
+.sl-chat .sl-dialog-history button.sl-history-toggle:hover:not(:disabled),
+.sl-chat .sl-dialog-history button.sl-history-row:hover:not(:disabled),
+.sl-chat .sl-dialog-history button.sl-history-more:hover:not(:disabled) {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 2.75rem;
+  margin: 0;
+  border: 1px solid var(--slh-line);
+  border-radius: 12px;
+  background: var(--slh-paper);
+  color: var(--slh-ink);
+  box-shadow: none;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.sl-dialog-history button.sl-history-toggle,
+.sl-chat .sl-dialog-history button.sl-history-toggle {
+  display: flex;
+  align-items: center;
+  gap: .7rem;
+  padding: .55rem .75rem;
+}
+
+.sl-dialog-history button.sl-history-toggle[aria-expanded="true"],
+.sl-chat .sl-dialog-history button.sl-history-toggle[aria-expanded="true"] {
+  border-color: #e4b7c0;
+  box-shadow: inset 0 -2px 0 var(--slh-accent);
+}
+
+.sl-dialog-history .sl-history-icon {
+  display: block;
+  flex: 0 0 auto;
+  width: 1.35rem;
+  height: 1.35rem;
+  color: var(--slh-accent);
+}
+
+.sl-dialog-history .sl-history-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sl-dialog-history .sl-history-chevron {
+  width: .5rem;
+  height: .5rem;
+  margin-left: auto;
+  border-right: 2px solid var(--slh-ink);
+  border-bottom: 2px solid var(--slh-ink);
+  transform: translateY(-.12rem) rotate(45deg);
+  flex: 0 0 auto;
+  transition: transform .15s ease;
+}
+
+.sl-dialog-history button.sl-history-toggle[aria-expanded="true"] .sl-history-chevron {
+  transform: translateY(.12rem) rotate(225deg);
+}
+
+.sl-dialog-history .sl-history-panel {
+  display: grid;
+  gap: .4rem;
+  min-width: 0;
+  margin-top: .45rem;
+  padding: .4rem;
+  border: 1px solid var(--slh-line);
+  border-radius: 12px;
+  background: var(--slh-paper);
+}
+
+.sl-dialog-history .sl-history-status {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  margin: 0;
+  padding: .55rem .7rem;
+  color: var(--slh-ink);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.sl-dialog-history .sl-history-status[role="alert"] {
+  color: var(--slh-accent);
+  border: 1px solid #f0c9d0;
+  border-radius: 10px;
+  background: var(--slh-paper);
+}
+
+.sl-dialog-history .sl-history-list {
+  display: grid;
+  gap: .3rem;
+  max-height: min(24rem, 70vh);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+  overscroll-behavior: contain;
+}
+
+.sl-dialog-history .sl-history-list > li {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.sl-dialog-history button.sl-history-row,
+.sl-chat .sl-dialog-history button.sl-history-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  align-content: center;
+  gap: .15rem;
+  padding: .55rem .7rem .55rem .8rem;
+}
+
+.sl-dialog-history .sl-history-title {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--slh-ink);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.sl-dialog-history .sl-history-time {
+  display: block;
+  max-width: 100%;
+  color: var(--slh-muted);
+  font-size: .8rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.sl-dialog-history button.sl-history-row[aria-current="true"],
+.sl-chat .sl-dialog-history button.sl-history-row[aria-current="true"],
+.sl-chat .sl-dialog-history button.sl-history-row[aria-current="true"]:hover,
+.sl-chat .sl-dialog-history button.sl-history-row[aria-current="true"]:disabled {
+  border-color: #e7c5cc;
+  background: var(--slh-paper);
+  color: var(--slh-ink);
+  box-shadow: inset 3px 0 0 var(--slh-accent);
+  opacity: 1;
+  cursor: default;
+}
+
+.sl-dialog-history button.sl-history-row:disabled,
+.sl-dialog-history button.sl-history-more:disabled,
+.sl-chat .sl-dialog-history button.sl-history-row:disabled,
+.sl-chat .sl-dialog-history button.sl-history-more:disabled {
+  opacity: .48;
+  cursor: default;
+}
+
+.sl-dialog-history button.sl-history-more,
+.sl-chat .sl-dialog-history button.sl-history-more {
+  padding: .55rem .75rem;
+  color: var(--slh-accent);
+  border-color: #e4b7c0;
+  font-weight: 650;
+}
+
+@media (hover: hover) {
+  .sl-dialog-history button.sl-history-toggle:hover:not(:disabled),
+  .sl-dialog-history button.sl-history-row:hover:not(:disabled):not([aria-current="true"]),
+  .sl-dialog-history button.sl-history-more:hover:not(:disabled),
+  .sl-chat .sl-dialog-history button.sl-history-toggle:hover:not(:disabled),
+  .sl-chat .sl-dialog-history button.sl-history-row:hover:not(:disabled):not([aria-current="true"]),
+  .sl-chat .sl-dialog-history button.sl-history-more:hover:not(:disabled) {
+    border-color: var(--slh-accent);
+    background: var(--slh-wash);
+    color: var(--slh-ink);
+  }
+
+  .sl-chat .sl-dialog-history button.sl-history-more:hover:not(:disabled) {
+    color: var(--slh-accent);
+  }
+}
+
+.sl-dialog-history button.sl-history-toggle:focus-visible,
+.sl-dialog-history button.sl-history-row:focus-visible,
+.sl-dialog-history button.sl-history-more:focus-visible,
+.sl-chat .sl-dialog-history button.sl-history-toggle:focus-visible,
+.sl-chat .sl-dialog-history button.sl-history-row:focus-visible,
+.sl-chat .sl-dialog-history button.sl-history-more:focus-visible {
+  outline: 2px solid var(--slh-accent);
+  outline-offset: 3px;
+}
+
+.sl-dialog-history button.sl-history-toggle:active:not(:disabled),
+.sl-dialog-history button.sl-history-row:active:not(:disabled):not([aria-current="true"]),
+.sl-dialog-history button.sl-history-more:active:not(:disabled) {
+  background: var(--slh-wash);
+}
+
+@container (max-width: 390px) {
+  .sl-dialog-history {
+    padding-right: .7rem;
+    padding-left: .7rem;
+  }
+
+  .sl-dialog-history button.sl-history-toggle,
+  .sl-dialog-history button.sl-history-row,
+  .sl-dialog-history button.sl-history-more {
+    min-height: 3rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sl-dialog-history .sl-history-chevron { transition: none; }
+}
