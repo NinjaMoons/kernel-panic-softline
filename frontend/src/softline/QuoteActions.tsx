@@ -679,9 +679,13 @@ export function QuoteManager() {
     sources: Array<{ offer_id: string | null; revision: string | null }>;
   }> | null>(null);
 
+  const queueSerial = useRef(0);
   async function refresh() {
+    const serial = ++queueSerial.current;
     try {
-      setQueue(await api<RequestRecord[]>(prefix + '/manager/queue'));
+      const items = await api<RequestRecord[]>(prefix + '/manager/queue');
+      if (serial !== queueSerial.current) return;
+      setQueue(items);
       setAuthenticated(true);
       const health = await api<{ features?: {
         journal?: boolean; knowledge?: boolean; manager_inbox?: boolean; review_source_queue?: boolean
@@ -706,6 +710,9 @@ export function QuoteManager() {
   }, []);
 
   async function logout() {
+    ++queueSerial.current;
+    setActiveSection('');
+    setQueue([]);
     sealReplyDrafts();
     setAuthenticated(false);
     setJournal(null);
@@ -722,6 +729,7 @@ export function QuoteManager() {
   function selectDraftEvent(eventId: string) {
     selectedEvent.current = { id: eventId };
     setDraftEvent(eventId);
+    setActiveSection('knowledge');
   }
 
   async function refreshJournal() {
@@ -786,26 +794,72 @@ export function QuoteManager() {
     ...(journalEnabled ? [['metrics', 'Показатели']] : []),
   ];
   const [activeSection, setActiveSection] = useState('');
-  const sectionIds = sections.map(([id]) => id).join(',');
+  const shown = sections.some(([id]) => id === activeSection) ? activeSection : sections[0][0];
+  const knownQueue = useRef<Set<string>>();
+  const [toast, setToast] = useState<{ id: string; count: number }>();
+  const [openRequest, setOpenRequest] = useState('');
+  useEffect(() => {
+    if (!authenticated) {
+      knownQueue.current = undefined;
+      setToast(undefined);
+      setOpenRequest('');
+      return;
+    }
+    const previous = knownQueue.current;
+    knownQueue.current = new Set(queue.map(item => item.id));
+    const arrivals = previous ? queue.filter(item => !previous.has(item.id)) : [];
+    if (arrivals.length) setToast({ id: arrivals[0].id, count: arrivals.length });
+  }, [queue, authenticated]);
+
   useEffect(() => {
     if (!authenticated) return;
-    const ids = sectionIds.split(',');
-    function trackScroll() {
-      const current = ids.filter(id => {
-        const section = document.getElementById('manager-' + id);
-        return section && section.getBoundingClientRect().top <= 110;
-      });
-      setActiveSection(current.length ? current[current.length - 1] : ids[0]);
+    let cancelled = false;
+    let handle: number;
+    async function poll() {
+      const serial = queueSerial.current;
+      try {
+        const items = await api<RequestRecord[]>(prefix + '/manager/queue');
+        if (!cancelled && serial === queueSerial.current) setQueue(items);
+      } catch (problem) {
+        if (!cancelled && serial === queueSerial.current && problem instanceof ApiError && problem.status === 401) {
+          sealReplyDrafts();
+          setAuthenticated(false);
+        }
+      } finally {
+        if (!cancelled) handle = window.setTimeout(poll, 4000);
+      }
     }
-    trackScroll();
-    window.addEventListener('scroll', trackScroll, { passive: true });
-    return () => window.removeEventListener('scroll', trackScroll);
-  }, [authenticated, sectionIds]);
+    handle = window.setTimeout(poll, 4000);
+    return () => { cancelled = true; window.clearTimeout(handle); };
+  }, [authenticated]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(undefined), 6000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    if (shown !== 'quotes' || !openRequest) return;
+    const row = document.getElementById('quote-' + openRequest) as HTMLDetailsElement | null;
+    if (row) {
+      row.open = true;
+      row.querySelector('summary')?.focus();
+    }
+    setOpenRequest('');
+  }, [shown, openRequest]);
 
   return <main className="sl-page sl-manager-workspace">
     <header className="manager-top">
       <div className="manager-heading"><BrandMark className="manager-brand-mark" /><p className="manager-context">Кабинет менеджера</p><h1>Уточнения для менеджера</h1></div>
-      {authenticated && <button type="button" className="secondary manager-exit" onClick={() => void logout()}>Выйти</button>}
+      {authenticated && <div className="manager-top-actions">
+        <button type="button" className="manager-bell" aria-label={queue.length ? `Заявки на КП: ${queue.length}` : 'Заявки на КП: новых нет'}
+          onClick={() => setActiveSection('quotes')}>
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3a6 6 0 0 0-6 6v3.6L4.5 16h15L18 12.6V9a6 6 0 0 0-6-6zm-2 15a2 2 0 0 0 4 0" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          {queue.length > 0 && <span className="manager-bell-count">{queue.length}</span>}
+        </button>
+        <button type="button" className="secondary manager-exit" onClick={() => void logout()}>Выйти</button>
+      </div>}
     </header>
     {!authenticated ? <section className="manager-login" aria-label="Очередь уточнений">
       <h2>Вход в кабинет</h2>
@@ -818,28 +872,20 @@ export function QuoteManager() {
     </section> : <div className="manager-layout">
       <nav className="manager-nav" aria-label="Разделы кабинета">
         {sections.map(([id, name]) => <a key={id} href={'#manager-' + id}
-          aria-current={(activeSection || sections[0][0]) === id ? 'location' : undefined}
-          onClick={event => {
-            const target = document.getElementById('manager-' + id);
-            if (target) {
-              event.preventDefault();
-              target.scrollIntoView({ block: 'start' });
-              target.focus({ preventScroll: true });
-              setActiveSection(id);
-            }
-          }}>{name}</a>)}
+          aria-current={shown === id ? 'location' : undefined}
+          onClick={event => { event.preventDefault(); setActiveSection(id); }}>{name}</a>)}
       </nav>
       <div className="manager-content">
-        {inboxEnabled && <div id="manager-inbox" tabIndex={-1}><ManagerInbox version={gapsVersion}
+        {inboxEnabled && <div id="manager-inbox" hidden={shown !== 'inbox'} tabIndex={-1}><ManagerInbox version={gapsVersion}
           onReplied={() => setGapsVersion(v => v + 1)}
           renderCase={(id, done) => <ClientReply key={id} eventId={id} showGoal onReplied={done} />} /></div>}
-        <section id="manager-quotes" tabIndex={-1} aria-label="Очередь уточнений" className="panel pad">
+        <section id="manager-quotes" hidden={shown !== 'quotes'} tabIndex={-1} aria-label="Очередь уточнений" className="panel pad">
           <div className="manager-section-heading"><h2>Заявки на КП</h2>
             <button type="button" className="secondary" onClick={() => void refresh()}>Обновить очередь</button>
           </div>
           {error && <p role="alert">{error}</p>}
         {queue.length === 0 && <p>Заявок пока нет.</p>}
-        {queue.map(item => <details key={item.id} data-quote-request-id={item.id}>
+        {queue.map(item => <details key={item.id} id={'quote-' + item.id} data-quote-request-id={item.id}>
           <summary>{item.lines[0]?.name} · требуется уточнение</summary>
           <QuoteDetails snapshot={item} />
           <button type="button" onClick={() => void closeQuote(item.id)}>Подтвердить одним нажатием</button>
@@ -848,7 +894,7 @@ export function QuoteManager() {
             <li key={i}>{entry}</li>)}</ul>}
         </details>)}
         </section>
-        {journalEnabled && <section id="manager-journal" tabIndex={-1} aria-label="Журнал консультаций" className="panel pad">
+        {journalEnabled && <section id="manager-journal" hidden={shown !== 'journal'} tabIndex={-1} aria-label="Журнал консультаций" className="panel pad">
       <h2>Журнал консультаций</h2>
       <button type="button" className="secondary" onClick={() => void refreshJournal()}>Загрузить записи</button>
       {journal?.length === 0 && <p>Записей пока нет.</p>}
@@ -863,12 +909,18 @@ export function QuoteManager() {
           onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </>}</JournalDetails>)}
         </section>}
-        {journalEnabled && <div id="manager-repeated" tabIndex={-1}><RepeatedCatalogGaps refreshVersion={gapsVersion}
+        {journalEnabled && <div id="manager-repeated" hidden={shown !== 'repeated'} tabIndex={-1}><RepeatedCatalogGaps refreshVersion={gapsVersion}
           renderCase={(id, onSaved) => <ClientReply key={id} eventId={id} showGoal
             onReplied={() => { onSaved(); setGapsVersion(v => v + 1); }} />} /></div>}
-        {knowledgeEnabled && <div id="manager-knowledge" tabIndex={-1}><KnowledgeReview eventId={draftEvent} sourceQueueEnabled={reviewQueueEnabled} /></div>}
-        {journalEnabled && <div id="manager-metrics" tabIndex={-1}><PilotMetrics /></div>}
+        {knowledgeEnabled && <div id="manager-knowledge" hidden={shown !== 'knowledge'} tabIndex={-1}><KnowledgeReview eventId={draftEvent} sourceQueueEnabled={reviewQueueEnabled} /></div>}
+        {journalEnabled && <div id="manager-metrics" hidden={shown !== 'metrics'} tabIndex={-1}><PilotMetrics /></div>}
       </div>
+    </div>}
+    {toast && <div className="manager-toast" role="status">
+      <button type="button" className="manager-toast-close" aria-label="Закрыть уведомление" onClick={() => setToast(undefined)}>×</button>
+      <strong>{toast.count === 1 ? 'Новая заявка на КП' : 'Новых заявок на КП: ' + toast.count}</strong>
+      <p>Клиент ждёт коммерческое предложение. Откройте заявку и подтвердите условия.</p>
+      <div className="manager-toast-actions"><button type="button" onClick={() => { setActiveSection('quotes'); setOpenRequest(toast.id); setToast(undefined); }}>Открыть заявку</button></div>
     </div>}
   </main>;
 }
@@ -877,3 +929,4 @@ import { PilotMetrics } from './PilotMetrics';
 import { ManagerInbox } from './ManagerInbox';
 import './managerWorkspace.css';
 import { BrandMark } from './brand/BrandMark';
+import './managerTabs.css';
