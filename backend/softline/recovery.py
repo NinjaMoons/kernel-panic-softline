@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .index import Catalog, _eligible, _records, _term_options, _words
+from .name_keyboard import keyboard_spellings
 
 
 _SKU_MARKER = re.compile(r"\b(?:sku|артикул\w*|part[- ]number|код\s+(?:товара|продукта))\b", re.IGNORECASE)
@@ -23,6 +24,7 @@ _EDITION_ALIASES = {"стандарт": "standard"}
 class RecoveredOffers:
     query: str
     offers: list[dict]
+    requires_name_confirmation: bool = False
 
 
 def _one_edit(word: str, candidate: str) -> bool:
@@ -122,18 +124,21 @@ def recover_offers(catalog: Catalog, text: str, *, limit: int = 8, category_id: 
         db.execute("CREATE VIRTUAL TABLE temp.recovery_vocab USING fts5vocab(main, offer_search, col)")
         missing = [i for i, term in enumerate(terms)
                    if not any(_in_columns(db, form, _NAME_COLUMNS) for form in _term_options(term))]
-        if len(missing) != 1:
-            return None
-        unknown = missing[0]
-        if not terms[unknown].isalpha() or len(terms[unknown]) < 5:
-            return None
-        field = "vendor" if len(terms) == 1 else "title"
-        originals = {form for index, term in enumerate(terms) if index != unknown for form in _term_options(term)}
+        # A keyboard substitution is deterministic, but the spelling must occur
+        # as the start of a real catalog title, including for a one-word query.
+        keyboard = set(keyboard_spellings(text, terms, missing))
+        suggestions = {("title", spelling) for spelling in keyboard}
+        if len(missing) == 1:
+            unknown = missing[0]
+            field = "vendor" if len(terms) == 1 else "title"
+            originals = {form for i, term in enumerate(terms) if i != unknown for form in _term_options(term)}
+            if terms[unknown].isalpha() and len(terms[unknown]) >= 5:
+                suggestions.update(
+                    (field, (*terms[:unknown], correction, *terms[unknown + 1:]))
+                    for correction in _corrections(db, terms[unknown], columns) if correction not in originals
+                )
         confirmed = None
-        for correction in _corrections(db, terms[unknown], columns):
-            if correction in originals:
-                continue
-            fixed = [*terms[:unknown], correction, *terms[unknown + 1:]]
+        for field, fixed in sorted(suggestions):
             query = " ".join(fixed)
             rows = db.execute(
                 "SELECT o.payload FROM offer_search JOIN offers o ON o.rowid = offer_search.rowid "
@@ -142,11 +147,12 @@ def recover_offers(catalog: Catalog, text: str, *, limit: int = 8, category_id: 
                 (f'{field}: "{query}"', *category_args, candidate_limit),
             )
             candidates = _records(rows, source["revision"])
-            if len(fixed) > 1:
-                candidates = [row for row in candidates if title_has_name(row, fixed)]
+            if field == "title":
+                candidates = [row for row in candidates if title_has_name(row, list(fixed))]
             if not candidates:
                 continue
-            if confirmed:
+            if confirmed and confirmed.query != query:
                 return None
-            confirmed = RecoveredOffers(query, _eligible(candidates, limit, diversify, accepts))
+            if not confirmed or not confirmed.offers:
+                confirmed = RecoveredOffers(query, _eligible(candidates, limit, diversify, accepts), fixed in keyboard)
     return confirmed if confirmed and confirmed.offers else None

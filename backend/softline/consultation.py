@@ -24,6 +24,7 @@ from .mail_scope import MAIL_SERVER
 from .office_family import office_family_detail, office_family_question, office_home_edition, office_home_windows_request
 from .purpose import desktop_guest_detail, desktop_guest_question, discover_purpose, purpose_conflict
 from .recovery import title_has_name
+from .name_keyboard import confirmable_search
 from .references import PLATFORM, SKU_CORRECTION, SKU_REFERENCE
 from .scientific import (
     SCIENTIFIC_PRODUCT_NAME, SCIENTIFIC_SOURCES, confirms_license_duration,
@@ -2047,6 +2048,14 @@ def _explicit_fact_reference(catalog, message):
     return None
 
 
+def keyboard_confirmation(state, *, message=None, typed=None):
+    canonical = state["query"]
+    return confirmable_search(
+        state["requirements"] if message is None else message, typed or canonical, canonical,
+        (COUNT, license_devices.DEVICE_COUNT, BUDGET, PLATFORM_REQUIREMENT, *LICENSE_REQUESTS.values()),
+    )
+
+
 def consult(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
@@ -2056,6 +2065,20 @@ def consult(
     current = _state(state)
     pending = current.get("deferred_goals", {})
     text = _clean(_short(message, 2400))
+    confirmed_name = None
+    if current["clarification"] == "keyboard_name":
+        # A button sends the visibly corrected full request as a new message. Never
+        # silently execute old filters or a commercial action from client-supplied state.
+        confirmation = keyboard_confirmation(current)
+        if (confirmation and (text in {"да", "подтверждаю"} or (text == current["query"] and confirmation[1]))
+                and text != _clean(confirmation[0]) and catalog.search(
+                    current["query"], limit=1, accepts=lambda row: title_has_name(row, current["query"].split())
+                )):
+            return _result(f"Для поиска с прежними условиями отправьте «{confirmation[0]}».", current, "A", "clarify")
+        if confirmation and text in {_clean(confirmation[0]), current["query"]}:
+            confirmed_name = current["query"]
+        current = _state(None)
+        pending = {}
     awaiting = current["clarification"] == "goal_priority" and len(pending) == 2
     if not selected_offer_id and not product_hint and not discovery_hint and not requires_exact_item(text):
         if pair := discovery_goals.pair(text):
@@ -2082,7 +2105,7 @@ def consult(
             if re.match(r"^(?:оба|обе|вместе|одновременно)\b", text):
                 return _goal_priority(current, pending)
     result = _consult_single(catalog, message, current, selected_offer_id=selected_offer_id,
-                             product_hint=product_hint, discovery_hint=discovery_hint)
+                             product_hint=product_hint, discovery_hint=discovery_hint, confirmed_name=confirmed_name)
     if ((result["path"], result["status"]) == ("A", "clarify") and not result["offers"]
             and not (selected_offer_id or product_hint or discovery_hint)
             and (explicit := _explicit_fact_reference(catalog, message))):
@@ -2102,7 +2125,7 @@ def consult(
 def _consult_single(
     catalog: SearchCatalog, message: str, state: Mapping[str, Any] | None = None,
     *, selected_offer_id: str | None = None, product_hint: str | None = None,
-    discovery_hint: str | None = None,
+    discovery_hint: str | None = None, confirmed_name: str | None = None,
 ) -> dict[str, Any]:
     """Answer one user turn using server-resolved offer IDs and published catalog fields."""
     current = _state(state)
@@ -2506,12 +2529,16 @@ def _consult_single(
             return _result("Уточните одно нужное название и редакцию.", _state(None), "A", "unknown")
         if len(names) == 1:
             name = names[0]
-        if name and (strict_name or name != query):
+        if confirmed_name:
+            name = confirmed_name
+        if name and (strict_name or confirmed_name or name != query):
             anchored_rows = catalog.search(name, limit=32 if requested_license or exclude_cal or term.duration else MAX_CANDIDATES,
                                            accepts=lambda row: _exact_catalog_title(row, name) if strict_name else title_has_name(row, name.split()))
             if anchored_rows:
                 query = name
                 remembered_query = query + " без cal" if exclude_cal else query
+            elif confirmed_name:
+                return _result("Каталог больше не подтверждает это название. Уточните артикул.", _state(None), "A", "unknown")
     if not strict_item and not anchored_rows and not rejected_name:
         if (
             file_history.requested(text) or file_history.separate_goals(text)
@@ -2568,10 +2595,12 @@ def _consult_single(
         rows = [row for row in focused if _matches_title(row, query)
                 and license_lifecycle(row).kind == requested_license] or rows
     corrected = None
+    keyboard_correction = False
     recovery_query = name or query
     if not rows and recovery_query and not strict_item and hasattr(catalog, "recover"):
         if recovery := catalog.recover(recovery_query, limit=lookup_limit, explicit_sku=bool(SKU_REFERENCE.search(text))):
             corrected = recovery.query
+            keyboard_correction = recovery.requires_name_confirmation
             query = corrected
             rows = recovery.offers
     if not rows:
@@ -2615,6 +2644,8 @@ def _consult_single(
                 and (not license_devices.requires_device_evidence(row) or _fits_user_count(row, int(count[1])))]
     if devices:
         rows = [row for row in rows if license_devices.supports_devices(row, devices, private_buyer=private_device_buyer)]
+    if confirmed_name:
+        rows = [row for row in rows if title_has_name(row, confirmed_name.split())]
     if required_platforms and not compatibility_question:
         compatible = any if "или" in text else all
         rows = [row for row in rows if compatible(_supports_platform(row, os) for os in required_platforms)]
@@ -2680,6 +2711,15 @@ def _consult_single(
                       "candidate_ids": [row["offer_id"] for row in rows]})
     if corrected:
         current["candidate_ids"] = []
+        if keyboard_correction:
+            current["query"] = corrected
+            confirmation = keyboard_confirmation(current, message=message, typed=recovery_query)
+            if confirmation:
+                current.update(clarification="keyboard_name", requirements=confirmation[0])
+                return _result(f"Похоже, вы имели в виду «{corrected}». Подтвердите запрос «{confirmation[0]}».",
+                               current, "A", "clarify", rows)
+            return _result(f"Похоже, вы имели в виду «{corrected}». Введите это название вместе с нужными условиями.",
+                           current, "A", "clarify", rows)
         return _result(
             f"Возможно, вы имели в виду «{corrected}». Подтвердите название и нужные параметры.",
             current, "A", "clarify", rows,

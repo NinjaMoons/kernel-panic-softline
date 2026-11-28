@@ -282,7 +282,7 @@ class EvidenceTools:
                 rows = self.catalog.search(query, limit=5, accepts=allowed)
                 if not rows:
                     recovered = self.catalog.recover(query, limit=5, accepts=allowed)
-                    rows = recovered.offers if recovered else []
+                    rows = recovered.offers if recovered and not recovered.requires_name_confirmation else []
                 if self.catalog.manifest()["revision"] != self.revision:
                     return {"status": "search_failed", "items": []}
             items = []

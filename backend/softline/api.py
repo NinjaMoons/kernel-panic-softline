@@ -21,7 +21,7 @@ from .accounting_family import accounting_request
 from .agent_evidence import assess_rules_selection, cite_rules_fact, exact_sku_license_fallback
 from .catalog_agent import CatalogAgent, catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
-from .consultation import _state, consult
+from .consultation import _state, consult, keyboard_confirmation
 from .decision import apply_decision
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
@@ -60,7 +60,7 @@ def _continuation_state(raw):
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
         "mail_license", "mail_tier", "photo_scope", "science_duration", "scope", "software_scope", "cal_scope", "purchase_term", "price_cap",
         "desktop_guest", "mail_scope", "mail_attachment", "windows_family", "windows_desktop",
-        "office_family", "pdf_scope", "accounting_family",
+        "office_family", "pdf_scope", "accounting_family", "keyboard_name",
     }:
         state["clarification"] = ""
     state.update(candidate_ids=[], selected_offer_id=None)
@@ -69,6 +69,8 @@ def _continuation_state(raw):
 
 
 def _clarification_actions(state):
+    if state["clarification"] == "keyboard_name" and (confirmation := keyboard_confirmation(state)):
+        return [{"label": "Подтвердить название", "message": confirmation[0]}]
     if pending := state.get("deferred_goals"):
         return goal_actions(pending, first=state["clarification"] == "goal_priority")
     if state["clarification"] == "mail_attachment" and (attachment := mail_attachment_reply(state["requirements"])):
