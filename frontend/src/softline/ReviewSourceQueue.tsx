@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, ApiError, errorText } from '../api';
 
 const queuePath = '/api/softline/knowledge/manager/review-queue';
@@ -18,48 +18,46 @@ const reasonText = {
   unavailable: 'Источник недоступен',
 };
 
-export function ReviewSourceQueue({ disabled, onActive, onOpen }: {
+export function ReviewSourceQueue({ disabled, open, refreshKey, onActive, onOpen }: {
   disabled: boolean;
+  open: boolean;
+  refreshKey: number;
   onActive: () => void;
   onOpen: (revision: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [records, setRecords] = useState<ReviewSource[]>();
-  const [total, setTotal] = useState(0);
+  const [result, setResult] = useState<{ key: number; records: ReviewSource[]; total: number }>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  async function load() {
-    if (busy) return;
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
     setBusy(true);
     setError('');
-    try {
-      const page = await api<{ records?: ReviewSource[]; total?: number }>(queuePath);
+    void api<{ records?: ReviewSource[]; total?: number }>(queuePath).then(page => {
+      if (!current) return;
       if (!Array.isArray(page.records) || typeof page.total !== 'number') {
         throw new ApiError(0, 'Сервер не вернул очередь проверки.');
       }
-      setRecords(page.records);
-      setTotal(page.total);
-      setOpen(true);
-      onActive();
-    } catch (problem) {
-      setRecords(undefined);
-      setError(errorText(problem));
-    } finally {
-      setBusy(false);
-    }
-  }
+      setResult({ key: refreshKey, records: page.records, total: page.total });
+    }).catch(problem => {
+      if (current) setError(errorText(problem));
+    }).finally(() => {
+      if (current) setBusy(false);
+    });
+    return () => { current = false; };
+  }, [open, refreshKey]);
 
   return <div>
-    <button type="button" className="secondary" aria-pressed={open} disabled={disabled || busy}
-      onClick={() => void load()}>
-      {busy ? 'Загружаем…' : 'Требуют проверки'}
+    <button type="button" className="secondary" aria-pressed={open} disabled={disabled || (open && busy)}
+      onClick={onActive}>
+      {open && busy ? 'Загружаем…' : 'Требуют проверки'}
     </button>
-    {error && <p role="alert">{error}</p>}
-    {open && records && <section aria-label="Требуют проверки" data-review-total={total}>
-      {total === 0 && <p>Подтверждений, требующих проверки, нет.</p>}
+    {open && error && <p role="alert">{error}</p>}
+    {open && result?.key === refreshKey && <section aria-label="Требуют проверки" data-review-total={result.total}>
+      {result.total === 0 && <p>Подтверждений, требующих проверки, нет.</p>}
       {(['changed', 'unavailable'] as const).map(status => {
-        const rows = records.filter(row => row.status === status);
+        const rows = result.records.filter(row => row.status === status);
         if (!rows.length) return null;
         return <div key={status}>
           <h3>{reasonText[status]}</h3>

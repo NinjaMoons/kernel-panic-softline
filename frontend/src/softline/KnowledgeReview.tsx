@@ -76,11 +76,15 @@ export function KnowledgeReview({ eventId, sourceQueueEnabled }: { eventId?: str
   const [notices, setNotices] = useState<Record<string, string>>({}); 
   const [attention, setAttention] = useState(false);
   const [opened, setOpened] = useState('');
+  const [queueRefresh, setQueueRefresh] = useState(0);
+  const [queueEntry, setQueueEntry] = useState<Entry>();
+  const [queueNotice, setQueueNotice] = useState('');
+  const [queueError, setQueueError] = useState('');
   const deciding = useRef(false);
   const saving = useRef(false);
   const refreshSequence = useRef(0);
   const context = review?.eventId === eventId ? review?.context : undefined;
-  const decisionsLocked = busy || entriesStale;
+  const decisionsLocked = busy || (!attention && entriesStale);
   const acceptedHere = Boolean(
     eventId && acceptedSave?.eventId === eventId && acceptedSave.answer === answer,
   );
@@ -107,6 +111,40 @@ export function KnowledgeReview({ eventId, sourceQueueEnabled }: { eventId?: str
     void refresh();
     return () => { refreshSequence.current += 1; };
   }, []);
+
+  useEffect(() => {
+    if (!opened) return;
+    let current = true;
+    setQueueEntry(undefined);
+    setQueueError('');
+    void api<Entry>(prefix + '/review-queue/' + encodeURIComponent(opened)).then(entry => {
+      if (!current) return;
+      if (entry?.revision !== opened || entry.status !== 'published' || entry.expected_active_revision !== opened) {
+        throw new ApiError(0, 'Не удалось подтвердить текущую версию карточки.');
+      }
+      setQueueEntry(entry);
+    }).catch(problem => {
+      if (current) setQueueError(errorText(problem));
+    });
+    return () => { current = false; };
+  }, [opened, queueRefresh]);
+
+  function showQueue() {
+    setAttention(true);
+    setOpened('');
+    setQueueEntry(undefined);
+    setQueueError('');
+    setQueueNotice('');
+    setQueueRefresh(value => value + 1);
+  }
+
+  function openQueueEntry(revision: string) {
+    setQueueNotice('');
+    setQueueError('');
+    setQueueEntry(undefined);
+    if (opened === revision) setQueueRefresh(value => value + 1);
+    setOpened(revision);
+  }
 
   useEffect(() => {
     setAnswer('');
@@ -186,10 +224,19 @@ export function KnowledgeReview({ eventId, sourceQueueEnabled }: { eventId?: str
       setNotices(previous => ({ ...previous, [entry.revision]: {
         publish: 'Ответ опубликован. Его можно отозвать.', reject: 'Черновик отклонён.', revoke: 'Ответ отозван.',
       }[action] }));
+      if (attention && action === 'revoke') {
+        setQueueNotice('Ответ отозван.');
+        setOpened('');
+        setQueueRefresh(value => value + 1);
+      }
       await refresh();
     } catch (problem) {
       if (problem instanceof ApiError && problem.status === 409) {
         setConflictDetail(errorText(problem));
+        if (attention) {
+          setOpened('');
+          setQueueRefresh(value => value + 1);
+        }
         await refresh();
       } else {
         // 422 и прочие ошибки: правка остаётся на экране (questions не очищается).
@@ -201,12 +248,16 @@ export function KnowledgeReview({ eventId, sourceQueueEnabled }: { eventId?: str
     }
   }
 
-  const shown = attention ? records.filter(entry => entry.revision === opened) : records;
+  const shown = attention ? (queueEntry && queueEntry.revision === opened ? [queueEntry] : []) : records;
   return <section aria-label="Проверенные ответы" className="panel pad">
     <h2>Проверенные ответы</h2>
-    {sourceQueueEnabled && <ReviewSourceQueue disabled={decisionsLocked} onActive={() => { setAttention(true); setOpened(''); }}
-      onOpen={revision => { setAttention(true); setOpened(revision); }} />}
-    {attention && <button type="button" className="secondary" onClick={() => { setAttention(false); setOpened(''); }}>Все карточки</button>}
+    {sourceQueueEnabled && <ReviewSourceQueue disabled={busy} open={attention} refreshKey={queueRefresh}
+      onActive={showQueue} onOpen={openQueueEntry} />}
+    {attention && <button type="button" className="secondary" disabled={busy}
+      onClick={() => { setAttention(false); setOpened(''); }}>Все карточки</button>}
+    {attention && queueNotice && <p role="status">{queueNotice}</p>}
+    {opened && queueError && <p role="alert">{queueError} <button type="button" className="secondary"
+      onClick={() => setQueueRefresh(value => value + 1)}>Повторить загрузку карточки</button></p>}
     {conflictDetail && <p role="alert">{conflictDetail}</p>}
     {refreshError && <p role="alert">{refreshError}</p>}
     {entriesStale && <button type="button" disabled={busy} onClick={() => void retryEntries()}>Повторить обновление</button>}
