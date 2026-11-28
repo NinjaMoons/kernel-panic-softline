@@ -804,7 +804,7 @@ export function QuoteManager() {
 
   return <main className="sl-page sl-manager-workspace">
     <header className="manager-top">
-      <div><p className="manager-context">Кабинет менеджера</p><h1>Уточнения для менеджера</h1></div>
+      <div className="manager-heading"><BrandMark className="manager-brand-mark" /><p className="manager-context">Кабинет менеджера</p><h1>Уточнения для менеджера</h1></div>
       {authenticated && <button type="button" className="secondary manager-exit" onClick={() => void logout()}>Выйти</button>}
     </header>
     {!authenticated ? <section className="manager-login" aria-label="Очередь уточнений">
@@ -876,3 +876,4 @@ import { KnowledgeReview } from './KnowledgeReview';
 import { PilotMetrics } from './PilotMetrics';
 import { ManagerInbox } from './ManagerInbox';
 import './managerWorkspace.css';
+import { BrandMark } from './brand/BrandMark';
