@@ -1018,6 +1018,7 @@ export function SoftlineChat() {
       </form>
       {showQuote && <Suspense fallback={null}>
         <QuoteActions offer={selection}
+          sessionId={journalEnabled && isSessionUuid(currentSession) ? currentSession : undefined}
           calculation={!latestTurn?.restored && !latestTurn?.manager ? latestTurn?.response.quote_calculation : undefined}
           history={turns.filter(turn => !turn.restored && !turn.manager && turn.message).map(turn => turn.message).slice(-8)}
           enabled linkEpoch={quoteLinkEpoch} onReceipt={setQuoteReceiptId} />

@@ -56,6 +56,7 @@ function lineAmountBacking(line: QuoteLine): string | null {
 }
 type QuoteSelection = {
   items: { offer_id: string; quantity: number }[];
+  session_id?: string;
   requirements?: string;
   history: string[];
 };
@@ -166,10 +167,11 @@ function quantityFieldId(offerId: string) {
   return `quote-qty-${offerId.replace(/[^A-Za-z0-9_-]/g, '-')}`;
 }
 
-export function QuoteActions({ offer, calculation, history = [], enabled = true, linkEpoch = 0, onReceipt }: {
+export function QuoteActions({ offer, calculation, history = [], sessionId, enabled = true, linkEpoch = 0, onReceipt }: {
   offer?: OfferRef | null;
   calculation?: { status?: string; lines?: { offer_id?: string; quantity?: number }[] };
   history?: string[];
+  sessionId?: string;
   enabled?: boolean;
   linkEpoch?: number;
   onReceipt?: (id: string) => void;
@@ -179,7 +181,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     && calculation.lines.length === 1 ? calculation.lines[0] : undefined;
   const calculated = selected && line?.offer_id === selected && typeof line.quantity === 'number'
     && Number.isSafeInteger(line.quantity) && line.quantity >= 1 && line.quantity <= 10000 ? line.quantity : undefined;
-  const contextKey = JSON.stringify([selected ?? null, history.slice(-8), calculated ?? null]);
+  const contextKey = JSON.stringify([sessionId ?? null, selected ?? null, history.slice(-8), calculated ?? null]);
   const requestSerial = useRef(0);
   const appliedCalculation = useRef<typeof calculation>();
   const activePreview = useRef(0);
@@ -342,6 +344,7 @@ export function QuoteActions({ offer, calculation, history = [], enabled = true,
     updateCart(items);
     const selection = {
       items: items.map(({ offer_id, quantity }) => ({ offer_id, quantity })),
+      ...(sessionId ? { session_id: sessionId } : {}),
       requirements: history.at(-1)?.slice(0, 1000),
       history: history.slice(-8).map(line => line.slice(0, 500)),
     };
