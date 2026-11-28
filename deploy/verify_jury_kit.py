@@ -5,6 +5,7 @@ relative to the attached manifest. It is not a supplier signature: the manifest
 travels in the same folder, and anyone who can edit the folder can recompute it.
 
 The check does not unpack archives, modify the kit, or use the network.
+``MANIFEST.json`` is read only up to its size limit plus one byte.
 Paths created after START_DEMO — runtime ``data/``, ``.venv``, and any other
 name absent from ``files_sha256`` — are ignored. Every declared path is read
 as a stream and must match. A required wheel (``wheels/*.whl``) or client file
@@ -126,7 +127,9 @@ def _logical_parts(name: str) -> tuple[str, ...]:
 def _read_manifest(root: Path) -> bytes:
     path = _contained_file(root, "MANIFEST.json")
     try:
-        return path.read_bytes()
+        with path.open("rb") as handle:
+            # One extra byte distinguishes a file at the limit from a larger one.
+            return handle.read(_MANIFEST_LIMIT + 1)
     except OSError as exc:
         raise ValueError("не удалось прочитать MANIFEST.json") from exc
 

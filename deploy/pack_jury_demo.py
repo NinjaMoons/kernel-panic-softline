@@ -1,4 +1,9 @@
-"""Assemble the local Windows jury demo from one Git commit and a predownloaded wheelhouse."""
+"""Assemble the local Windows jury demo from one Git commit and a predownloaded wheelhouse.
+
+A pin that already contains the verifier ships that file. Its launcher checks
+MANIFEST.json before creating a virtual environment or installing wheels, and
+stops when the kit is damaged. Older pins keep the previous launcher and file list.
+"""
 import argparse
 import hashlib
 import json
@@ -14,6 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
+VERIFIER = "deploy/verify_jury_kit.py"
 RUNTIME_FILES = {
     "requirements.txt", "deploy/softline_jury_demo.py", "tools/astra_track/demo_catalog.py",
     "backend/availability/synthetic.json", "backend/support_workflow/knowledge_synthetic.json",
@@ -55,7 +61,37 @@ Ctrl+C останавливает сервис. Повторный запуск 
 
 
 def runtime_file(name):
-    return name in RUNTIME_FILES or (name.startswith("backend/") and name.endswith(".py"))
+    return name in RUNTIME_FILES or name == VERIFIER or (name.startswith("backend/") and name.endswith(".py"))
+
+
+def archive_paths(include_verifier):
+    paths = ["backend", "frontend/src", *sorted(BUILD_FILES | RUNTIME_FILES)]
+    if include_verifier:
+        paths.append(VERIFIER)
+    return paths
+
+
+def pin_has_verifier(sha, repo=ROOT):
+    completed = subprocess.run(
+        ["git", "ls-tree", "--name-only", sha, "--", VERIFIER],
+        cwd=repo, check=True, capture_output=True, text=True,
+    )
+    return completed.stdout.strip() == VERIFIER
+
+
+def start_script(include_verifier):
+    if not include_verifier:
+        return START
+    lines = START.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.startswith("cd /d "):
+            lines.insert(index + 1, "py -3.12 -m deploy.verify_jury_kit . || exit /b 1\n")
+            return "".join(lines)
+    raise ValueError("Launcher is missing its working-directory command")
+
+
+def launcher_bytes(include_verifier):
+    return start_script(include_verifier).replace("\n", "\r\n").encode("ascii")
 
 
 def build_file(name):
@@ -85,11 +121,12 @@ def build(sha, wheelhouse, output):
     if not npm:
         raise ValueError("npm is required on the build host")
     output.parent.mkdir(parents=True, exist_ok=True)
+    include_verifier = pin_has_verifier(sha)
     with TemporaryDirectory(prefix="softline-jury-", dir=output.parent) as staging:
         stage = Path(staging)
         source = stage / "source.zip"
-        subprocess.run(["git", "archive", "--format=zip", "-o", str(source), sha, "--", "backend", "frontend/src",
-                        *sorted(BUILD_FILES | RUNTIME_FILES)], cwd=ROOT, check=True)
+        subprocess.run(["git", "archive", "--format=zip", "-o", str(source), sha, "--",
+                        *archive_paths(include_verifier)], cwd=ROOT, check=True)
         with ZipFile(source) as snapshot:
             for name in snapshot.namelist():
                 if runtime_file(name) or build_file(name):
@@ -116,7 +153,12 @@ def build(sha, wheelhouse, output):
         for f in (frontend / "dist").rglob("*"):
             if f.is_file() and f.suffix in {".html", ".css", ".js", ".svg"}:
                 members[f.relative_to(stage).as_posix()] = f
-        members["START_DEMO.cmd"] = START.replace("\n", "\r\n").encode("ascii")
+        if include_verifier:
+            verifier = stage / VERIFIER
+            if not verifier.is_file():
+                raise ValueError("Pinned source is missing deploy/verify_jury_kit.py")
+            members[VERIFIER] = verifier
+        members["START_DEMO.cmd"] = launcher_bytes(include_verifier)
         members["README.md"] = README.encode("utf-8")
         bundle = stage / "demo.zip"
         hashes = {}
