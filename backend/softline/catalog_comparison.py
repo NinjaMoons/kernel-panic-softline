@@ -1,5 +1,6 @@
 """Ground a comparison in two already selected catalog views."""
 
+import hashlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -303,6 +304,10 @@ def check_purchase_pair(catalog, choice, offer_ids, revision, positions):
     checks = assess_purchase_pair(catalog, choice, offer_ids, revision, positions)
     if checks is None:
         return None
+    return _purchase_report(choice, checks)
+
+
+def _purchase_report(choice, checks):
     if choice.criterion == "license_kind":
         label = "первичная покупка" if choice.target == "new" else "продление"
     else:
@@ -324,7 +329,8 @@ def check_purchase_pair(catalog, choice, offer_ids, revision, positions):
         lines.append(f"По этому условию подходит вариант {confirmed[0][0]}.")
     elif len(confirmed) == 2:
         lines.append("По этому условию подходят оба варианта.")
-    actions = [{"label": f"Открыть вариант {position}", "message": f"Артикул {sku}"}
+    actions = [{"label": f"Открыть вариант {position}", "message": (
+        f"Открыть вариант {position}" if choice.criterion == "license_kind" else f"Артикул {sku}")}
                for position, sku in confirmed if _SAFE_SKU.fullmatch(sku)]
     return "\n".join(lines), "answered" if documented else "unknown", sources, actions
 
@@ -351,6 +357,12 @@ def retain_compared_offers(compared: Mapping, candidate_ids: list[str]) -> dict 
     kept = {"offer_ids": list(pair), "revision": revision}
     seats = compared.get("seat_count")
     if type(seats) is not int or not 1 <= seats <= 999999:
+        pending = compared.get("pending_choice")
+        if isinstance(pending, Mapping) and pending.get("kind") in ("new", "renewal"):
+            proofs = pending.get("proofs")
+            if (isinstance(proofs, list) and 1 <= len(proofs) <= 2
+                    and all(isinstance(proof, str) and re.fullmatch(r"[0-9a-f]{64}", proof) for proof in proofs)):
+                kept["pending_choice"] = {"kind": pending["kind"], "proofs": list(proofs)}
         return kept
     kept["seat_count"] = seats
     pending = compared.get("pending_choice")
@@ -443,6 +455,36 @@ def _condition_line(item: PurchaseCheck, label: str, fallback: str) -> str:
     if item.status == "contradicted":
         return f"Условие «{label}» не выполняется, поле «{field}»."
     return f"Условие «{label}»: соответствие не подтверждено, не хватает поля «{field}»."
+
+
+def resolve_license_choice(catalog, kind, offer_ids, revision, positions, rows, *, step=None, pending=None):
+    """Only open an offered position after checking both current cards against the same condition."""
+    choice = ComparisonChoice("license_kind", kind)
+    checks = assess_purchase_pair(catalog, choice, offer_ids, revision, positions)
+    if checks is None:
+        return PairOutcome("Каталог изменился во время проверки. Обновите подборку.", "unknown", reset_catalog=True)
+    if step and step.kind == "decline":
+        return PairOutcome("Выбор отменён. Карточка не открыта.", "answered", clear_pending=True)
+    proofs = {}
+    for item in checks:
+        if item.status == "supported" and _SAFE_SKU.fullmatch(item.sku):
+            # A reordered list or a changed source cannot reuse a previously displayed button.
+            mark = "\0".join((revision, kind, item.sku, str(item.position), _source_mark(item),
+                              *(source["url"] for source in item.sources)))
+            proofs[item.position] = hashlib.sha256(mark.encode()).hexdigest()
+    if (step and (step.kind == "open" or list(positions) == [1, 2]) and step.position in proofs
+            and pending and pending.get("kind") == kind and proofs[step.position] in pending["proofs"]):
+        index = positions.index(step.position)
+        item = checks[index]
+        label = "новая лицензия" if kind == "new" else "продление"
+        answer = f"Открыт вариант {item.position}. {_card_name(rows[index])}. " + _condition_line(item, label, "Тип лицензии")
+        return PairOutcome(answer, "answered", item.sources, selected_offer_id=item.sku,
+                           offer=rows[index], focus_offer_id=item.sku)
+    answer, status, sources, actions = _purchase_report(choice, checks)
+    if step:
+        answer = "Карточка не открыта. Сверьте условие и номер варианта в подборке.\n" + answer
+    snapshot = {"kind": kind, "proofs": list(proofs.values())} if proofs else None
+    return PairOutcome(answer, status, tuple(sources), tuple(actions), pending=snapshot)
 
 
 def _pair_fields(license_checks, seat_checks, sku: str | None = None) -> tuple:

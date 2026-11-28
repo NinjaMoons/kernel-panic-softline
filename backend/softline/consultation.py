@@ -17,9 +17,9 @@ from .commercial import after_sale_decision, card_attribute, commercial_policy
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
 from .catalog_comparison import (
-    ComparisonChoice, ComparisonRequest, check_purchase_pair, compare_catalog_facts,
+    ComparisonChoice, ComparisonRequest, PairStep, check_purchase_pair, compare_catalog_facts,
     comparison_choice, comparison_positions, pair_followup, purchase_actions,
-    resolve_new_license_seats, retain_compared_offers,
+    resolve_license_choice, resolve_new_license_seats, retain_compared_offers,
 )
 from .knowledge import personal_subscription_case, store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
@@ -527,6 +527,9 @@ def _answer_comparison_choice(catalog: SearchCatalog, state: dict[str, Any], cho
     compared = state.get("compared_offers")
     if not compared:
         return _result("Сначала сравните две позиции из текущей подборки.", state, "C", "clarify")
+    # Changing the requested condition invalidates the preceding offer to open a card.
+    compared.pop("pending_choice", None)
+    compared.pop("seat_count", None)
     if choice.criterion == "pair_ambiguous":
         return _result("Уточните оба условия вместе: новая лицензия и число пользователей. "
                        "Вариант с «или» или с отрицанием не доказывает оба условия, поэтому карточка не открывается.",
@@ -547,7 +550,11 @@ def _answer_comparison_choice(catalog: SearchCatalog, state: dict[str, Any], cho
             catalog, choice.target, compared["offer_ids"], compared["revision"], positions, rows,
         )
         return _publish_pair(state, outcome, sources)
-    if choice.criterion in {"license_kind", "seats", "devices"}:
+    if choice.criterion == "license_kind" and choice.target in ("new", "renewal"):
+        outcome = resolve_license_choice(catalog, choice.target, compared["offer_ids"], compared["revision"],
+                                         positions, rows)
+        return _publish_pair(state, outcome, sources)
+    if choice.criterion in {"seats", "devices"}:
         checked = check_purchase_pair(catalog, choice, compared["offer_ids"], compared["revision"], positions)
         if checked is None:
             state.pop("compared_offers", None)
@@ -619,6 +626,11 @@ def _answer_saved_pair(catalog: SearchCatalog, state: dict[str, Any], step) -> d
                        state, "C", "unknown")
     rows, sources = pair
     positions = [state["candidate_ids"].index(row["offer_id"]) + 1 for row in rows]
+    pending = compared.get("pending_choice") or {}
+    if pending.get("kind") in ("new", "renewal"):
+        outcome = resolve_license_choice(catalog, pending["kind"], compared["offer_ids"], compared["revision"],
+                                         positions, rows, step=step, pending=pending)
+        return _publish_pair(state, outcome, sources)
     outcome = resolve_new_license_seats(
         catalog, compared.get("seat_count"), compared["offer_ids"], compared["revision"], positions, rows,
         step=step, pending=compared.get("pending_choice"),
@@ -2268,8 +2280,16 @@ def _consult_single(
             return _compare_candidates(catalog, current, comparison)
         if choice := comparison_choice(text):
             return _answer_comparison_choice(catalog, current, choice)
-        if current.get("compared_offers") and (step := pair_followup(text)):
-            return _answer_saved_pair(catalog, current, step)
+        if compared := current.get("compared_offers"):
+            step = pair_followup(text)
+            if not step and (compared.get("pending_choice") or {}).get("kind") in ("new", "renewal"):
+                # Older open buttons used the literal SKU. Keep direct searches for unrelated SKUs intact.
+                for sku in compared["offer_ids"]:
+                    if text.casefold() == f"артикул {sku}".casefold():
+                        step = PairStep("open", current["candidate_ids"].index(sku) + 1)
+                        break
+            if step:
+                return _answer_saved_pair(catalog, current, step)
         current.pop("compared_offers", None)
     if _unclear_item(text):
         return _result("Уточните один нужный артикул. Пока не выбираю позицию.", _state(None), "A", "unknown")
