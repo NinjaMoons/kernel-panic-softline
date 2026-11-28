@@ -93,6 +93,17 @@ class OllamaTools:
                 declarations.append({"type": "function", "function": {"name": _FINAL,
                                      "description": "Return the structured final answer to the client.",
                                      "parameters": _compact_schema(text_format["schema"])}})
+        if text_format and text_format.get("name") == "consult_outcome":
+            from .ollama_exact_fact import exact_fact_step
+            stage = exact_fact_step(input_items, text_format)
+            if stage:
+                name, constraints, guidance = stage
+                selected = [tool for tool in declarations if tool["function"]["name"] == name]
+                if selected:
+                    declarations = selected
+                    for prop, values in constraints.items():
+                        declarations[0]["function"]["parameters"]["properties"][prop]["enum"] = values
+                    instructions += " " + guidance
         body = {"model": self.model, "messages": [{"role": "system", "content": instructions}, *input_items],
                 "tools": declarations, "stream": False, "keep_alive": "1m",
                 "options": {"temperature": 0, "seed": 17, "num_ctx": 4096, "num_predict": self.max_output_tokens}}
@@ -163,8 +174,10 @@ class OllamaTools:
             args = function.get("arguments") if isinstance(function, dict) else None
             if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) or not isinstance(args, dict):
                 raise ResponsesError("invalid_tool_call", usage=usage)
+            if name not in {tool["function"]["name"] for tool in body["tools"]}:
+                raise ResponsesError("invalid_tool_call", usage=usage)
             encoded = json.dumps(args, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            if name == _FINAL and any(t["function"]["name"] == _FINAL for t in body["tools"]):
+            if name == _FINAL:
                 # CatalogAgent still validates the typed final and verifies all critical facts.
                 return OllamaTurn("completed", None, encoded, (), usage, None, None, (message,))
             return OllamaTurn("completed", None, "", (NativeCall(name, name, encoded),), usage, None, None, (message,))
