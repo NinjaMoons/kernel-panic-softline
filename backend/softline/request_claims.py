@@ -250,8 +250,19 @@ class RequestClaims:
             if row["status"] == "completed":
                 return json.loads(row["response"])
             if _redact(message, len(message)) != message:
+                status = result.get("case_status") if result.get("telemetry", {}).get("mode") == "owner_case_status" else None
                 result = _private_response(result)
                 continuation = _private_response(continuation)
+                if isinstance(status, dict):
+                    # A server-generated UUID can contain a sequence that resembles a
+                    # phone number. Restore only identifiers of this owner's stored events.
+                    for key, kind in (("case_id", "manager_request"), ("reply_event_id", "manager_reply")):
+                        event_id = status.get(key)
+                        if isinstance(event_id, str) and db.execute("""
+                            SELECT 1 FROM softline_journal WHERE owner_hash=? AND session_id=? AND event_id=?
+                            AND json_extract(payload,'$.outcome')=?""",
+                            (claim.owner_hash, claim.session_id, event_id, kind)).fetchone():
+                            result["case_status"][key] = event_id
             event = self.journal._append(db, *claim.key, message, result, outcome, continuation)
             response = {key: value for key, value in result.items() if key not in {"manager_offer_ids", "manager_question"}}
             response["journal"] = saved_receipt(event)
