@@ -7,6 +7,7 @@ from .journal import _cost
 _MODES = {
     "catalog_rules": "catalog", "catalog_verified_fact": "catalog", "question_hint": "catalog",
     "api_agent": "cloud_model", "open_weight_agent": "local_model", "local_model": "local_model",
+    "open_weight_schema_agent": "local_model", "open_weight_schema_degraded": "fallback",
     "reviewed_memory": "reviewed", "reviewed_knowledge": "reviewed",
     "model_fallback": "fallback", "api_degraded": "fallback", "open_weight_degraded": "fallback",
 }
@@ -17,6 +18,7 @@ def pilot_metrics(journal):
     start = journal._cutoff(end)
     modes = dict.fromkeys((*_MODES.values(), "other"), 0)
     requests = handed_off = replies = priced = 0
+    local_schema_calls = 0
     cost = Decimal(0)
     with journal._db() as db:
         # Both totals describe one read snapshot if a manager replies while this report loads.
@@ -24,6 +26,9 @@ def pilot_metrics(journal):
         rows = db.execute("""
             SELECT json_extract(payload, '$.outcome') AS outcome,
                    json_extract(payload, '$.telemetry.mode') AS mode,
+                   json_extract(payload, '$.telemetry.provider') AS provider,
+                   json_extract(payload, '$.telemetry.model_calls') AS calls,
+                   json_extract(payload, '$.telemetry.model_applied') AS applied,
                    json_extract(payload, '$.telemetry.provider_cost_usd') AS cost
             FROM softline_journal WHERE created_at BETWEEN ? AND ?
         """, (start, end))
@@ -33,7 +38,16 @@ def pilot_metrics(journal):
                 continue
             requests += 1
             handed_off += row["outcome"] == "manager_request"
-            modes[_MODES.get(row["mode"], "other")] += 1
+            mode = row["mode"]
+            category = _MODES.get(mode, "other")
+            if mode in {"open_weight_schema_agent", "open_weight_schema_degraded"}:
+                if row["provider"] == "ollama" and isinstance(row["calls"], int) and row["calls"] >= 0:
+                    local_schema_calls += row["calls"]
+                    if mode == "open_weight_schema_agent" and (not row["calls"] or not row["applied"]):
+                        category = "other"
+                else:
+                    category = "other"
+            modes[category] += 1
             if (value := _cost(row["cost"])) is not None:
                 cost += Decimal(value)
                 priced += 1
@@ -52,7 +66,8 @@ def pilot_metrics(journal):
             """, (start, end, start, end)).fetchone()
     return {
         "from": start, "through": end, "consultations": requests, "manager_requests": handed_off,
-        "manager_replies": replies, "modes": modes, "priced_turns": priced, "unknown_cost_turns": requests - priced,
+        "manager_replies": replies, "modes": modes, "local_schema_model_calls": local_schema_calls,
+        "priced_turns": priced, "unknown_cost_turns": requests - priced,
         "manager_effort": {
             "timed_replies": timed, "untimed_replies": replies - timed, "observed_active_seconds": active,
             "first_replies_with_wait": first_count,
