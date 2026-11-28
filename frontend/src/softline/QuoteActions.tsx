@@ -11,6 +11,7 @@ import {
   currentReceiptEpoch, forgetStoredQuoteRequestId, readStoredQuoteRequestId, rememberVerifiedQuoteRequestId,
 } from './quoteReceipt';
 import { QuotePreviewComparison } from './QuotePreviewComparison';
+import { CatalogSourceFacts, quoteConflictSources } from './CatalogSourceFacts';
 import './softline.css';
 
 const prefix = '/api/softline/quote';
@@ -30,6 +31,7 @@ type QuoteLine = {
   currency: string | null;
   unresolved?: string[];
   notices?: string[];
+  fit_warnings?: unknown;
   discount_percent?: string | null;
 };
 
@@ -124,6 +126,7 @@ function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot | RequestRecord })
     <ul>{snapshot.lines.map(line => {
       const backing = lineAmountBacking(line);
       const notices = lineNotices(line);
+      const conflicts = quoteConflictSources(line.fit_warnings, line.offer_id, snapshot.catalog_revision);
       const appliedDiscount = serverLabel(line.discount_percent);
       const priced = Boolean(serverLabel(line.amount));
       const basis = backing
@@ -139,6 +142,7 @@ function QuoteDetails({ snapshot }: { snapshot: QuoteSnapshot | RequestRecord })
         {' · '}{line.amount
           ? `${appliedDiscount && priced ? 'сумма ' : ''}${line.amount} ${line.currency ?? ''}`.trim()
           : 'Сумма требует уточнения'}
+        {conflicts.length > 0 && <CatalogSourceFacts sources={conflicts} revisionLabel="Ревизия расчёта" />}
       </li>;
     })}</ul>
     {requestedDiscount && !unpriced && <p>Скидка {requestedDiscount}% учтена в суммах сервера. Цена каталога показана отдельно.</p>}

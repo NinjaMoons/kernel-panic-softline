@@ -68,7 +68,17 @@ export async function verifiedCatalogFields(sources: readonly unknown[], sourceU
   return Array.from(facts.values()).filter((item): item is CatalogFieldReceipt => item !== null);
 }
 
-export function CatalogSourceFacts({ sources, sourceUrl }: { sources: readonly unknown[]; sourceUrl: SourceUrl }) {
+export function quoteConflictSources(warnings: unknown, offer: string, revision: string) {
+  if (!Array.isArray(warnings) || warnings.length > 5) return [];
+  return catalogFieldReceipts(warnings.filter(w => w?.status === 'contradicted').map(w => w.source))
+    .filter(source => source.offer_id === offer && source.revision === revision);
+}
+
+const catalogLink: SourceUrl = value => storeLink(value) ? new URL(value).href : undefined;
+
+export function CatalogSourceFacts({ sources, sourceUrl = catalogLink, revisionLabel = 'Ревизия на момент ответа' }: {
+  sources: readonly unknown[]; sourceUrl?: SourceUrl; revisionLabel?: string;
+}) {
   const [checked, setChecked] = useState<{ sources: readonly unknown[]; items: CatalogFieldReceipt[] }>();
   useEffect(() => {
     let active = true;
@@ -81,6 +91,6 @@ export function CatalogSourceFacts({ sources, sourceUrl }: { sources: readonly u
     <li key={item.offer_id + '\n' + item.locator}>
       <strong>{labels.get(item.locator)}</strong> — <bdi>{item.value}</bdi><br />
       <small><a href={item.url} target="_blank" rel="noreferrer">Артикул {item.offer_id}</a>
-        {' · Ревизия на момент ответа '}<code>{item.revision}</code></small>
+        {' · '}{revisionLabel} <code>{item.revision}</code></small>
     </li>)}</ul>;
 }
