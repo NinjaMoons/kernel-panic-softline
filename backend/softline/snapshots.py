@@ -300,13 +300,16 @@ def _existing_snapshot(root: Path, revision: str) -> tuple[Path, str] | None:
             matches.append((index, digest))
             if len(matches) > 2:
                 raise SnapshotError("Multiple immutable indexes found for the same catalog revision")
-    if len(matches) == 2:
-        binding = _compact_binding(root, revision)
-        if not binding or {digest for _, digest in matches} != {binding["v2"], binding["v3"]}:
+    binding = _compact_binding(root, revision)
+    if binding:
+        found = {digest for _, digest in matches}
+        if not found <= {binding["v2"], binding["v3"]} or binding["preferred"] not in found:
             raise SnapshotError("Multiple immutable indexes found for the same catalog revision")
         for path, digest in matches:
             _verify_digest(path, digest, _closed_index(path))
         return next(entry for entry in matches if entry[1] == binding["preferred"])
+    if len(matches) == 2:
+        raise SnapshotError("Multiple immutable indexes found for the same catalog revision")
     return next(iter(matches), None)
 
 
