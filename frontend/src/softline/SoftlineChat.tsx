@@ -14,6 +14,7 @@ import {
   type JournalEvent,
   type MemoryStatus,
 } from './sessionJournal';
+import { BrowserCall } from './BrowserCall';
 import { DialogHistory } from './DialogHistory';
 import { ConsultActivity } from './ConsultActivity';
 import { AnswerTrace } from './AnswerTrace';
@@ -573,7 +574,7 @@ export function SoftlineChat() {
   }
 
   async function send(text: string, origin: 'composer' | 'goal' | 'offer-question' = 'composer',
-    card?: { offerId: string; eventId: string }) {
+    card?: { offerId: string; eventId: string }, onAnswer?: (answer?: string) => void) {
     const message = text.trim();
     if (!message || inFlight.current || restoring || erasing || dialogueErased) return;
     const goalAction = origin === 'goal';
@@ -636,6 +637,7 @@ export function SoftlineChat() {
       }
       clearPending();
       setTurns(previous => [...previous, { message, response: result }]);
+      onAnswer?.(result.answer);
       if (result.journal?.status === 'saved') setHistoryVersion(value => value + 1);
       setState(result.state);
       const id = selectedId(result.state);
@@ -663,8 +665,8 @@ export function SoftlineChat() {
         && pendingRequest.current?.id && isSessionUuid(sessionId.current)) {
         // Сервер мог сохранить ответ после обрыва: ждём его в журнале с тем же request_id.
         setError('');
-        watchLateAnswer(pendingRequest.current.id, sessionId.current, message, token);
-        return;
+        watchLateAnswer(pendingRequest.current.id, sessionId.current, message, token, Date.now(), onAnswer);
+        return 'waiting' as const;
       }
       if (!(reason instanceof ApiError) || (reason.status !== 0 && reason.status !== 409)) clearPending();
       setError(reason instanceof ApiError && reason.status === 503
@@ -680,7 +682,7 @@ export function SoftlineChat() {
   }
 
   function watchLateAnswer(requestId: string, session: string, knownMessage: string | undefined, token: number,
-    startedAt = Date.now()) {
+    startedAt = Date.now(), onAnswer?: (answer?: string) => void) {
     const run = ++lateWatch.current;
     setLateWaiting(true);
     let completedSeen = 0;
@@ -690,6 +692,7 @@ export function SoftlineChat() {
       if (run !== lateWatch.current) return;
       clearPending();
       setLateWaiting(false);
+      onAnswer?.();
       if (failure) setError(failure);
     };
     const show = async (hit: JournalEvent) => {
@@ -713,6 +716,7 @@ export function SoftlineChat() {
         setTurns(previous => [...previous, { message, restored: true,
           response: { answer: hit.answer as string, state: undefined, offers: [] as [] } }]);
       }
+      onAnswer?.(full?.answer ?? hit.answer as string);
       pendingRequest.current = undefined;
       setDraft('');
       setError('');
@@ -1031,6 +1035,12 @@ export function SoftlineChat() {
         {error && <p className="error" role="alert">{error}</p>}
         {dialogueErased && <button type="button" className="sl-reset" disabled={busy}
           onClick={recoverErasedDialogue}>Начать новый диалог</button>}
+        <BrowserCall key={quoteLinkEpoch} disabled={busy || dialogueErased || lateWaiting || !!draft.trim()}
+          onFinal={async (text, onAnswer) => {
+            if (inFlight.current) return false;
+            setDraft(text);
+            return await send(text, 'composer', undefined, onAnswer) === 'waiting';
+          }} />
         <div className="sl-composer-row">
           <textarea aria-label="Сообщение" ref={input}
             placeholder={selection ? 'Что уточнить о выбранном варианте?' : 'Название продукта или задача…'}
