@@ -16,6 +16,7 @@ import { DialogHistory } from './DialogHistory';
 import { ConsultActivity } from './ConsultActivity';
 import { AssessmentPanel, validAssessment, type Assessment, type EvidenceSource } from './AssessmentPanel';
 import { SessionFinishControls } from './SessionFinishControls';
+import { CompareOfferPair } from './CompareOfferPair';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
 import './softline.css';
 
@@ -932,6 +933,17 @@ export function SoftlineChat() {
                 void send(message, 'goal');
               }}>Сравнить варианты</button>
             </div>}
+            {index === turns.length - 1 && <CompareOfferPair
+              key={response.offers.map(offer => offer.offer_id).join('|')}
+              offers={response.offers.map(offer => ({ position: candidatePosition(response.state, offer.offer_id) }))}
+              candidateCount={candidateIds(response.state).length}
+              active={!restored}
+              disabled={busy || dialogueErased || Boolean(draft.trim())}
+              onCompare={message => {
+                if (inFlight.current) return;
+                setDraft(message);
+                void send(message, 'goal');
+              }} />}
             <AnswerSources sources={response.sources ?? []}
               offers={response.comparison ? [] : response.offers}
               comparisonOptions={!restored && validComparison(response.comparison)
