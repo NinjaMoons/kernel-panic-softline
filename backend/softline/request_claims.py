@@ -157,13 +157,17 @@ class RequestClaims:
             status = "indeterminate"
         return {"status": status, "last_tool": row["last_tool"] if row["last_tool"] in _VISIBLE_TOOLS else None}
 
-    def begin(self, scope, message, selected=None, *, expected_event_id=None):
+    def begin(self, scope, message, selected=None, *, expected_event_id=None, client_state=None):
         """Short transaction; the caller executes any network work only after begin returns."""
         owner, session, request = scope
         owner_hash, session_id = _scope(owner, session)
         request_id = str(UUID(str(request)))
         expected = str(UUID(str(expected_event_id))) if expected_event_id is not None else None
-        fingerprint = digest(_json([message, selected, expected]))
+        fingerprint_data = [message, selected, expected]
+        if client_state is not None:
+            # The structured planner consumes caller state. The native agent uses server-owned history.
+            fingerprint_data.append(client_state)
+        fingerprint = digest(_json(fingerprint_data))
         key = (owner_hash, session_id, request_id)
         now = self.journal.clock()
         cutoff = self.journal._cutoff(now)

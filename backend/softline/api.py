@@ -179,7 +179,7 @@ def contest_profile(root: Path):
         journal_path = Path(os.getenv("IK5_SOFTLINE_JOURNAL_DB") or root / "data" / "softline" / "journal.sqlite3")
         idle = int(os.getenv("IK5_SOFTLINE_SESSION_IDLE_SECONDS", "120")) if memory_enabled else None
         journal = ConsultationJournal(journal_path, memory_idle_seconds=idle)
-    claims = RequestClaims(journal) if agent is not None else None
+    claims = RequestClaims(journal) if journal is not None and (agent is not None or planner is not None) else None
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -486,13 +486,14 @@ def contest_profile(root: Path):
         event_scope = None
         if journal is not None:
             owner = journal_owner(request)
-            if claims is not None and (body.session_id is None or body.request_id is None):
+            if agent is not None and (body.session_id is None or body.request_id is None):
                 raise HTTPException(422, "Для этого диалога нужны session_id и request_id.")
             event_scope = (owner, body.session_id or uuid5(NAMESPACE_URL, "softline:" + owner), body.request_id or uuid4())
         claim = None
         try:
-            if claims is not None:
-                claim = claims.begin(event_scope, body.message, body.selected_offer_id, expected_event_id=body.expected_event_id)
+            if claims is not None and body.session_id is not None and body.request_id is not None:
+                claim = claims.begin(event_scope, body.message, body.selected_offer_id, expected_event_id=body.expected_event_id,
+                                     client_state=body.state if planner is not None else None)
                 if claim.result is not None:
                     return claim.result
             result, continuation, knowledge_lookup = build_turn(
