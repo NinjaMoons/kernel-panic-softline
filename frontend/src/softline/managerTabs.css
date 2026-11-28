@@ -150,3 +150,15 @@
 .sl-manager-workspace .manager-content form > button[type="submit"] { margin-top: 4px; padding-inline: 20px; }
 .sl-manager-workspace .manager-content form > button[type="submit"]:disabled { background: #e7c4cb; border-color: #e7c4cb; color: #fff; cursor: not-allowed; }
 .sl-manager-workspace .manager-content form > button.secondary { margin-top: 4px; }
+
+/* ——— колокольчик: состояния наведения/фокуса/нажатия заданы явно, иначе подхватывается тёмно-синяя кнопка по умолчанию ——— */
+.sl-manager-workspace .manager-top-actions .manager-bell,
+.sl-manager-workspace .manager-top-actions .manager-bell:hover,
+.sl-manager-workspace .manager-top-actions .manager-bell:active,
+.sl-manager-workspace .manager-top-actions .manager-bell:focus { background: #fff; color: #272630; border: 1px solid #dfdce0; box-shadow: none; }
+.sl-manager-workspace .manager-top-actions .manager-bell:hover { border-color: var(--manager-accent); color: var(--manager-accent); }
+.sl-manager-workspace .manager-top-actions .manager-bell:focus-visible { outline: 3px solid #b8203766; outline-offset: 2px; }
+.sl-manager-workspace .manager-top-actions .manager-bell svg { display: block; width: 20px; height: 20px; stroke: currentColor; }
+.sl-manager-workspace .manager-top-actions .manager-bell-count { background: var(--manager-accent); color: #fff; border: 2px solid #fff; box-sizing: content-box; top: -8px; right: -8px; }
+.sl-manager-workspace .manager-top-actions .manager-exit { min-height: 44px; border-radius: 12px; font: 600 .9rem/1 "Onest", sans-serif; background: #fff; color: #272630; border: 1px solid #dfdce0; }
+.sl-manager-workspace .manager-top-actions .manager-exit:hover { border-color: var(--manager-accent); color: var(--manager-accent); background: #fff; }
