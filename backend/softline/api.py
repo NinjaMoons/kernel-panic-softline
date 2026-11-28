@@ -20,7 +20,7 @@ from backend.support_workflow.resolver import InvalidTransition, RevisionConflic
 
 from .accounting_family import accounting_request
 from .agent_evidence import assess_rules_selection, cite_rules_fact, exact_sku_license_fallback
-from .catalog_agent import catalog_agent_from_env, requirements as agent_requirements
+from .catalog_agent import CatalogAgent, catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
 from .consultation import _state, consult
 from .decision import apply_decision
@@ -237,6 +237,14 @@ def contest_profile(root: Path):
         mount_chat_history(app, journal, journal_owner)
 
         if claims is not None:
+            @app.get("/api/softline/journal/sessions/{session_id}/requests/{request_id}/progress")
+            def consultation_progress(session_id: UUID, request_id: UUID, request: Request, response: Response):
+                response.headers["Cache-Control"] = "no-store"
+                progress = claims.progress(journal_owner(request), session_id, request_id)
+                if progress is None:
+                    raise HTTPException(404, "Запрос не найден.", headers={"Cache-Control": "no-store"})
+                return progress
+
             @app.get("/api/softline/journal/sessions/{session_id}/requests/{request_id}")
             def saved_consultation(session_id: UUID, request_id: UUID, request: Request, response: Response):
                 response.headers["Cache-Control"] = "no-store"
@@ -369,7 +377,7 @@ def contest_profile(root: Path):
     def search(q: str = Query(min_length=1, max_length=400), limit: int = Query(default=8, ge=1, le=12)):
         return {"offers": catalog().search(q, limit=limit)}
 
-    def build_turn(body, previous, started, check_active=None, billing_operation=None):
+    def build_turn(body, previous, started, check_active=None, billing_operation=None, report_tool=None):
         state = body.state if agent is None else (previous or {}).get("state")
         selected = body.selected_offer_id
         if agent is not None and selected is not None:
@@ -394,7 +402,8 @@ def contest_profile(root: Path):
             try:
                 result, planning = agent.run(measured, body.message, previous, selected,
                                              quote_enabled=quote_enabled, check_active=check_active,
-                                             billing_operation=billing_operation)
+                                             billing_operation=billing_operation,
+                                             **({"report_tool": report_tool} if isinstance(agent, CatalogAgent) else {}))
             except JournalConflict:
                 raise
             except Exception:
@@ -470,6 +479,7 @@ def contest_profile(root: Path):
             result, continuation, knowledge_lookup = build_turn(
                 body, claim.previous_result if claim else None, started,
                 check_active=(lambda: claims.check_active(claim)) if claim else None,
+                report_tool=(lambda name: claims.observed_tool(claim, name)) if claim else None,
                 billing_operation=uuid5(NAMESPACE_URL, "|".join(claim.key)).hex if claim else None,
             )
             if event_scope is None:

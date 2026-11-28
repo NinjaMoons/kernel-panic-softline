@@ -13,6 +13,7 @@ import {
   type MemoryStatus,
 } from './sessionJournal';
 import { DialogHistory } from './DialogHistory';
+import { ConsultActivity } from './ConsultActivity';
 import { AssessmentPanel, validAssessment, type Assessment, type EvidenceSource } from './AssessmentPanel';
 import { SessionFinishControls } from './SessionFinishControls';
 import { discardQuoteReceiptLink, readStoredQuoteRequestId } from './quoteReceipt';
@@ -342,6 +343,7 @@ export function SoftlineChat() {
   const [eraseArmed, setEraseArmed] = useState(false);
   const [error, setError] = useState('');
   const [journalEnabled, setJournalEnabled] = useState(false);
+  const [agentProgress, setAgentProgress] = useState(false);
   const [sessionContinuationEnabled, setSessionContinuationEnabled] = useState(false);
   const [sessionMemoryEnabled, setSessionMemoryEnabled] = useState(false);
   const [sessionMemoryWorker, setSessionMemoryWorker] = useState(false);
@@ -367,6 +369,7 @@ export function SoftlineChat() {
   useEffect(() => {
     void api<{ features?: {
       journal?: boolean; session_continuation?: boolean; session_memory?: boolean; session_memory_worker?: boolean; quote?: boolean;
+      catalog_agent?: string;
     } }>('/api/health')
       .then(health => {
         setSessionContinuationEnabled(health.features?.session_continuation === true);
@@ -374,6 +377,7 @@ export function SoftlineChat() {
         setSessionMemoryWorker(health.features?.session_memory_worker === true);
         setQuoteEnabled(health.features?.quote === true);
         setJournalEnabled(health.features?.journal === true);
+        setAgentProgress(health.features?.catalog_agent === 'configured');
       })
       .catch(() => {});
   }, []);
@@ -843,6 +847,8 @@ export function SoftlineChat() {
         version={historyVersion} onSelect={id => void restoreSession(id, true)} />}
       {journalEnabled && <p className="muted">Вопросы и ответы хранятся до 7 дней для контроля качества. Не вводите пароли или платёжные данные.</p>}
       {erased && <p className="muted" role="status">Сохранённая история удалена.</p>}
+      {agentProgress && sending && sessionId.current && pendingRequest.current?.id &&
+        <ConsultActivity key={pendingRequest.current.id} session={sessionId.current} request={pendingRequest.current.id} />}
       {lateWaiting && <p className="muted" role="status" data-late-wait="pending">
         Ответ ещё готовится. Он появится в этом диалоге, повторно отправлять запрос не нужно.</p>}
       {memoryLabel && <p className="sl-memory-status" role="status" data-memory-state={memory?.state}>{memoryLabel}</p>}

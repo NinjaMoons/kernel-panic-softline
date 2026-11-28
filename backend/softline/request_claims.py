@@ -3,17 +3,19 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
+import sqlite3
 from uuid import UUID, uuid4
 
 from backend.access import digest
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _erased_scope, _json, _redact, _scope, saved_receipt
 
 
+_VISIBLE_TOOLS = frozenset({"search", "read", "check", "draft", "handoff"})
 _TABLE = """
 CREATE TABLE IF NOT EXISTS softline_request_claims (
     owner_hash TEXT NOT NULL, session_id TEXT NOT NULL, request_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL, token TEXT NOT NULL, created_at TEXT NOT NULL,
-    base_event_id TEXT, status TEXT NOT NULL, event_id TEXT, response TEXT,
+    base_event_id TEXT, status TEXT NOT NULL, event_id TEXT, response TEXT, last_tool TEXT,
     PRIMARY KEY (owner_hash, session_id, request_id)
 )
 """
@@ -93,6 +95,9 @@ class RequestClaims:
         self.pending_seconds = pending_seconds
         with journal._db(write=True) as db:
             db.execute(_TABLE)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(softline_request_claims)")}
+            if "last_tool" not in columns:
+                db.execute("ALTER TABLE softline_request_claims ADD COLUMN last_tool TEXT")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS softline_one_pending_turn
                        ON softline_request_claims(owner_hash, session_id) WHERE status='pending'""")
             db.execute("""CREATE INDEX IF NOT EXISTS softline_claims_age
@@ -122,6 +127,35 @@ class RequestClaims:
                   AND c.status='completed' AND j.created_at>=?
             """, (owner_hash, session_id, str(UUID(str(request))), cutoff)).fetchone()
         return json.loads(row["response"]) if row else None
+
+    def observed_tool(self, claim, name):
+        """Publish only an executed tool name. Neither arguments nor intermediate answers are stored."""
+        if name not in _VISIBLE_TOOLS:
+            return
+        try:
+            with self.journal._db() as db:
+                db.execute("PRAGMA busy_timeout=40")
+                db.execute("""UPDATE softline_request_claims SET last_tool=?
+                              WHERE owner_hash=? AND session_id=? AND request_id=? AND token=?
+                              AND status='pending' AND last_tool IS NOT ?""", (name, *claim.key, claim.token, name))
+        except sqlite3.Error:
+            # A busy journal may skip a transient display update; finish() commits the authoritative receipt.
+            return
+
+    def progress(self, owner, session, request):
+        owner_hash, session_id = _scope(owner, session)
+        now = self.journal.clock()
+        with self.journal._db() as db:
+            row = db.execute("""SELECT status,last_tool,created_at FROM softline_request_claims
+                WHERE owner_hash=? AND session_id=? AND request_id=? AND created_at>=?""",
+                (owner_hash, session_id, str(UUID(str(request))), self.journal._cutoff(now))).fetchone()
+        if row is None:
+            return None
+        status = row["status"]
+        age = datetime.fromisoformat(now) - datetime.fromisoformat(row["created_at"])
+        if status == "pending" and age.total_seconds() >= self.pending_seconds:
+            status = "indeterminate"
+        return {"status": status, "last_tool": row["last_tool"] if row["last_tool"] in _VISIBLE_TOOLS else None}
 
     def begin(self, scope, message, selected=None, *, expected_event_id=None):
         """Short transaction; the caller executes any network work only after begin returns."""

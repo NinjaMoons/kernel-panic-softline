@@ -498,7 +498,7 @@ class CatalogAgent:
         return result, trace
 
     def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None,
-            billing_operation=None):
+            billing_operation=None, report_tool=None):
         from .agent_evidence import EvidenceTools
         from .journal import _tool_observation
 
@@ -723,6 +723,11 @@ class CatalogAgent:
                         else:
                             observation = {"status": "unconfirmed"}
                     safe = _tool_observation(name, "dispatch", observation, args.get("field"))
+                    if report_tool is not None and safe and safe["status"] in {
+                        "exact_found", "results", "no_relevant_results", "exact_not_found_in_snapshot",
+                        "verified", "checked", "preview_prepared", "prepared",
+                    }:
+                        report_tool(name)
                 if safe:
                     trace["tool_observations"].append(safe)
                 inputs = turn.next_input(inputs, {call.call_id: observation})
