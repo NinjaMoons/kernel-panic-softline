@@ -594,7 +594,10 @@ def exact_fit_answer(catalog, message):
     # A second, unlabelled SKU makes the scope ambiguous even if the first SKU exists.
     if any(any(ch.isalpha() for ch in code) for code in _PRODUCT_CODE.findall(rest.upper())):
         return clarification
-    if re.search(r"\b(?:менеджер\w*|оператор\w*|кп|счет\w*|скидк\w*|цен[ауые]|заказ\w*|купить)\b", rest):
+    from .consultation import FACTS, FACT_QUESTION, _exact_sku_platform_ask
+    if FACTS[2][1].search(rest) or re.search(
+        r"\b(?:менеджер\w*|оператор\w*|кп|счет\w*|скидк\w*|заказ\w*|купить)\b", rest
+    ):
         return None
     if re.search(r"\b(?:или|либо|кроме|вместо)\b", rest):
         return {**clarification, "answer": "Какие условия должны выполняться одновременно для этой позиции?"}
@@ -613,6 +616,11 @@ def exact_fit_answer(catalog, message):
     remaining = COUNT_REQUEST.sub(" ", TERM_REQUEST.sub(" ", rest))
     remaining = re.sub(r"\b(?:windows(?:\s+(?:server\s+)?(?:10|11|20\d\d))?|linux)\b", " ", remaining)
     remaining = _FIT_WORDS.sub(" ", _FIT_ASK.sub(" ", remaining)).strip(" .,!?;:«»()\t")
+    if references and set(needs) == {"platform"} and not remaining and (row.get("attrs") or {}).get("Операционная система"):
+        # A single OS lookup on a named card already has a version-aware C answer.
+        # Combined constraints and a missing platform stay in the fit assessment.
+        if FACT_QUESTION.search(message) or _exact_sku_platform_ask(message):
+            return None
     revision = catalog.manifest()["revision"]
     sku = row["offer_id"]
     evidence = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
