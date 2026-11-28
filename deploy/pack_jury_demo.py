@@ -21,6 +21,17 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 VERIFIER = "deploy/verify_jury_kit.py"
 EDITIONS = "deploy/jury_catalog.py"
+ONEST_DIR = "frontend/src/softline/fonts/onest/"
+ONEST_LICENSE = ONEST_DIR + "OFL.txt"
+ONEST_LICENSE_SHA256 = "071195d8806e226faeee60259c28ca67b458227af5195a73f5cfcab06e3003bc"
+APPROVED_UI_ASSETS = {
+    "frontend/src/softline/brand/softline-solutions-rgb.png":
+        "92567a325112d633e74ca3aef26517e32b32d83aae3ef26b9c417e86d870b869",
+    ONEST_DIR + "Onest-cyrillic.woff2":
+        "68e5e01d6265bd68967746d4f5a9d18d0e6cbb5d15583c7082d6384ab1229b27",
+    ONEST_DIR + "Onest-latin.woff2":
+        "052df74533250c2e0ca0c4bdd32de594e107d99c1648e63820ef9c6142067828",
+}
 EDITIONS_README = ("\nДля показа выбора редакции откройте START_EDITIONS.cmd и перейдите "
                    "на http://127.0.0.1:18727/softline. Четыре учебные карточки Meridian Studio "
                    "и история этого показа хранятся отдельно. Подсказка с тремя репликами появится над чатом.\n")
@@ -108,7 +119,32 @@ def launcher_bytes(include_verifier, *, editions=False):
 
 
 def build_file(name):
-    return name in BUILD_FILES or (name.startswith("frontend/src/") and name.endswith((".ts", ".tsx", ".css", ".svg")))
+    return name in BUILD_FILES or name in APPROVED_UI_ASSETS or name == ONEST_LICENSE or (
+        name.startswith("frontend/src/") and name.endswith((".ts", ".tsx", ".css", ".svg"))
+    )
+
+
+def approved_ui_outputs(stage):
+    """Ship the Vite output only if it matches the approved source byte for byte."""
+    files = {}
+    asset_dir = stage / "frontend/dist/assets"
+    for source_name, digest in APPROVED_UI_ASSETS.items():
+        source = stage / source_name
+        if not source.is_file():  # Older pins predate this asset.
+            continue
+        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Unexpected content for approved UI asset {source_name}")
+        pattern = re.compile(re.escape(source.stem) + r"-[\w-]+" + re.escape(source.suffix))
+        emitted = [p for p in asset_dir.glob("*") if p.is_file() and pattern.fullmatch(p.name)]
+        if len(emitted) != 1 or hashlib.sha256(emitted[0].read_bytes()).hexdigest() != digest:
+            raise ValueError(f"Missing or changed Vite output for {source_name}")
+        files[emitted[0].relative_to(stage).as_posix()] = emitted[0]
+    if any(path.suffix == ".woff2" for path in files.values()):
+        license_file = stage / ONEST_LICENSE
+        if not license_file.is_file() or hashlib.sha256(license_file.read_bytes()).hexdigest() != ONEST_LICENSE_SHA256:
+            raise ValueError("Missing or changed Onest OFL license")
+        files["licenses/browser/Onest-OFL.txt"] = license_file
+    return files
 
 
 def write_zip_member(archive, name, content):
@@ -167,6 +203,7 @@ def build(sha, wheelhouse, output):
         for f in (frontend / "dist").rglob("*"):
             if f.is_file() and f.suffix in {".html", ".css", ".js", ".svg"}:
                 members[f.relative_to(stage).as_posix()] = f
+        members.update(approved_ui_outputs(stage))
         if include_verifier:
             verifier = stage / VERIFIER
             if not verifier.is_file():
