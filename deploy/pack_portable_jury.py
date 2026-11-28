@@ -13,7 +13,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from .pack_jury_demo import write_zip_member
+from .pack_jury_demo import EDITIONS, EDITIONS_README, write_zip_member
 from .verify_jury_kit import _logical_parts, verify_manifest
 
 
@@ -131,7 +131,11 @@ def build(kit, python_zip, output, *, kit_digest=KIT_DIGEST, source_sha=KIT_SHA)
             raise ValueError("Python license missing")
         wheels = install_pinned_wheels(app, package / "vendor")
         (package / "START_PORTABLE.cmd").write_bytes(START.replace("\n", "\r\n").encode("ascii"))
-        (package / "README_PORTABLE.md").write_bytes(README.encode("utf8"))
+        editions = EDITIONS in files and "start_editions.cmd" in files
+        if editions:
+            alternate = START.replace("PORT=18726", "PORT=18727").replace(' --port "%PORT%"', ' --editions --port "%PORT%"')
+            (package / "START_EDITIONS.cmd").write_bytes(alternate.replace("\n", "\r\n").encode("ascii"))
+        (package / "README_PORTABLE.md").write_bytes((README + (EDITIONS_README if editions else "")).encode("utf8"))
         manifest = {"source_sha": source_sha, "kit_sha256": kit_digest, "python_url": PYTHON_URL,
                     "python_zip_sha256": PYTHON_DIGEST, "fixture": original["fixture"], "files_sha256": {}}
         archive = Path(tmp) / "finished.zip"

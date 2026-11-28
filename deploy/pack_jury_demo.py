@@ -20,6 +20,10 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 VERIFIER = "deploy/verify_jury_kit.py"
+EDITIONS = "deploy/jury_catalog.py"
+EDITIONS_README = ("\nДля показа выбора редакции откройте START_EDITIONS.cmd и перейдите "
+                   "на http://127.0.0.1:18727/softline. Четыре учебные карточки Meridian Studio "
+                   "и история этого показа хранятся отдельно. Подсказка с тремя репликами появится над чатом.\n")
 RUNTIME_FILES = {
     "requirements.txt", "deploy/softline_jury_demo.py", "tools/astra_track/demo_catalog.py",
     "backend/availability/synthetic.json", "backend/support_workflow/knowledge_synthetic.json",
@@ -61,22 +65,28 @@ Ctrl+C останавливает сервис. Повторный запуск 
 
 
 def runtime_file(name):
-    return name in RUNTIME_FILES or name == VERIFIER or (name.startswith("backend/") and name.endswith(".py"))
+    return name in RUNTIME_FILES or name in {VERIFIER, EDITIONS} or (name.startswith("backend/") and name.endswith(".py"))
 
 
-def archive_paths(include_verifier):
+def archive_paths(include_verifier, editions=False):
     paths = ["backend", "frontend/src", *sorted(BUILD_FILES | RUNTIME_FILES)]
     if include_verifier:
         paths.append(VERIFIER)
+    if editions:
+        paths.append(EDITIONS)
     return paths
 
 
-def pin_has_verifier(sha, repo=ROOT):
+def pin_has_file(sha, name, repo):
     completed = subprocess.run(
-        ["git", "ls-tree", "--name-only", sha, "--", VERIFIER],
+        ["git", "ls-tree", "--name-only", sha, "--", name],
         cwd=repo, check=True, capture_output=True, text=True,
     )
-    return completed.stdout.strip() == VERIFIER
+    return completed.stdout.strip() == name
+
+
+def pin_has_verifier(sha, repo=ROOT):
+    return pin_has_file(sha, VERIFIER, repo)
 
 
 def start_script(include_verifier):
@@ -90,8 +100,11 @@ def start_script(include_verifier):
     raise ValueError("Launcher is missing its working-directory command")
 
 
-def launcher_bytes(include_verifier):
-    return start_script(include_verifier).replace("\n", "\r\n").encode("ascii")
+def launcher_bytes(include_verifier, *, editions=False):
+    text = start_script(include_verifier)
+    if editions:
+        text = text.replace("-m deploy.softline_jury_demo", "-m deploy.softline_jury_demo --editions")
+    return text.replace("\n", "\r\n").encode("ascii")
 
 
 def build_file(name):
@@ -122,11 +135,12 @@ def build(sha, wheelhouse, output):
         raise ValueError("npm is required on the build host")
     output.parent.mkdir(parents=True, exist_ok=True)
     include_verifier = pin_has_verifier(sha)
+    editions = pin_has_file(sha, EDITIONS, ROOT)
     with TemporaryDirectory(prefix="softline-jury-", dir=output.parent) as staging:
         stage = Path(staging)
         source = stage / "source.zip"
         subprocess.run(["git", "archive", "--format=zip", "-o", str(source), sha, "--",
-                        *archive_paths(include_verifier)], cwd=ROOT, check=True)
+                        *archive_paths(include_verifier, editions)], cwd=ROOT, check=True)
         with ZipFile(source) as snapshot:
             for name in snapshot.namelist():
                 if runtime_file(name) or build_file(name):
@@ -159,7 +173,10 @@ def build(sha, wheelhouse, output):
                 raise ValueError("Pinned source is missing deploy/verify_jury_kit.py")
             members[VERIFIER] = verifier
         members["START_DEMO.cmd"] = launcher_bytes(include_verifier)
-        members["README.md"] = README.encode("utf-8")
+        if editions:
+            members[EDITIONS] = stage / EDITIONS
+            members["START_EDITIONS.cmd"] = launcher_bytes(include_verifier, editions=True)
+        members["README.md"] = (README + (EDITIONS_README if editions else "")).encode("utf-8")
         bundle = stage / "demo.zip"
         hashes = {}
         with ZipFile(bundle, "x") as archive:
