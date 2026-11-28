@@ -583,6 +583,7 @@ class CatalogAgent:
                         from .ollama_schema_actions import SchemaActionRequest
                         if isinstance(body, SchemaActionRequest):
                             trace["mode"] = "open_weight_schema_degraded"
+                            trace["schema_version"] = body.protocol_version
                             applied_mode = "open_weight_schema_agent"
                 attempt = None if local else self.budget.reserve(
                     body, max_output_tokens=self.provider.max_output_tokens, rates=self.rates,
