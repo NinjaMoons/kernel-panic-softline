@@ -1,0 +1,42 @@
+/* Кабинет менеджера: вкладки вместо боковой панели. Показывается один раздел, остальные скрыты.
+   Шрифт и цвета те же, что в catalogResults.css (Onest, акцент #b82037 — временный до комплекта бренда). */
+.sl-manager-workspace {
+  --manager-accent: #b82037;
+  font-family: "Onest", "Segoe UI", system-ui, Arial, sans-serif;
+}
+.sl-manager-workspace [hidden] { display: none !important; }
+.sl-manager-workspace .manager-layout { display: block; }
+.sl-manager-workspace .manager-nav {
+  position: sticky; top: 0; z-index: 5;
+  display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none;
+  margin: 0 0 18px; padding: 0;
+  background: #f7f6f5; border-bottom: 1px solid #dfdce0;
+}
+.sl-manager-workspace .manager-nav::-webkit-scrollbar { display: none; }
+.sl-manager-workspace .manager-nav a {
+  position: relative; flex: none; min-height: 46px; padding: 0 16px;
+  border: 0; border-radius: 0; background: transparent;
+  font: 600 .92rem/1 "Onest", "Segoe UI", system-ui, sans-serif; color: #5a5762;
+  transition: color .15s;
+}
+.sl-manager-workspace .manager-nav a::after {
+  content: ""; position: absolute; left: 12px; right: 12px; bottom: -1px; height: 2px;
+  background: var(--manager-accent); transform: scaleX(0); transform-origin: left;
+  transition: transform .18s ease-out;
+}
+.sl-manager-workspace .manager-nav a:hover { color: #272630; background: transparent; }
+.sl-manager-workspace .manager-nav a[aria-current] { color: #272630; background: transparent; border: 0; }
+.sl-manager-workspace .manager-nav a[aria-current]::after { transform: scaleX(1); }
+.sl-manager-workspace .manager-nav a:focus-visible { outline: 3px solid #b8203766; outline-offset: -3px; }
+.sl-manager-workspace .manager-content { display: block; animation: sl-tab-in .18s ease-out both; }
+.sl-manager-workspace h1 { letter-spacing: -.03em; font-weight: 700; }
+.sl-manager-workspace .panel.pad, .sl-manager-workspace .manager-login {
+  border: 1px solid #dfdce0; border-radius: 12px; box-shadow: none; background: #fff;
+}
+.sl-manager-workspace .manager-content button:not(.secondary) {
+  min-height: 40px; border-radius: 8px; background: var(--manager-accent); border-color: var(--manager-accent);
+  font: 600 .88rem/1.2 "Onest", "Segoe UI", system-ui, sans-serif;
+}
+.sl-manager-workspace .manager-content button.secondary { min-height: 40px; border-radius: 8px; font-family: inherit; font-weight: 600; }
+@keyframes sl-tab-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .sl-manager-workspace .manager-content { animation: none; } .sl-manager-workspace .manager-nav a::after { transition: none; } }

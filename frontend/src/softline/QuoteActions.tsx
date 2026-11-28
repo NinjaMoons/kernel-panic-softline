@@ -786,21 +786,7 @@ export function QuoteManager() {
     ...(journalEnabled ? [['metrics', 'Показатели']] : []),
   ];
   const [activeSection, setActiveSection] = useState('');
-  const sectionIds = sections.map(([id]) => id).join(',');
-  useEffect(() => {
-    if (!authenticated) return;
-    const ids = sectionIds.split(',');
-    function trackScroll() {
-      const current = ids.filter(id => {
-        const section = document.getElementById('manager-' + id);
-        return section && section.getBoundingClientRect().top <= 110;
-      });
-      setActiveSection(current.length ? current[current.length - 1] : ids[0]);
-    }
-    trackScroll();
-    window.addEventListener('scroll', trackScroll, { passive: true });
-    return () => window.removeEventListener('scroll', trackScroll);
-  }, [authenticated, sectionIds]);
+  const shown = activeSection || sections[0][0];
 
   return <main className="sl-page sl-manager-workspace">
     <header className="manager-top">
@@ -818,22 +804,14 @@ export function QuoteManager() {
     </section> : <div className="manager-layout">
       <nav className="manager-nav" aria-label="Разделы кабинета">
         {sections.map(([id, name]) => <a key={id} href={'#manager-' + id}
-          aria-current={(activeSection || sections[0][0]) === id ? 'location' : undefined}
-          onClick={event => {
-            const target = document.getElementById('manager-' + id);
-            if (target) {
-              event.preventDefault();
-              target.scrollIntoView({ block: 'start' });
-              target.focus({ preventScroll: true });
-              setActiveSection(id);
-            }
-          }}>{name}</a>)}
+          aria-current={shown === id ? 'location' : undefined}
+          onClick={event => { event.preventDefault(); setActiveSection(id); }}>{name}</a>)}
       </nav>
       <div className="manager-content">
-        {inboxEnabled && <div id="manager-inbox" tabIndex={-1}><ManagerInbox version={gapsVersion}
+        {inboxEnabled && <div id="manager-inbox" hidden={shown !== 'inbox'} tabIndex={-1}><ManagerInbox version={gapsVersion}
           onReplied={() => setGapsVersion(v => v + 1)}
           renderCase={(id, done) => <ClientReply key={id} eventId={id} showGoal onReplied={done} />} /></div>}
-        <section id="manager-quotes" tabIndex={-1} aria-label="Очередь уточнений" className="panel pad">
+        <section id="manager-quotes" hidden={shown !== 'quotes'} tabIndex={-1} aria-label="Очередь уточнений" className="panel pad">
           <div className="manager-section-heading"><h2>Заявки на КП</h2>
             <button type="button" className="secondary" onClick={() => void refresh()}>Обновить очередь</button>
           </div>
@@ -848,7 +826,7 @@ export function QuoteManager() {
             <li key={i}>{entry}</li>)}</ul>}
         </details>)}
         </section>
-        {journalEnabled && <section id="manager-journal" tabIndex={-1} aria-label="Журнал консультаций" className="panel pad">
+        {journalEnabled && <section id="manager-journal" hidden={shown !== 'journal'} tabIndex={-1} aria-label="Журнал консультаций" className="panel pad">
       <h2>Журнал консультаций</h2>
       <button type="button" className="secondary" onClick={() => void refreshJournal()}>Загрузить записи</button>
       {journal?.length === 0 && <p>Записей пока нет.</p>}
@@ -863,11 +841,11 @@ export function QuoteManager() {
           onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
       </>}</JournalDetails>)}
         </section>}
-        {journalEnabled && <div id="manager-repeated" tabIndex={-1}><RepeatedCatalogGaps refreshVersion={gapsVersion}
+        {journalEnabled && <div id="manager-repeated" hidden={shown !== 'repeated'} tabIndex={-1}><RepeatedCatalogGaps refreshVersion={gapsVersion}
           renderCase={(id, onSaved) => <ClientReply key={id} eventId={id} showGoal
             onReplied={() => { onSaved(); setGapsVersion(v => v + 1); }} />} /></div>}
-        {knowledgeEnabled && <div id="manager-knowledge" tabIndex={-1}><KnowledgeReview eventId={draftEvent} sourceQueueEnabled={reviewQueueEnabled} /></div>}
-        {journalEnabled && <div id="manager-metrics" tabIndex={-1}><PilotMetrics /></div>}
+        {knowledgeEnabled && <div id="manager-knowledge" hidden={shown !== 'knowledge'} tabIndex={-1}><KnowledgeReview eventId={draftEvent} sourceQueueEnabled={reviewQueueEnabled} /></div>}
+        {journalEnabled && <div id="manager-metrics" hidden={shown !== 'metrics'} tabIndex={-1}><PilotMetrics /></div>}
       </div>
     </div>}
   </main>;
@@ -876,3 +854,4 @@ import { KnowledgeReview } from './KnowledgeReview';
 import { PilotMetrics } from './PilotMetrics';
 import { ManagerInbox } from './ManagerInbox';
 import './managerWorkspace.css';
+import './managerTabs.css';
