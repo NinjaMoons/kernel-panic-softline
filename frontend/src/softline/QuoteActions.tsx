@@ -508,6 +508,16 @@ function ClientReply({ eventId, onReplied, showGoal }: { eventId: string; onRepl
   </form>;
 }
 
+function JournalDetails({ title, children }: {
+  title: string; children: (opened: boolean) => React.ReactNode;
+}) {
+  const [opened, setOpened] = useState(false);
+  return <details onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
+    <summary>{title}</summary>
+    {children(opened)}
+  </details>;
+}
+
 export function QuoteManager() {
   const [authenticated, setAuthenticated] = useState(false);
   const [password, setPassword] = useState('');
@@ -632,16 +642,16 @@ export function QuoteManager() {
       <h2>Журнал консультаций</h2>
       <button type="button" className="secondary" onClick={() => void refreshJournal()}>Загрузить записи</button>
       {journal?.length === 0 && <p>Записей пока нет.</p>}
-      {journal?.map(event => <details key={event.event_id}>
-        <summary>{event.outcome === 'manager_reply' ? 'Ответ менеджера' : event.question}</summary>
+      {journal?.map(event => <JournalDetails key={event.event_id}
+        title={event.outcome === 'manager_reply' ? 'Ответ менеджера' : event.question}>{opened => <>
         <p>{event.answer || 'Ответ не был сформирован.'}</p>
         <p>{new Date(event.created_at).toLocaleString('ru-RU')} · {event.outcome}</p>
         {event.sources.map((source, i) =>
           <p key={i}>Источник {source.offer_id || 'справка'} · {source.revision || 'версия не указана'}</p>)}
-        {event.outcome === 'manager_request' && <ClientReply eventId={event.event_id} onReplied={() => setGapsVersion(v => v + 1)} />}
+        {opened && event.outcome === 'manager_request' && <ClientReply eventId={event.event_id} onReplied={() => setGapsVersion(v => v + 1)} />}
         {knowledgeEnabled && event.outcome === 'manager_request' && <button type="button"
           onClick={() => selectDraftEvent(event.event_id)}>Подготовить ответ для справки</button>}
-      </details>)}
+      </>}</JournalDetails>)}
     </section>}
     {authenticated && journalEnabled && <PilotMetrics />}
     {authenticated && knowledgeEnabled && <KnowledgeReview eventId={draftEvent} />}
