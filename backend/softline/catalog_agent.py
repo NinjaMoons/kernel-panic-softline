@@ -554,6 +554,19 @@ class CatalogAgent:
             amended = None
         inputs = [{"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
         assessments, drafts, seen = {}, {}, set()
+        native_price_reads = {}
+        def price_recovery(status):
+            if amended or pending_quote or drafts or not native_price_reads:
+                return None
+            from .price_advisory import recover_price
+            result = recover_price(evidence, message, native_price_reads, selected_offer_id, failure=status != "clarify")
+            if result is not None:
+                if check_active is not None:
+                    check_active()
+                trace.update(model_status=status, answer_assembly="server_price_recovery")
+                return result, trace
+            return None
+
         handoff = False
         started = perf_counter()
         try:
@@ -633,6 +646,8 @@ class CatalogAgent:
                     break
                 if not turn.calls:
                     answer = Final.model_validate_json(turn.text)
+                    if answer.action == "clarify" and (recovered := price_recovery("clarify")):
+                        return recovered
                     if amended:
                         ref = "catalog:" + amended
                         native = (answer.ref == ref and answer.action in {"fact", "recommend"}
@@ -717,6 +732,8 @@ class CatalogAgent:
                         observation = evidence.search(**args)
                     elif name == "read":
                         observation = evidence.read(**args)
+                        if args["field"] == "/price" and observation["status"] in {"verified", "unknown", "restricted"}:
+                            native_price_reads[args["ref"]] = observation
                         if observation["status"] == "verified" and args["ref"] in assessments:
                             # read invalidates EvidenceTools' verified state for this reference.
                             assessments.pop(args["ref"])
@@ -768,6 +785,9 @@ class CatalogAgent:
             if check_active is not None:
                 check_active()
             return self._support(message, support, previous, trace)
+        if trace.get("model_status") not in {"outbound_blocked", "content_filter", "refusal", "refused"}:
+            if recovered := price_recovery(trace["model_status"]):
+                return recovered
         return None, trace
 
     @staticmethod
@@ -861,6 +881,12 @@ class CatalogAgent:
             sources = {s["locator"]: s for s in fact["sources"]}
             for source in evidence.condition_sources(answer.ref, current):
                 sources.setdefault(source["locator"], source)
+            if "валюта" in fact.get("missing_fields", []):
+                # The tool may retain the numeric observation. An owner-facing receipt
+                # must not publish it as pricing evidence without an approved currency.
+                sources.pop("/price", None)
+                if not sources:
+                    sources["card"] = {"offer_id": row["offer_id"], "url": row["url"], "revision": evidence.revision}
             result["sources"] = list(sources.values())
         else:
             return None

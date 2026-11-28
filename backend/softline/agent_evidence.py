@@ -471,7 +471,8 @@ class EvidenceTools:
                 phrases.append(f"Цена по каталогу — {price.value} {currency.value}.")
             else:
                 missing.append("цена" if not price else "валюта")
-                phrases.append("Цена с валютой по доступным сведениям не подтверждена.")
+                phrases.append("Цена по карточке товара не подтверждена." if not price
+                               else "Валюта указанной в карточке цены не подтверждена.")
         if inquiry.stock and stock:
             facts.append(stock)
             availability = "доступная" if stock.value == "true" else "недоступная"
