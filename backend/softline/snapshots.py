@@ -270,6 +270,27 @@ def _verify_existing(path: Path, revision: str, digest: str) -> int:
     return count
 
 
+def _compact_binding(root: Path, revision: str) -> dict | None:
+    """Read the bounded digest pair written by explicit, verified storage migration."""
+    receipt = root / f"compact-{revision}.json"
+    try:
+        if _regular_index(receipt).st_size > POINTER_LIMIT:
+            raise ValueError("oversized binding")
+        with receipt.open("rb") as stream:
+            data = json.loads(stream.read(POINTER_LIMIT + 1))
+        pair = (data["v2"], data["v3"])
+        if (type(data["version"]) is not int or data["version"] != 1 or data["revision"] != revision
+                or type(data["count"]) is not int or data["count"] < 1
+                or not all(isinstance(d, str) and REVISION.fullmatch(d) for d in pair)
+                or pair[0] == pair[1] or data["preferred"] not in pair):
+            raise ValueError("invalid binding")
+        return data
+    except FileNotFoundError:
+        return None
+    except (KeyError, ValueError, TypeError, OSError) as error:
+        raise SnapshotError("Invalid catalog storage migration receipt") from error
+
+
 def _existing_snapshot(root: Path, revision: str) -> tuple[Path, str] | None:
     prefix = f"catalog-{revision}-"
     matches = []
@@ -277,8 +298,15 @@ def _existing_snapshot(root: Path, revision: str) -> tuple[Path, str] | None:
         digest = index.stem.removeprefix(prefix)
         if REVISION.fullmatch(digest):
             matches.append((index, digest))
-            if len(matches) > 1:
+            if len(matches) > 2:
                 raise SnapshotError("Multiple immutable indexes found for the same catalog revision")
+    if len(matches) == 2:
+        binding = _compact_binding(root, revision)
+        if not binding or {digest for _, digest in matches} != {binding["v2"], binding["v3"]}:
+            raise SnapshotError("Multiple immutable indexes found for the same catalog revision")
+        for path, digest in matches:
+            _verify_digest(path, digest, _closed_index(path))
+        return next(entry for entry in matches if entry[1] == binding["preferred"])
     return next(iter(matches), None)
 
 
