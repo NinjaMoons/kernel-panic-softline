@@ -13,7 +13,10 @@ from backend.knowledge_intel.adapters import Revision
 from backend.knowledge_intel.registry import stage_view
 
 from .enrichment_sources import build_anchor
-from .journal import _catalog_card_url
+from .enrichment_contract import content_digest
+from .journal import _catalog_card_url, _redact
+from .memory_layers import _COUNT_VALUE, _FIELDS, _PUBLIC_VALUES
+from .verified_catalog_fact import _public_fact
 
 
 _REASONS = ("unavailable", "changed")
@@ -48,11 +51,42 @@ def mount_review_source_queue(app, knowledge, access):
                     SELECT s.*, o.source_url, o.cluster_id, o.offer_id, o.catalog_revision AS origin_catalog_revision
                 """ + _PUBLISHED + " AND s.revision=?", (revision,)).fetchone()
                 if row is not None and (fact := _needs_review(memory, row)) is not None:
-                    return {**stage_view(db, row, knowledge.store.dataset), "catalog_fact": fact,
-                            "source_url": row["source_url"]}
+                    detail = {**stage_view(db, row, knowledge.store.dataset), "catalog_fact": fact,
+                              "source_url": row["source_url"]}
+                    comparison = _comparison(memory, row)
+                    if comparison:
+                        detail["source_comparison"] = comparison
+                    return detail
         raise HTTPException(404, "Карточки больше нет в очереди проверки.", headers={"Cache-Control": "no-store"})
 
     return review_queue
+
+
+def _comparison(memory, origin):
+    """Show the exact reviewed scalar and its verifiable replacement on the same card."""
+    retained = memory._candidates(origin["cluster_id"])
+    if not retained:
+        return None
+    source = retained[0]["source"]
+    sku, field, before = source["offer_id"], source["locator"], source["value"]
+    if (field not in _FIELDS or sku != origin["offer_id"] or source["url"] != origin["source_url"]
+            or source["revision"] != origin["origin_catalog_revision"] or not _catalog_card_url(source["url"], sku)
+            or not isinstance(before, str) or len(before) > 120 or _redact(before, 120) != before
+            or not _PUBLIC_VALUES.get(field, _COUNT_VALUE).fullmatch(before)
+            or source["content_sha256"] != content_digest(before)):
+        return None
+    result = {"reviewed": {"value": before, "revision": source["revision"]}, "current": None}
+    try:
+        catalog = memory.catalog()
+        current = catalog.get(sku)
+        if current and current.get("url") == source["url"]:
+            revision = catalog.manifest()["revision"]
+            anchor = _public_fact(current, field, revision)
+            if anchor and _redact(anchor.value, 120) == anchor.value:
+                result["current"] = {"value": anchor.value, "revision": revision}
+    except (sqlite3.Error, OSError, TypeError, ValueError, KeyError):
+        pass
+    return result
 
 
 def queue(knowledge) -> dict:
