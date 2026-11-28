@@ -74,7 +74,8 @@ def create_demo(root: Path, directory: Path):
         IK5_SOFTLINE_JOURNAL="1", IK5_SOFTLINE_JOURNAL_DB=str(state / "journal.sqlite3"),
         IK5_SOFTLINE_QUOTE="1", IK5_SOFTLINE_QUOTE_DB=str(state / "quotes.sqlite3"),
         IK5_SOFTLINE_KNOWLEDGE="1", IK5_SOFTLINE_KNOWLEDGE_DB=str(state / "knowledge.sqlite3"),
-        IK5_SOFTLINE_SESSION_CONTINUATION="1",
+        IK5_SOFTLINE_SESSION_CONTINUATION="1", IK5_SOFTLINE_SESSION_MEMORY="1",
+        IK5_SOFTLINE_SESSION_WORKER_SECONDS="1", IK5_SOFTLINE_REVIEWED_MEMORY="1",
         IK5_MANAGER_PASSWORD=(state / "manager-password.txt").read_text("ascii").strip(),
     )
     app = contest_profile(root)
