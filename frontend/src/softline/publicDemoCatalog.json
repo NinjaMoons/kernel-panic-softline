@@ -1,0 +1,66 @@
+{
+  "revision": "synthetic-r610-evidence-v1-a",
+  "offers": [
+    {
+      "offer_id": "DEMO-ORBIT",
+      "name": "Планетарий — программа подготовки карт звёздного неба",
+      "vendor": "Учебный каталог",
+      "available": true,
+      "price": "1250.00",
+      "currency": "RUB",
+      "url": "https://store.softline.ru/r610-fixture/demo-orbit/",
+      "version": "7.14",
+      "attrs": {
+        "Операционная система": "Linux, Windows",
+        "Тип лицензии": "Новая лицензия",
+        "К-во пользователей": "20",
+        "Срок действия": "12 месяцев",
+        "Единица лицензирования": "пользователь"
+      }
+    },
+    {
+      "offer_id": "DEMO-NO-PRICE",
+      "name": "Учебный редактор лицензий",
+      "vendor": "Учебный каталог",
+      "available": true,
+      "price": null,
+      "currency": "RUB",
+      "url": "https://store.softline.ru/r610-fixture/demo-no-price/"
+    },
+    {
+      "offer_id": "DEMO-NO-STOCK",
+      "name": "Учебный визуализатор",
+      "vendor": "Учебный каталог",
+      "available": false,
+      "price": "490.00",
+      "currency": "RUB",
+      "url": "https://store.softline.ru/r610-fixture/demo-no-stock/"
+    },
+    {
+      "offer_id": "DEMO-DEVICE",
+      "name": "Учебное продление для настольного устройства",
+      "vendor": "Учебный каталог",
+      "available": true,
+      "price": "1250.00",
+      "currency": "RUB",
+      "url": "https://store.softline.ru/r610-fixture/demo-device/",
+      "attrs": {
+        "Тип лицензии": "Продление",
+        "К-во устройств": "20",
+        "Единица лицензирования": "устройство"
+      }
+    },
+    {
+      "offer_id": "DEMO-MAIL",
+      "name": "Учебная защита почты",
+      "vendor": "Учебный каталог",
+      "available": true,
+      "price": "1250.00",
+      "currency": "RUB",
+      "url": "https://store.softline.ru/r610-fixture/demo-mail/",
+      "attrs": {
+        "Тип продукта": "Защита почты"
+      }
+    }
+  ]
+}
