@@ -31,6 +31,7 @@ from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact, saved_receipt
 from .owner_case_status import lookup as owner_case_status
+from .office_family import office_family_actions
 from .planner_routing import after_denial, cloud_history, exportable_fact, hosted_did_not_call, policy_stamp
 from .mail_scope import mail_attachment_reply
 from .manager_case import ManagerCases, SoftlineOperatorCommand
@@ -93,6 +94,8 @@ def _clarification_actions(state):
         return goal_actions(pending, first=state["clarification"] == "goal_priority")
     if state["clarification"] == "mail_attachment" and (attachment := mail_attachment_reply(state["requirements"])):
         return attachment.actions
+    if state["clarification"] == "office_family" and state["query"] == "microsoft office":
+        return office_family_actions(state["requirements"])
     if state["clarification"] == "pdf_scope" and (pdf := pdf_request(state["requirements"])):
         if not (pdf.domestic or pdf.signing or pdf.other_constraints):
             if pdf.platforms == ("windows",):
