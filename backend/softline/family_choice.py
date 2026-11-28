@@ -79,6 +79,18 @@ def _same_group(rows, name):
                     for row in rows))
 
 
+def _choice_actions(rows, facts, field):
+    """Show which of the current catalog cards each answer would keep."""
+    groups = {}
+    for row, values in zip(rows, facts):
+        label = values[field]
+        if not label:
+            return []
+        group = groups.setdefault(_fold(label), {"label": label, "message": label, "matching_offers": []})
+        group["matching_offers"].append({"id": row["offer_id"], "name": row["name"]})
+    return [groups[key] for key in sorted(groups)] if 2 <= len(groups) <= 4 else []
+
+
 def _shortlist(rows, facts, *, name, state, render):
     state.update(path="A", query=name, candidate_ids=[row["offer_id"] for row in rows], selected_offer_id=None,
                  clarification="")
@@ -102,7 +114,7 @@ def _shortlist(rows, facts, *, name, state, render):
     labels = [options[k] for k in sorted(options)]
     answer = f"В показанных карточках указаны разные варианты. {_QUESTIONS[key]} — " + " или ".join(labels) + "?"
     result = render(answer, state, "A", "clarify", rows)
-    result["actions"] = [{"label": value, "message": value} for value in labels]
+    result["actions"] = _choice_actions(rows, facts, key)
     return result
 
 
@@ -147,12 +159,7 @@ def resume_actions(catalog, state, offer_ids):
     rows = _retained_rows(catalog, offer_ids)
     if not _same_group(rows, state["query"]) or rows[0]["source_revision"] != pending["revision"]:
         return []
-    options = [_options(row)[pending["field"]] for row in rows]
-    if not all(options):
-        return []
-    labels = {_fold(value): value for value in options}
-    return ([{"label": labels[key], "message": labels[key]} for key in sorted(labels)]
-            if 2 <= len(labels) <= 4 else [])
+    return _choice_actions(rows, [_options(row) for row in rows], pending["field"])
 
 
 def turn(catalog, text, current, *, named_spans, render, limit):
