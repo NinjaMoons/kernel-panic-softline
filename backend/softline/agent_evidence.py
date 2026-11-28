@@ -453,6 +453,10 @@ class EvidenceTools:
                      "offer_id": "Артикул каталога", "vendor_code": "Артикул производителя"}.get(key, key)
             display = {"true": "да", "false": "нет"}.get(value, value) if field == "/available" else value
             answer = f"{label}: {display}."
+            if field == "/version":
+                from .version_term import version_term_note
+                if note := version_term_note(self.rows[ref], value, question):
+                    answer += " " + note
         sources = [{"offer_id": item.evidence.scope.offer_id, **_observation(item)["source"], "value": item.value}
                    for item in facts]
         result = {"answer": answer, "status": status, "sources": sources}

@@ -954,6 +954,17 @@ def _unconfirmed_catalog_entitlements(state: dict[str, Any], entitlements: tuple
 
 
 def _answer_question(
+    message: str, state: dict[str, Any], offer: Offer, *, exact_field: str | None = None, catalog=None,
+) -> dict[str, Any]:
+    from .version_term import explain_rules_version
+
+    result = _answer_card_fields(message, state, offer, exact_field=exact_field)
+    if catalog is not None:
+        explain_rules_version(catalog, message, result)
+    return result
+
+
+def _answer_card_fields(
     message: str, state: dict[str, Any], offer: Offer, *, exact_field: str | None = None,
 ) -> dict[str, Any]:
     text = _clean(message)
@@ -2410,7 +2421,7 @@ def _consult_single(
                 return _result("Позиция больше не подтверждается в каталоге. Уточните артикул.",
                                current, "C", "unknown")
             current["selected_offer_id"] = referenced
-            return _answer_question(text, current, offer)
+            return _answer_question(text, current, offer, catalog=catalog)
     if not product_hint and (selected := exact_selection or current["selected_offer_id"]):
         if question := _selected_catalog_fact(text):
             return _answer_selected_catalog_fact(catalog, current, selected, question)
@@ -2525,7 +2536,7 @@ def _consult_single(
                 result["evaluated_offer_id"] = selected["offer_id"]
                 return result
             current["selected_offer_id"] = previous_id
-            return _answer_question(referenced_wording if referenced_fact else text, current, selected, exact_field=exact_field)
+            return _answer_question(referenced_wording if referenced_fact else text, current, selected, exact_field=exact_field, catalog=catalog)
     if referenced_fact:
         if previous_id:
             current.update(selected_offer_id=None, candidate_ids=[])
@@ -2758,7 +2769,7 @@ def _consult_single(
         if not devices:
             current["selected_offer_id"] = rows[0]["offer_id"]
         if fact_question:
-            return _answer_question(text, current, rows[0], exact_field=exact_field)
+            return _answer_question(text, current, rows[0], exact_field=exact_field, catalog=catalog)
     elif fact_question:
         return _result("В каталоге есть несколько позиций. Выберите артикул для точного ответа.", current, "C", "clarify", rows)
     answer = f"Найдено позиций в каталоге — {len(rows)}."
