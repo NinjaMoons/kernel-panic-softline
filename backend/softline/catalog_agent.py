@@ -173,7 +173,8 @@ def catalog_agent_from_env():
                                expected_digest=os.getenv("IK5_SOFTLINE_OLLAMA_DIGEST"),
                                retry_missing_native=os.getenv("IK5_SOFTLINE_OLLAMA_NATIVE_RETRY") == "1",
                                guide_exact_facts=discovery,
-                               direct_fields=os.getenv("IK5_SOFTLINE_OLLAMA_DIRECT_FIELDS") == "1")
+                               direct_fields=os.getenv("IK5_SOFTLINE_OLLAMA_DIRECT_FIELDS") == "1",
+                               schema_actions=os.getenv("IK5_SOFTLINE_OLLAMA_SCHEMA_ACTIONS") == "1")
         if discovery:
             policy = LocalDiscovery(provider, os.getenv("IK5_SOFTLINE_LOCAL_REVISION", ""))
         return CatalogAgent(provider, None, None, policy)
@@ -491,6 +492,7 @@ class CatalogAgent:
         from .journal import _tool_observation
 
         local = getattr(self.provider, "profile", "") == "ollama"
+        applied_mode = "open_weight_agent" if local else "api_agent"
         trace = {"mode": "open_weight_degraded" if local else "api_degraded",
                  "provider": self.provider_name, "model_applied": False, "model_calls": 0,
                  "model": getattr(self.provider, "model", None), "reasoning": getattr(self.provider, "effort", None),
@@ -574,6 +576,11 @@ class CatalogAgent:
                                                        SUPPORT_TOOLS, tool_choice=choice)
                 else:
                     body = self.provider.build_request(prompt, inputs, TOOLS, text_format=FORMAT)
+                    if local:
+                        from .ollama_schema_actions import SchemaActionRequest
+                        if isinstance(body, SchemaActionRequest):
+                            trace["mode"] = "open_weight_schema_degraded"
+                            applied_mode = "open_weight_schema_agent"
                 attempt = None if local else self.budget.reserve(
                     body, max_output_tokens=self.provider.max_output_tokens, rates=self.rates,
                     provider=self.provider_name, model=getattr(self.provider, "model", None),
@@ -659,7 +666,7 @@ class CatalogAgent:
                             if safe := _tool_observation("check", "server_check", result["assessment"]):
                                 trace["tool_observations"].append(safe)
                         if native:
-                            trace.update(model_status="ok", mode="open_weight_agent" if local else "api_agent",
+                            trace.update(model_status="ok", mode=applied_mode,
                                          model_applied=True)
                         else:
                             trace["model_status"] = "unverified_plan"
@@ -702,7 +709,7 @@ class CatalogAgent:
                     if result is None:
                         trace["model_status"] = "unverified_plan"
                         break
-                    trace.update(model_status="ok", mode="open_weight_agent" if local else "api_agent", model_applied=True)
+                    trace.update(model_status="ok", mode=applied_mode, model_applied=True)
                     return result, trace
                 if len(trace["tool_names"]) + len(turn.calls) > MAX_STEPS:
                     trace["model_status"] = "round_limit"
@@ -786,7 +793,7 @@ class CatalogAgent:
                             evidence, message, observation, selected=selected_offer_id))):
                     sku = evidence.rows[observation["ref"]]["offer_id"]
                     result = _render_checked_fit(sku, needs, observation, sources, amended=False)
-                    trace.update(model_status="ok", mode="open_weight_agent" if local else "api_agent",
+                    trace.update(model_status="ok", mode=applied_mode,
                                  model_applied=True, answer_assembly="server_from_native_check")
                     return result, trace
                 inputs = turn.next_input(inputs, {call.call_id: observation})

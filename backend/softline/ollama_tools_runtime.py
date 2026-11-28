@@ -11,6 +11,7 @@ import httpx
 
 from backend.metrics import Usage
 from .responses_runtime import NativeCall, ResponsesError, ResponseTurn, function_tool
+from .ollama_schema_actions import SchemaActionRequest, build_schema_request, decode_schema_action
 
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}")
@@ -93,7 +94,7 @@ class OllamaTools:
 
     def __init__(self, model, *, port=11434, expected_digest=None, max_output_tokens=256, timeout=120,
                  transport: httpx.BaseTransport | None = None, retry_missing_native=False, guide_exact_facts=False,
-                 direct_fields=False):
+                 direct_fields=False, schema_actions=False):
         if (not isinstance(model, str) or not _NAME.fullmatch(model) or "cloud" in model.casefold()
                 or model.startswith(("/", ".")) or "//" in model or ".." in model):
             raise ValueError("invalid_local_model")
@@ -108,6 +109,7 @@ class OllamaTools:
         self.retry_missing_native = retry_missing_native
         self.guide_exact_facts = guide_exact_facts
         self.direct_fields = direct_fields
+        self.schema_actions = schema_actions
         self.max_output_tokens = max_output_tokens
         self.expected_digest = expected_digest
         self.active_digest = None
@@ -140,6 +142,10 @@ class OllamaTools:
                 declarations.append({"type": "function", "function": {"name": _FINAL,
                                      "description": "Return the structured final answer to the client.",
                                      "parameters": _compact_schema(text_format["schema"])}})
+        if self.schema_actions:
+            body = build_schema_request(self.model, input_items, text_format, tools, self.max_output_tokens)
+            if body is not None:
+                return body
         if self.guide_exact_facts and text_format and text_format.get("name") == "consult_outcome":
             from .ollama_exact_fact import exact_fact_step
             stage = exact_fact_step(input_items, text_format)
@@ -185,7 +191,8 @@ class OllamaTools:
                     supported = (info.get("thinking") or {}).get("values") or []
                     if not any(value is False for value in supported):
                         wire = {k: v for k, v in body.items() if k != "think"}
-                result = _response_json(client.post("/api/chat", json=wire))
+                timeout = min(self.timeout, 65) if isinstance(body, SchemaActionRequest) else self.timeout
+                result = _response_json(client.post("/api/chat", json=wire, timeout=timeout))
         except httpx.TimeoutException:
             raise ResponsesError("timeout") from None
         except httpx.RequestError:
@@ -202,6 +209,8 @@ class OllamaTools:
         message = result.get("message")
         if not isinstance(message, dict) or message.get("role") != "assistant":
             raise ResponsesError("invalid_response", usage=usage)
+        if isinstance(body, SchemaActionRequest):
+            return decode_schema_action(message, usage, OllamaTurn)
         calls = message.get("tool_calls", [])
         if not isinstance(calls, list) or len(calls) > 1:
             raise ResponsesError("invalid_tool_call", usage=usage)

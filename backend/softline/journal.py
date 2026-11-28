@@ -50,7 +50,8 @@ _TELEMETRY = {
                              "remote_protocol", "proxy", "connect", "read", "write", "network", "http_5xx",
                              "unsupported_batch", "duplicate_call_id"},
     "mode": {"catalog_rules", "catalog_verified_fact", "local_model", "model_fallback", "reviewed_knowledge", "reviewed_memory", "question_hint", "owner_case_status",
-             "api_agent", "api_degraded", "open_weight_agent", "open_weight_degraded"},
+             "api_agent", "api_degraded", "open_weight_agent", "open_weight_degraded",
+             "open_weight_schema_agent", "open_weight_schema_degraded"},
     "model_status": {
         "busy", "cooldown", "timeout", "private_input", "ok", "invalid", "provider_or_schema_error",
         "unverified_plan", "clarify", "unconfirmed",
