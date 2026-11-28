@@ -599,6 +599,13 @@ class CatalogAgent:
                 trace.update(provider_request_id=turn.request_id, provider_response_id=turn.response_id)
                 if not local and cost is None:
                     raise BudgetStop("unresolved_usage")
+                if local and (turn.reason == "missing_native_call" or trace.get("native_retry_count")):
+                    from .ollama_tools_runtime import NATIVE_RETRY_GUIDANCE
+                    prompt = prompt.removesuffix(NATIVE_RETRY_GUIDANCE)
+                    if turn.reason == "missing_native_call" and not trace.get("native_retry_count") and step + 1 < MAX_STEPS:
+                        trace["native_retry_count"] = 1
+                        prompt += NATIVE_RETRY_GUIDANCE
+                        continue
                 if turn.status != "completed":
                     trace["model_status"] = "incomplete"
                     break

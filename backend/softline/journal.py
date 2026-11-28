@@ -218,6 +218,7 @@ def _approved_telemetry(raw):
     return {
         **{key: _enum(raw.get(key), choices) for key, choices in _TELEMETRY.items()},
         **{key: _count(raw.get(key)) for key in ("retrieval_calls", "model_calls", "input_tokens", "output_tokens")},
+        **({"native_retry_count": 1} if raw.get("provider") == "ollama" and type(raw.get("native_retry_count")) is int and raw["native_retry_count"] == 1 else {}),
         **{key: _milliseconds(raw.get(key)) for key in ("retrieval_ms", "model_ms", "elapsed_ms")},
         "model": _identifier(raw.get("model")),
         "provider_cost_usd": _cost(raw.get("provider_cost_usd")),
