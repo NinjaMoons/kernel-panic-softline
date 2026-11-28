@@ -113,3 +113,15 @@
   .sl-client-workspace .sl-offer, .sl-client-workspace .sl-assessment { animation: none; }
   .sl-client-workspace .sl-offer button { transition: none; }
 }
+
+/* ——— плашка сотрудничества внизу страницы: Softline × KERNEL PANIC ———
+   Чистый CSS без изменения разметки; логотип Softline используется по официальному разрешению организатора (ответ №98). */
+.sl-client-workspace::after {
+  content: "";
+  display: block;
+  height: 96px;
+  margin-top: 40px;
+  border-top: 1px solid var(--sl-line);
+  background: url("./brand/partnership.webp") center / contain no-repeat;
+}
+@media (max-width: 560px) { .sl-client-workspace::after { height: 64px; margin-top: 28px; } }
