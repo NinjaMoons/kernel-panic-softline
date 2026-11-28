@@ -1,32 +1,4 @@
-"""Hand one definitive missing catalog code to the existing manager ladder.
-
-Rules consultation answers an absent exact code with another clarification and
-does not open a manager case. This fail-safe applies only when the current
-snapshot's ``exact_identifier`` read is empty for both the literal code and its
-normalized key. A product name, a second code, an uncertain question, a
-malformed token, or a normalized twin keeps the original answer. The function
-does not search names or substrings, and it does not invent a product, a stock
-figure, or a price.
-
-The shared router is intentionally not modified. In ``backend/softline/api.py``,
-inside ``build_turn``, on the rules branch (the ``else`` after a knowledge miss),
-immediately after the ``describe_selected_quote(...)`` call and before
-``if agent is not None``, call::
-
-    from .missing_sku_handoff import missing_sku_handoff
-    if mode == "catalog_rules" and not planning.get("model_applied"):
-        missing_sku_handoff(
-            measured, body.message, result,
-            manager_available=journal is not None and quote_enabled,
-        )
-
-``measured`` is the ``TimedCatalog`` already opened for that turn.
-``manager_available`` is the protected journal together with the manager screen
-(``IK5_SOFTLINE_JOURNAL=1`` and ``IK5_SOFTLINE_QUOTE=1``, the same pair that
-sets ``features.manager_inbox``). The function only sets ``escalate`` on the
-result. ``consultation`` already stores one owner-scoped ``manager_request``,
-and a repeated ``request_id`` returns that same event.
-"""
+"""Escalate one explicit missing catalog identifier after checking the current snapshot."""
 
 import re
 import sqlite3

@@ -19,6 +19,7 @@ from backend.support_workflow.resolver import InvalidTransition, RevisionConflic
 
 from .accounting_family import accounting_request
 from .availability_inquiry import COMMAND as AVAILABILITY_INQUIRY, availability_inquiry
+from .missing_sku_handoff import missing_sku_handoff
 from .agent_evidence import assess_rules_selection, cite_rules_fact, exact_sku_license_fallback
 from .catalog_agent import CatalogAgent, _REQUEST_QUOTE, catalog_agent_from_env, requirements as agent_requirements
 from .chat_history import mount_chat_history
@@ -619,6 +620,9 @@ def contest_profile(root: Path):
                 if needs:
                     assess_rules_selection(measured, result, needs)
                     exact_sku_license_fallback(measured, result, body.message, needs)
+                if mode == "catalog_rules" and not planning.get("model_applied") and not selected:
+                    missing_sku_handoff(measured, body.message, result,
+                                        manager_available=journal is not None and quote_enabled)
                 previous_decision = state.get("decision") if isinstance(state, dict) else None
                 apply_decision(result, body.message, previous_decision if isinstance(previous_decision, dict) else None)
                 if (mode == "catalog_rules" and quote_enabled and _REQUEST_QUOTE.search(body.message)
