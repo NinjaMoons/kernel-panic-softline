@@ -65,11 +65,11 @@ def _private_requirement_handoff(state):
     }
 
 
-def _continuation_state(raw):
+def _continuation_state(raw, *, verified_pair=False):
     state = _state(raw)
     pending = state.get("deferred_goals", {})
     text_fields = (state["query"], state["requirements"], *pending.values())
-    if not any(text_fields) or any(_redact(text, len(text)) != text for text in text_fields):
+    if (not verified_pair and not any(text_fields)) or any(_redact(text, len(text)) != text for text in text_fields):
         return None
     if state["clarification"] not in {
         "backup_local", "device_budget", "device_scope", "device_unit", "file_history", "goal", "goal_priority",
@@ -303,7 +303,7 @@ def contest_profile(root: Path):
                 continuation = journal.latest_continuation(journal_owner(request), session_id)
                 if continuation is None or continuation.get("revision") != catalog().manifest()["revision"]:
                     return None
-                state = _continuation_state(continuation.get("state"))
+                state = _continuation_state(continuation.get("state"), verified_pair=bool(continuation.get("comparison_basis")))
                 if state is None:
                     return None
                 result = {"event_id": continuation["event_id"], "state": state}
@@ -592,13 +592,17 @@ def contest_profile(root: Path):
         if hosted and agent.policy.approves(body.message, (measured or catalog()).manifest()["revision"]):
             result["hosted_requirements"] = {"policy": hosted_policy, "values": wire_needs}
         continuation = None
-        if continuation_enabled and measured is not None and (saved_state := _continuation_state(result["state"])):
+        if continuation_enabled and measured is not None:
             try:
-                continuation = {"revision": measured.manifest()["revision"], "state": saved_state}
-                if owner_session and (basis := comparison_resume.capture(
-                        journal, owner_session, result, body.message, continuation["revision"])):
-                    continuation["comparison_basis"] = basis
-                if saved_state.get("family_choice") and result["status"] == "clarify":
+                revision = measured.manifest()["revision"]
+                basis = (comparison_resume.capture(journal, owner_session, result, body.message, revision)
+                         if owner_session else None)
+                saved_state = _continuation_state(result["state"], verified_pair=bool(basis))
+                if saved_state is not None:
+                    continuation = {"revision": revision, "state": saved_state}
+                    if basis:
+                        continuation["comparison_basis"] = basis
+                if continuation and saved_state.get("family_choice") and result["status"] == "clarify":
                     # Only server-rendered sources are eligible for an owner-scoped resumption.
                     refs = [src["offer_id"] for src in result.get("sources", [])
                             if src.get("url") and src.get("revision") == continuation["revision"]]

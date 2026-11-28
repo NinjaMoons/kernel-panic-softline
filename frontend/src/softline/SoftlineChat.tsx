@@ -839,9 +839,9 @@ export function SoftlineChat() {
     && candidatePosition(state, selection.offer_id) !== undefined ? selection.offer_id : undefined;
   const showQuote = Boolean(latestTurn?.response.features?.quote) || (quoteEnabled && Boolean(quoteReceiptId));
   const actions = Array.isArray(latestTurn?.response.actions)
-    ? latestTurn.response.actions.slice(0, 2).filter(action =>
+    ? latestTurn.response.actions.filter(action =>
         typeof action?.label === 'string' && action.label.trim()
-        && typeof action.message === 'string' && action.message.trim() && action.message.length <= 1000)
+        && typeof action.message === 'string' && action.message.trim() && action.message.length <= 1000).slice(0, 6)
     : [];
 
   return <main className="sl-page">

@@ -1,7 +1,7 @@
 """Private continuation of a pair actually shown to the owner, without persisting an offer action."""
 
 from .catalog_comparison import ComparisonChoice, check_purchase_pair, comparison_choice
-from .consultation import _state
+from .consultation import _answer_comparison_choice, _state
 
 RECHECK = "Перепроверить сравнение по текущему каталогу"
 ACTION = {"label": "Перепроверить сравнение", "message": RECHECK}
@@ -32,7 +32,7 @@ def capture(journal, owner_session, result, message, revision):
         if ([s.get("offer_id") for s in refs] == ids
                 and all(position <= len(shown) and shown[position - 1] == sku for sku, position in zip(ids, positions))
                 and all((s["offer_id"], s.get("url"), revision) in sources and s.get("revision") == revision for s in refs)):
-            return pair
+            return {**pair, "displayed_ids": shown}
         return None
     saved = journal.latest_continuation(*owner_session) or {}
     prior = saved.get("comparison_basis") or {}
@@ -41,6 +41,10 @@ def capture(journal, owner_session, result, message, revision):
     choice = comparison_choice(message)
     if choice is None:
         return None
+    if (choice.criterion == "new_seats" and type(choice.target) is int
+            and compared.get("seat_count") == choice.target
+            and prior.get("displayed_ids") == state["candidate_ids"]):
+        return {**pair, "displayed_ids": prior["displayed_ids"], "purchase": "new_seats", "seats": choice.target}
     if (message in _PURCHASE_MESSAGES and choice.criterion == "license_kind" and choice.target in {"new", "renewal"}
             and result["status"] == "answered" and result.get("actions")
             and any(s.get("content_sha256") and s.get("revision") == revision for s in result.get("sources", []))):
@@ -55,6 +59,16 @@ def recheck(catalog, saved):
     result = {"path": "C", "state": state, "offers": [], "sources": [], "actions": [], "status": "clarify",
               "answer": "Заново выберите две позиции и уточните все условия сравнения."}
     kind = basis.get("purchase")
+    if kind == "new_seats":
+        shown = basis.get("displayed_ids")
+        seats = basis.get("seats")
+        if (not isinstance(shown, list) or type(seats) is not int or not 1 <= seats <= 999999
+                or len(basis["ids"]) != 2 or len(basis["positions"]) != 2
+                or any(type(pos) is not int or not 1 <= pos <= len(shown) or shown[pos - 1] != sku
+                       for pos, sku in zip(basis["positions"], basis["ids"]))):
+            return result
+        state.update(candidate_ids=shown, compared_offers={"offer_ids": basis["ids"], "revision": saved["revision"]})
+        return _answer_comparison_choice(catalog, state, ComparisonChoice("new_seats", seats))
     if kind in {"new", "renewal"}:
         checked = check_purchase_pair(catalog, ComparisonChoice("license_kind", kind), basis["ids"],
                                       saved["revision"], basis["positions"])
