@@ -8,6 +8,8 @@ import re
 
 from backend.intent import fold
 
+from .agent_requirements import catalog_constraints
+
 
 _SEATS = re.compile(r"(\d{1,5})\s*(?:пользовател\w*|ящик\w*|мест\w*)")
 _FILES = re.compile(r"файл")
@@ -59,13 +61,24 @@ _LABELS = {
 
 
 def conditions(message: str, state: dict | None = None) -> dict:
-    text = fold(f"{message} {(state or {}).get('requirements') or ''}")
+    requirements = (state or {}).get("requirements") or ""
+    discovery = (state or {}).get("path") == "B" and isinstance(requirements, str) and bool(requirements)
+    # Discovery rechecks its normalized active requirements. The raw amendment can name the superseded OS.
+    text = fold(requirements if discovery else f"{message} {requirements}")
     seats = _SEATS.search(text)
+    count = int(seats.group(1)) if seats else None
     license_kind = "renewal" if "продлен" in text else "new" if re.search(r"первичн|нов(ая|ую|ый)", text) else None
     platform = "windows" if "windows" in text else None
+    if discovery:
+        parsed = catalog_constraints(text, {})
+        platform = parsed.get("platform")
+        if platform == "unresolved":
+            platform = None
+        if not (seats and "ящик" in seats.group()):
+            count = parsed.get("seats")
     return {
         "platform": platform,
-        "seats": int(seats.group(1)) if seats else None,
+        "seats": count,
         "license": license_kind,
         "mail": bool(_MAIL.search(text)),
         "files": bool(_FILES.search(text)),
@@ -76,7 +89,9 @@ def build_decision(message: str, result: dict) -> dict:
     state = result.get("state") if isinstance(result.get("state"), dict) else {}
     offers = result.get("offers") if isinstance(result.get("offers"), list) else []
     sources = result.get("sources") if isinstance(result.get("sources"), list) else []
-    kept = conditions(message, state)
+    # A different route can retain the previous discovery state so the buyer can resume it later.
+    active = {} if state.get("path") == "B" and result.get("path", "B") != "B" else state
+    kept = conditions(message, active)
     both = kept["mail"] and kept["files"]
     status = result.get("status")
     verdict = {"answered": "supported", "results": "feasible", "clarify": "clarify"}.get(status, "unknown")

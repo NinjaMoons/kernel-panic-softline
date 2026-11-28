@@ -10,7 +10,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from . import backup_scope, discovery_goals, family_choice, file_history, functional_discovery
-from . import license_devices, mail_scope, pdf_scope, photo_editing
+from . import license_devices, mail_scope, pdf_scope, photo_editing, platform_amendment
 from .accounting_family import AccountingRequest, accounting_request, matches_primary
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .commercial import after_sale_decision, card_attribute, commercial_policy
@@ -2423,8 +2423,21 @@ def _consult_single(
                 and current["clarification"] not in {"goal", "goal_priority"}
                 and not VM_HOST_CONTEXT.search(previous)):
             correction = _PLATFORM_CORRECTION_PREFIX.sub("", follow_up, count=1)
-            if platform := _SHARED_PLATFORM_REPLY.fullmatch(correction):
-                follow_up = f"для {platform[1]}"
+            if amendment := platform_amendment.parse(correction):
+                scoped = f"для {amendment.target}{amendment.trailing_constraints}"
+                if amendment.previous and amendment.has_alternative():
+                    current.update(clarification="scope", candidate_ids=[])
+                    return _result("Какую из новых ОС использовать для подбора с прежними условиями?",
+                                   current, "B", "clarify")
+                if not PLATFORM.search(amendment.trailing_constraints):
+                    updated = _discovery_update(scoped, previous)
+                    if updated is not None:
+                        if amendment.previous and set(PLATFORM.findall(_clean(previous))) != {amendment.previous}:
+                            current.update(clarification="scope", candidate_ids=[])
+                            return _result("Уточните, для какой ОС продолжить подбор с прежними условиями.",
+                                           current, "B", "clarify")
+                        current["requirements"] = updated
+                        return _discover(catalog, scoped, current)
         explicit_scope = (
             re.match(r"^(?:для|под|на|только|не|без)\b", follow_up)
             or COUNT.search(follow_up) or license_devices.DEVICE_COUNT.search(follow_up) or BUDGET.search(follow_up)
