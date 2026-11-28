@@ -362,6 +362,11 @@ def _public(row):
     body = json.loads(row["payload"])
     body.pop("_continuation", None)
     body.pop("_manager_context", None)
+    if body.get("outcome") == "manager_reply":
+        # The reply is recorded by the protected operator route in its owner's journal.
+        # A valid UUID can resemble a phone/card number to the free-text redactor.
+        # Use the journal routing column for both new and previously stored replies.
+        body.update(actor_role="manager", addressee_session_id=row["session_id"])
     return {
         "event_id": row["event_id"], "session_id": row["session_id"], "request_id": row["request_id"],
         "created_at": row["created_at"], **body,
