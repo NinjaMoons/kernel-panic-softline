@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from html import unescape
 from typing import Literal
 
+from .agent_requirements import patch_requirements
 from .candidate_reference import ordinal_reference
+from .license_facts import license_lifecycle
 from .references import PLATFORM, SKU_REFERENCE
 
 
@@ -26,8 +28,8 @@ class ComparisonFact:
 
 @dataclass(frozen=True, slots=True)
 class ComparisonChoice:
-    criterion: Literal["platform", "expired", "ambiguous", "unsupported"]
-    target: str | None = None
+    criterion: Literal["platform", "expired", "license_kind", "seats", "devices", "ambiguous", "unsupported"]
+    target: str | int | None = None
 
 
 _INTENT = re.compile(
@@ -70,6 +72,10 @@ _CHOICE_EXPIRED = re.compile(
     r"(?:(?:лучше(?:\s+подходит)?|подходит|подойдет|выбрать)\s+)?"
     r"(?:для\s+(?:продления\s+)?просроченной\s+подписки|чтобы\s+продлить\s+просроченную\s+подписку)"
 )
+_PURCHASE_CONTEXT = re.compile(r"(?:(?:лучше\s+подходит|подходит|подойдет|выбрать|взять)\s+)?(?:для|под|на)\s+(?P<need>.+)")
+_NEW_PURCHASE = re.compile(r"(?:перв(?:ой|ичной)|новой)\s+(?:покупки|закупки|лицензии)")
+_RENEW_PURCHASE = re.compile(r"продлени[ея](?:\s+(?:лицензии|подписки))?")
+_COUNT_NEED = re.compile(r"\d{1,6}\s+(?:пользовател\w*|сотрудник\w*|рабоч\w*\s+мест\w*|устройств\w*|компьютер\w*)")
 _PRICE = re.compile(
     r"[₽€$¥]|\b(?:rub|rur|usd|eur|cny|руб(?:л\w*)?|доллар\w*|евро|"
     r"цен(?:а|ы|у|е|ой|ам|ами|ах)|стоимост\w*|прайс\w*|prices?|costs?)\b",
@@ -169,7 +175,69 @@ def comparison_choice(message: str) -> ComparisonChoice | None:
         return ComparisonChoice("expired")
     if (platform := _CHOICE_PLATFORM.fullmatch(criterion)) and PLATFORM.fullmatch(platform["target"]):
         return ComparisonChoice("platform", platform["target"])
+    if purchase := _PURCHASE_CONTEXT.fullmatch(criterion):
+        need = purchase["need"]
+        if _NEW_PURCHASE.fullmatch(need):
+            return ComparisonChoice("license_kind", "new")
+        if _RENEW_PURCHASE.fullmatch(need):
+            return ComparisonChoice("license_kind", "renewal")
+        if _COUNT_NEED.fullmatch(need):
+            parsed = patch_requirements(need, {})
+            for key in ("seats", "devices"):
+                if type(parsed.get(key)) is int:
+                    return ComparisonChoice(key, parsed[key])
     return ComparisonChoice("unsupported")
+
+
+def purchase_actions(rows):
+    if {license_lifecycle(row).kind for row in rows} != {"new", "renewal"}:
+        return []
+    return [
+        {"label": "Новая покупка", "message": "Какой из вариантов подходит для новой покупки?"},
+        {"label": "Продление", "message": "Какой из вариантов подходит для продления лицензии?"},
+    ]
+
+
+def check_purchase_pair(catalog, choice, offer_ids, revision, positions):
+    """Use the ordinary catalog checker on exactly the two cards in the saved comparison."""
+    from .agent_evidence import EvidenceTools, PUBLIC_CATALOG_FIELDS
+
+    needs = {choice.criterion: choice.target}
+    checker = EvidenceTools(catalog, revision=revision, allowed_fields=PUBLIC_CATALOG_FIELDS,
+                            requirements=needs, allowed_offer_ids=set(offer_ids))
+    if choice.criterion == "license_kind":
+        label = "первичная покупка" if choice.target == "new" else "продление"
+    else:
+        label = f"{choice.target} " + ("пользователей" if choice.criterion == "seats" else "устройств")
+    lines = [f"Проверил условие «{label}» для двух вариантов."]
+    sources = []
+    confirmed = []
+    documented = False
+    for position, sku in zip(positions, offer_ids):
+        ref = "catalog:" + sku
+        status = "unknown"
+        exact = checker.search("offer_id:" + sku, True)
+        if exact["status"] == "exact_found" and checker.read(ref, "/name")["status"] == "verified":
+            assessment = checker.check(ref)
+            evidence = checker.condition_sources(ref, assessment)
+            if assessment["status"] == "checked" and evidence and assessment["verdict"] in {"supported", "contradicted"}:
+                status = assessment["verdict"]
+                sources.extend(evidence)
+                documented = True
+        if status == "supported":
+            confirmed.append((position, sku))
+        disposition = {"supported": "условие подтверждено", "contradicted": "условие не выполняется",
+                       "unknown": "в карточке недостаточно сведений"}[status]
+        lines.append(f"Вариант {position} — {disposition}.")
+    if catalog.manifest()["revision"] != revision:
+        return None
+    if len(confirmed) == 1:
+        lines.append(f"По этому условию подходит вариант {confirmed[0][0]}.")
+    elif len(confirmed) == 2:
+        lines.append("По этому условию подходят оба варианта.")
+    actions = [{"label": f"Открыть вариант {position}", "message": f"Артикул {sku}"}
+               for position, sku in confirmed if re.fullmatch(r"[\w][\w./+\-]{0,119}", sku)]
+    return "\n".join(lines), "answered" if documented else "unknown", sources, actions
 
 
 def _display(value: object) -> str | None:

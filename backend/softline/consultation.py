@@ -17,7 +17,8 @@ from .commercial import after_sale_decision, card_attribute, commercial_policy
 from .cal_scope import catalog_cal_scope, requested_cal_scope
 from .candidate_reference import ordinal_reference
 from .catalog_comparison import (
-    ComparisonChoice, ComparisonRequest, compare_catalog_facts, comparison_choice, comparison_positions,
+    ComparisonChoice, ComparisonRequest, check_purchase_pair, compare_catalog_facts,
+    comparison_choice, comparison_positions, purchase_actions,
 )
 from .knowledge import personal_subscription_case, store_policy
 from .license_facts import license_lifecycle, lifecycle_intent, purchase_term, purchase_term_reply, renewal_expiry
@@ -518,6 +519,8 @@ def _compare_candidates(catalog: SearchCatalog, state: dict[str, Any], request: 
     result = _result("\n".join(lines), state, "C", "answered" if has_facts else "unknown")
     state["compared_offers"] = {"offer_ids": offer_ids, "revision": sources[0]["revision"]}
     result.update(sources=sources, comparison={"options": options, "fields": fields})
+    if not request.labels and (actions := purchase_actions(rows)):
+        result["actions"] = actions
     return result
 
 
@@ -527,8 +530,8 @@ def _answer_comparison_choice(catalog: SearchCatalog, state: dict[str, Any], cho
     if not compared:
         return _result("Сначала сравните две позиции из текущей подборки.", state, "C", "clarify")
     if choice.criterion in {"ambiguous", "unsupported"}:
-        return _result("Какое условие проверить для этих двух вариантов? Укажите конкретную ОС. "
-                       "Для продления можно спросить о просроченной подписке.", state, "C", "clarify")
+        return _result("Какое условие проверить для этих двух вариантов? Укажите конкретную ОС, "
+                       "тип покупки, число пользователей или устройств.", state, "C", "clarify")
     pair = _comparison_pair(catalog, compared["offer_ids"])
     if pair is None or pair[1][0]["revision"] != compared["revision"]:
         state.pop("compared_offers", None)
@@ -537,6 +540,18 @@ def _answer_comparison_choice(catalog: SearchCatalog, state: dict[str, Any], cho
                        state, "C", "unknown")
     rows, sources = pair
     positions = [state["candidate_ids"].index(row["offer_id"]) + 1 for row in rows]
+    if choice.criterion in {"license_kind", "seats", "devices"}:
+        checked = check_purchase_pair(catalog, choice, compared["offer_ids"], compared["revision"], positions)
+        if checked is None:
+            state.pop("compared_offers", None)
+            state["candidate_ids"] = []
+            return _result("Каталог изменился во время проверки. Обновите подборку.", state, "C", "unknown")
+        answer, status, field_sources, actions = checked
+        result = _result(answer, state, "C", status)
+        result["sources"] = [*sources, *field_sources]
+        if actions:
+            result["actions"] = actions
+        return result
     if choice.criterion == "platform" and choice.target:
         label = f"ОС {choice.target}"
         matches = [_documented_catalog_platform(row, choice.target) for row in rows]
