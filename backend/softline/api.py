@@ -27,6 +27,7 @@ from . import family_choice
 from .discovery_goals import actions as goal_actions
 from .index import Catalog
 from .journal import ConsultationJournal, JournalConflict, JournalSessionErased, _redact, saved_receipt
+from .planner_routing import after_denial, cloud_history, hosted_did_not_call, policy_stamp
 from .mail_scope import mail_attachment_reply
 from .manager_case import ManagerCases, SoftlineOperatorCommand
 from .pdf_scope import pdf_request
@@ -146,7 +147,13 @@ def contest_profile(root: Path):
     snapshot_dir = os.getenv("IK5_SOFTLINE_SNAPSHOT_DIR")
     dist = root / "frontend" / "dist"
     agent = catalog_agent_from_env()
-    planner = local_planner() if agent is None else None
+    local_on_deny = os.getenv("IK5_SOFTLINE_LOCAL_PLANNER_ON_DENY") == "1"
+    if local_on_deny and getattr(agent, "provider_name", None) not in {"openai", "gemini"}:
+        raise ValueError("Local planner on denial requires a configured hosted catalog agent")
+    planner = local_planner() if agent is None or local_on_deny else None
+    if local_on_deny and planner is None:
+        raise ValueError("Local planner on denial requires IK5_SOFTLINE_MODEL")
+    hosted_policy = policy_stamp(agent) if local_on_deny else None
     published_hints = None
     if hint_path := os.getenv("IK5_SOFTLINE_QUESTION_HINTS_FILE"):
         from .enrichment_lookup import PublishedQuestionHints
@@ -380,6 +387,8 @@ def contest_profile(root: Path):
         if agent is not None:
             features["catalog_agent"] = "configured"
             features["provider_configured"] = getattr(agent, "provider", None) is not None
+        if local_on_deny:
+            features["local_planner_on_cloud_deny"] = True
         if memory_enabled:
             features["session_memory"] = True
         if reviewed_memory:
@@ -427,13 +436,18 @@ def contest_profile(root: Path):
             if result is not None:
                 catalog_mode = "catalog_verified_fact"
                 planning["model_applied"] = False
-        if agent is not None and result is None:
+        agent_previous, context_approved = cloud_history(previous, hosted_policy) if local_on_deny else (previous, True)
+        local_selection = local_on_deny and selected is not None and not context_approved
+        if agent is not None and result is None and not local_selection:
             measured = TimedCatalog(catalog())
             try:
-                result, planning = agent.run(measured, body.message, previous, selected,
+                result, planning = agent.run(measured, body.message, agent_previous, selected,
                                              quote_enabled=quote_enabled, check_active=check_active,
                                              billing_operation=billing_operation,
                                              **({"report_tool": report_tool} if isinstance(agent, CatalogAgent) else {}))
+                if (local_on_deny and result is not None and type(planning.get("model_calls")) is int
+                        and planning["model_calls"] > 0):
+                    planning["hosted_context_policy"] = hosted_policy
             except JournalConflict:
                 raise
             except Exception:
@@ -443,6 +457,14 @@ def contest_profile(root: Path):
                 planning = {"mode": "open_weight_degraded" if local else "api_degraded",
                             "model_status": "failed", "model_applied": False, "model_calls": None,
                             "input_tokens": None, "output_tokens": None, "provider_cost_usd": "0" if local else None}
+        local_route = local_selection or (local_on_deny and hosted_did_not_call(planning))
+        if local_route:
+            # The hosted gate may already have answered through the support lookup without inference.
+            sources = (result or {}).get("sources") or []
+            catalog_mode = ("reviewed_knowledge" if sources and (result or {}).get("status") == "answered"
+                            and all(source.get("kind") == "knowledge" for source in sources) else "catalog_rules")
+            planning = {"model_status": "outbound_blocked", "model_applied": False,
+                        "tool_observations": planning.get("tool_observations", [])}
         mode = catalog_mode or ("api_agent" if result is not None else "catalog_rules")
         knowledge_lookup = False
         if result is None:
@@ -458,7 +480,9 @@ def contest_profile(root: Path):
                 hint_lookup = published_hints.get() if published_hints is not None else None
                 if hint_lookup and (enriched := hint_lookup.answer(measured, body.message, result)):
                     result, mode = enriched, "question_hint"
-                if planner is not None:
+                if local_route and mode != "question_hint":
+                    result, planning = after_denial(planner, measured, body.message, state, selected, result, check_active)
+                elif planner is not None and agent is None:
                     result, planning = planner.refine(measured, body.message, state, selected, result)
                 if memory_enabled:
                     cite_rules_fact(measured, result, body.message)
@@ -510,7 +534,7 @@ def contest_profile(root: Path):
         try:
             if claims is not None and body.session_id is not None and body.request_id is not None:
                 claim = claims.begin(event_scope, body.message, body.selected_offer_id, expected_event_id=body.expected_event_id,
-                                     client_state=body.state if planner is not None else None)
+                                     client_state=body.state if agent is None and planner is not None else None)
                 if claim.result is not None:
                     return claim.result
             if (continuation_enabled and event_scope and not (claim and claim.previous_result)
