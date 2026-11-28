@@ -3,7 +3,8 @@
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import lru_cache
+import errno
+from functools import lru_cache, partial
 from hashlib import file_digest, sha256
 import json
 import os
@@ -112,9 +113,7 @@ def _verify_digest(path: Path, expected: str, identity: tuple[int, int, int, int
         raise ValueError("snapshot SHA-256 does not match")
 
 
-def current_snapshot(directory: Path | str) -> CatalogSnapshot | None:
-    """Resolve one concrete index path for a request. Only a missing pointer permits fallback."""
-    root = Path(directory).resolve()
+def _pointer_info(root: Path) -> tuple[CatalogSnapshot, int] | None:
     try:
         with (root / POINTER).open("rb") as stream:
             raw = stream.read(POINTER_LIMIT + 1)
@@ -139,15 +138,26 @@ def current_snapshot(directory: Path | str) -> CatalogSnapshot | None:
         digest = data["index_sha256"] if version == 2 else None
         if version == 2 and (not isinstance(digest, str) or not REVISION.fullmatch(digest)):
             raise ValueError("invalid index SHA-256")
-        index = root / _filename(revision, digest)
-        if digest:
-            identity = _closed_index(index)
+        return CatalogSnapshot(root / _filename(revision, digest), revision, count, published_at, digest), size
+    except (TypeError, ValueError, KeyError, OSError) as error:
+        raise SnapshotError("Invalid catalog snapshot pointer") from error
+
+
+def current_snapshot(directory: Path | str) -> CatalogSnapshot | None:
+    """Resolve one concrete index path for a request. Only a missing pointer permits fallback."""
+    info = _pointer_info(Path(directory).resolve())
+    if info is None:
+        return None
+    snapshot, size = info
+    try:
+        if snapshot.index_sha256:
+            identity = _closed_index(snapshot.path)
             if identity[2] != size:
                 raise ValueError("snapshot size changed")
-            _verify_digest(index, digest, identity)
-        elif _regular_index(index).st_size != size:
+            _verify_digest(snapshot.path, snapshot.index_sha256, identity)
+        elif _regular_index(snapshot.path).st_size != size:
             raise ValueError("snapshot file missing or changed")
-        return CatalogSnapshot(index, revision, count, published_at, digest)
+        return snapshot
     except (TypeError, ValueError, KeyError, OSError) as error:
         raise SnapshotError("Invalid catalog snapshot pointer") from error
 
@@ -313,7 +323,63 @@ def _existing_snapshot(root: Path, revision: str) -> tuple[Path, str] | None:
     return next(iter(matches), None)
 
 
+@contextmanager
+def _publication_guard(root: Path, *, writer: bool):
+    """Serialize pointer replacement with the final quote commit only. Readers need no write access."""
+    with ExitStack() as stack:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle = stack.enter_context((root / "refresh.lock").open("rb"))
+                handle.seek(1)  # The independent long-running refresh lock occupies byte zero.
+                acquire = partial(msvcrt.locking, handle.fileno(), msvcrt.LK_NBLCK, 1)
+                unlock = partial(msvcrt.locking, handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, fd)
+                mode = fcntl.LOCK_EX if writer else fcntl.LOCK_SH
+                acquire = partial(fcntl.flock, fd, mode | fcntl.LOCK_NB)
+                unlock = partial(fcntl.flock, fd, fcntl.LOCK_UN)
+            deadline = monotonic() + 2
+            while True:
+                try:
+                    acquire()
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN) or monotonic() >= deadline:
+                        raise
+                    sleep(.01)
+            stack.callback(unlock)
+        except OSError as error:
+            raise SnapshotError("Cannot acquire the catalog publication guard") from error
+        yield
+
+
+@contextmanager
+def guarded_catalog_commit(directory, index_path, revision, *, fallback_path):
+    """Keep this verified generation current until the enclosing quote transaction commits."""
+    root = Path(directory).resolve()
+    with _publication_guard(root, writer=False):
+        info = _pointer_info(root)
+        if info is None:
+            yield index_path == Path(fallback_path).resolve()
+        else:
+            snapshot, _ = info
+            yield snapshot.path == index_path and snapshot.revision == revision
+
+
 def _replace_pointer(source: Path, target: Path):
+    if target.name == POINTER:
+        with _publication_guard(target.parent, writer=True):
+            _replace_file(source, target)
+    else:
+        _replace_file(source, target)
+
+
+def _replace_file(source: Path, target: Path):
     # Windows may briefly deny replacement while a request reads the old pointer.
     for attempt in range(5):
         try:

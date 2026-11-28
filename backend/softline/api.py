@@ -34,7 +34,7 @@ from .manager_case import ManagerCases, SoftlineOperatorCommand
 from .pdf_scope import pdf_request
 from .planning import local_planner
 from .request_claims import ClaimConflict, RequestClaims
-from .snapshots import SnapshotError, current_snapshot
+from .snapshots import SnapshotError, current_snapshot, guarded_catalog_commit
 from .windows_family import windows_desktop_request
 
 
@@ -249,7 +249,9 @@ def contest_profile(root: Path):
     if quote_enabled:
         from .quote import mount_quote
         quote_db = Path(os.getenv("IK5_SOFTLINE_QUOTE_DB") or root / "data" / "softline" / "quote.sqlite3")
-        mount_quote(app, catalog, quote_db, access=access)
+        def guard_quote(index_path, revision):
+            return guarded_catalog_commit(snapshot_dir, index_path, revision, fallback_path=path)
+        mount_quote(app, catalog, quote_db, access=access, commit_guard=guard_quote if snapshot_dir else None)
 
     def journal_owner(request: Request):
         access.check_origin(request)

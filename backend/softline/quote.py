@@ -25,6 +25,7 @@ from backend.store import now, rows
 
 from .commercial import commercial_policy
 from .journal import _redact
+from .snapshots import SnapshotError
 
 
 PREFIX = "/api/softline/quote"
@@ -369,7 +370,7 @@ def _invoice(current):
     return _draft(current, title="Счёт")
 
 
-def mount_quote(app, catalog, db_path: Path, *, access: Access):
+def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=None):
     """Add only quote routes. The legacy commerce and automation routers remain independent."""
     if not access.protected:
         raise ValueError("Quote routes require protected access.")
@@ -423,7 +424,8 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
             if expires <= time():
                 raise HTTPException(409, "Время подтверждения истекло. Обновите предпросмотр.")
             try:
-                snapshot = _snapshot(catalog(), body)
+                active = catalog()
+                snapshot = _snapshot(active, body)
             except HTTPException as error:
                 if error.status_code == 404:
                     raise HTTPException(409, STALE) from error
@@ -441,6 +443,15 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access):
                     (id, owner, request_id, fingerprint, confirmation_digest, status, created_at, payload)
                 VALUES (:id, :owner, :request_id, :fingerprint, :confirmation_digest, :status, :created_at, :payload)
             """, record)
+            if commit_guard is not None:
+                try:
+                    with commit_guard(active.path, snapshot["catalog_revision"]) as current:
+                        if not current:
+                            raise HTTPException(409, STALE)
+                        # The row first becomes visible while publication of another generation is excluded.
+                        db.commit()
+                except SnapshotError as error:
+                    raise HTTPException(503, "Не удалось сверить текущий каталог. Повторите подтверждение.") from error
         return _public(record)
 
     def owned(request_id, request):
