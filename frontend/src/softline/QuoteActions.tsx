@@ -64,6 +64,8 @@ type QuoteSelection = {
   history: string[];
 };
 type QuoteSnapshot = {
+  deal_version?: number;
+  terms_under_review?: boolean;
   lines: QuoteLine[];
   known_subtotals: Record<string, string>;
   status: 'needs_manager' | 'draft_ready';
@@ -89,9 +91,11 @@ function snapshotForComparison(preview: QuoteSnapshot & { confirmation?: string 
   return snapshot;
 }
 type RequestRecord = Omit<QuoteSnapshot, 'status'> & {
+  customer?: string;
+  billing?: Bill;
   id: string;
   document_url: string;
-  status: QuoteSnapshot['status'] | 'agent_closed';
+  status: QuoteSnapshot['status'] | 'agent_closed' | 'invoice_accepted' | 'superseded';
   requirements?: string;
   history: string[];
 };
@@ -103,7 +107,7 @@ function isOwnedReceipt(value: Partial<RequestRecord> | null | undefined, expect
     && value.id === expectedId
     && isSessionUuid(value.id)
     && value.document_url === `${prefix}/requests/${value.id}/document`
-    && (value.status === 'needs_manager' || value.status === 'draft_ready' || value.status === 'agent_closed')
+    && (value.status === 'needs_manager' || value.status === 'draft_ready' || value.status === 'agent_closed' || value.status === 'superseded' || value.status === 'invoice_accepted')
     && Array.isArray(value.lines)
     && Array.isArray(value.manager_question)
     && !!value.known_subtotals
@@ -186,7 +190,8 @@ export function QuoteActions({ offer, calculation, history = [], sessionId, enab
     && calculation.lines.length === 1 ? calculation.lines[0] : undefined;
   const calculated = selected && line?.offer_id === selected && typeof line.quantity === 'number'
     && Number.isSafeInteger(line.quantity) && line.quantity >= 1 && line.quantity <= 10000 ? line.quantity : undefined;
-  const contextKey = JSON.stringify([sessionId ?? null, selected ?? null, history.slice(-8), calculated ?? null]);
+  const [customer, setCustomer] = useState('');
+  const contextKey = JSON.stringify([sessionId ?? null, selected ?? null, history.slice(-8), calculated ?? null, customer]);
   const requestSerial = useRef(0);
   const appliedCalculation = useRef<typeof calculation>();
   const activePreview = useRef(0);
@@ -246,6 +251,7 @@ export function QuoteActions({ offer, calculation, history = [], sessionId, enab
     confirming.current = false;
     setCart([]);
     setQuantityDrafts({});
+    setCustomer('');
   }, [linkEpoch]);
 
   useEffect(() => {
@@ -349,6 +355,7 @@ export function QuoteActions({ offer, calculation, history = [], sessionId, enab
     updateCart(items);
     const selection = {
       items: items.map(({ offer_id, quantity }) => ({ offer_id, quantity })),
+      ...(customer.trim() ? { customer: customer.trim() } : {}),
       ...(sessionId ? { session_id: sessionId } : {}),
       requirements: history.at(-1)?.slice(0, 1000),
       history: history.slice(-8).map(line => line.slice(0, 500)),
@@ -425,6 +432,10 @@ export function QuoteActions({ offer, calculation, history = [], sessionId, enab
   const selectedInCart = cart.some(item => item.offer_id === selected);
   const simpleMissingPrice = offer && !cart.length && !catalogPrice(offer);
   return <section aria-label="Черновик и уточнение цены" className="sl-selection">
+    {canPreview && <label>Плательщик для КП <input type="text" value={customer} maxLength={160}
+      placeholder="Название организации" disabled={busy} onChange={event => {
+        setCustomer(event.currentTarget.value); setRecord(undefined);
+      }} /></label>}
     {offer && calculated !== undefined && !selectedInCart && !pending && !record &&
       <p>Количество для предпросмотра — {calculated}.</p>}
     {cart.length > 0 && <details>
@@ -452,6 +463,7 @@ export function QuoteActions({ offer, calculation, history = [], sessionId, enab
     </div>
     {pending && <>
       <h3>Проверьте выбранные позиции</h3>
+      {!!pending.preview.deal_version && pending.preview.deal_version > 1 && <p>После подтверждения версии {pending.preview.deal_version} документы предыдущей версии утратят силу.</p>}
       {signedPreview && <QuotePreviewComparison
         prior={signedPreview} current={snapshotForComparison(pending.preview)} />}
       <QuoteDetails snapshot={pending.preview} />
@@ -470,14 +482,28 @@ export function QuoteActions({ offer, calculation, history = [], sessionId, enab
     </>}
     {receiptPhase === 'missing' && <p role="status">Сохранённая заявка недоступна.</p>}
     {record && <>
-      <p role="status">{record.status === 'needs_manager'
+      {record.deal_version && <p>Версия сделки {record.deal_version}</p>}
+      {canPreview && !attempt && <button type="button" className="secondary" onClick={() => setRecord(undefined)}>Изменить сделку</button>}
+      <p role="status">{record.status === 'invoice_accepted' ? 'Сумма и реквизиты подтверждены. Счёт готов к скачиванию.' : record.status === 'superseded' ? 'Эта версия устарела. Используйте последнюю подтверждённую версию сделки.' : record.status === 'needs_manager'
         ? 'Заявка добавлена в локальную очередь. Продолжайте консультацию.'
         : record.status === 'agent_closed'
           ? 'Менеджер закрыл заявку. Документ принадлежит этой сессии.'
           : 'Черновик КП сохранён.'}</p>
       <QuoteDetails snapshot={record} />
-      <a href={record.document_url} download>Скачать черновик КП</a>
-      {(record.status === 'draft_ready' || record.status === 'agent_closed') &&
+      {record.deal_version && record.status !== 'superseded' && <>
+        <button className="secondary" type="button" onClick={() => setReceiptReload(value => value + 1)}>Проверить решение менеджера</button>
+        {record.billing && <BillingSummary bill={record.billing} />}
+        {record.billing && !record.billing.accepted && <button type="button" onClick={async () => {
+          const epoch = currentReceiptEpoch();
+          try {
+            const updated = await api<RequestRecord>(prefix + '/requests/' + record.id + '/accept-invoice',
+              {proposal_id: record.billing!.proposal_id, confirmed: true});
+            if (currentReceiptEpoch() === epoch && contextNow.current === contextKey) setRecord(updated);
+          } catch (problem) { if (currentReceiptEpoch() === epoch) setError(errorText(problem)); }
+        }}>Подтвердить сумму и реквизиты</button>}
+      </>}
+      {record.status !== 'superseded' && <a href={record.document_url} download>Скачать черновик КП</a>}
+      {record.status !== 'superseded' && (record.billing ? record.billing.accepted : !record.terms_under_review && (record.status === 'draft_ready' || record.status === 'agent_closed')) &&
         <a href={record.document_url.replace(/\/document$/, '/invoice')} download>Скачать счёт</a>}
     </>}
     {error && <p role="alert">{error}</p>}
@@ -888,7 +914,8 @@ export function QuoteManager() {
         {queue.map(item => <details key={item.id} id={'quote-' + item.id} data-quote-request-id={item.id}>
           <summary>{item.lines[0]?.name} · требуется уточнение</summary>
           <QuoteDetails snapshot={item} />
-          <button type="button" onClick={() => void closeQuote(item.id)}>Подтвердить одним нажатием</button>
+          {!item.terms_under_review && !item.billing && <button type="button" onClick={() => void closeQuote(item.id)}>Подтвердить одним нажатием</button>}
+          {item.deal_version && <BillingForm id={item.id} buyer={item.customer} onSaved={() => void refresh()} />}
           {item.requirements && <p>Запрос клиента — {item.requirements}</p>}
           {!!item.history.length && <ul aria-label="История запроса">{item.history.map((entry, i) =>
             <li key={i}>{entry}</li>)}</ul>}
@@ -929,4 +956,5 @@ import { PilotMetrics } from './PilotMetrics';
 import { ManagerInbox } from './ManagerInbox';
 import './managerWorkspace.css';
 import { BrandMark } from './brand/BrandMark';
+import { BillingForm, BillingSummary, type Bill } from './BillingReview';
 import './managerTabs.css';
