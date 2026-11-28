@@ -2,7 +2,8 @@
 
 from collections import defaultdict
 from collections.abc import Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+from datetime import date
 from decimal import Decimal
 from hashlib import sha256
 from hmac import compare_digest, digest as sign
@@ -21,10 +22,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from backend.access import Access
-from backend.domain import money
+from backend.domain import Order, money, reopen_terms
 from backend.store import now, rows
 
 from .commercial import commercial_policy
+from .billing import BillingBasis, calculate, invoice_html
 from .journal import _redact
 from .quote_fit import append_fit, retained_requirements
 from .snapshots import SnapshotError
@@ -76,6 +78,12 @@ class Confirmation(Selection):
 class Login(BaseModel):
     model_config = ConfigDict(extra="forbid")
     password: SecretStr = Field(max_length=4096)
+
+
+class InvoiceConsent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal_id: UUID
+    confirmed: bool = Field(strict=True)
 
 
 def _json(value):
@@ -189,7 +197,7 @@ def _line(offer: dict, quantity: int) -> dict:
     }
 
 
-def _snapshot(catalog, body: Selection, fit_context=None):
+def _snapshot(catalog, body: Selection, fit_context=None, prior=None):
     ids = [item.offer_id for item in body.items]
     if len(set(ids)) != len(ids):
         raise HTTPException(422, "Объедините повторяющиеся позиции в одну строку.")
@@ -214,8 +222,26 @@ def _snapshot(catalog, body: Selection, fit_context=None):
     policy = commercial_policy(" ".join(
         part for part in (body.requirements, *body.history) if isinstance(part, str)
     ))
+    deal = {}
+    review = None
+    if body.session_id is not None:
+        deal["deal_version"] = 1 if prior is None else prior["deal_version"] + 1
+    if prior is not None:
+        old = json.loads(prior["payload"])
+        deal["supersedes"] = prior["id"]
+        def commercial_order(rows, customer):
+            return Order(items={row["offer_id"]: row["quantity"] for row in rows}, payer_id=customer)
+        changed = reopen_terms(commercial_order(old["lines"], old.get("customer")),
+                               commercial_order(lines, body.customer))
+        old_policy = commercial_policy(" ".join(filter(None, (old.get("requirements"), *old.get("history", [])))))
+        if old.get("terms_under_review") or old.get("billing") or (changed and (old_policy.percent is not None or old_policy.reason)):
+            review = "После изменения сделки скидка и условия оплаты требуют повторного согласования."
+            deal["terms_under_review"] = True
+            basis = (old.get("billing") or {}).get("basis", old.get("previous_billing_terms", {}))
+            if basis:
+                deal["previous_billing_terms"] = {k: basis[k] for k in ("discount_percent", "vat_included_percent", "due") if k in basis}
     discount_percent = None
-    if policy.percent is not None:
+    if policy.percent is not None and review is None:
         factor = (Decimal(100) - policy.percent) / Decimal(100)
         subtotals = defaultdict(Decimal)
         for line in lines:
@@ -232,7 +258,10 @@ def _snapshot(catalog, body: Selection, fit_context=None):
     ]
     if policy.reason:
         pending.append({"offer_id": lines[0]["offer_id"], "fields": [policy.reason]})
+    if review:
+        pending.append({"offer_id": lines[0]["offer_id"], "fields": [review]})
     return {
+        **deal,
         "catalog_revision": revision,
         "lines": lines, "known_subtotals": {currency: money(total) for currency, total in subtotals.items()},
         "total": None, "vat": None, "payment_terms": None, "delivery_terms": None,
@@ -284,6 +313,14 @@ def _initialize(path):
         )):
             # Existing receipts have only the request fingerprint and cannot be backfilled.
             db.execute("ALTER TABLE softline_quote_requests ADD COLUMN confirmation_digest TEXT")
+        columns = {column["name"] for column in db.execute("PRAGMA table_info(softline_quote_requests)")}
+        if "deal_session" not in columns:
+            db.execute("ALTER TABLE softline_quote_requests ADD COLUMN deal_session TEXT")
+        if "deal_version" not in columns:
+            db.execute("ALTER TABLE softline_quote_requests ADD COLUMN deal_version INTEGER")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS softline_deal_versions
+                      ON softline_quote_requests(owner, deal_session, deal_version)
+                      WHERE deal_session IS NOT NULL""")
         db.execute("""
             CREATE INDEX IF NOT EXISTS softline_quote_manager
                 ON softline_quote_requests(status, created_at DESC)
@@ -392,10 +429,6 @@ table{{border-collapse:collapse;width:100%}} td,th{{border:1px solid #bcc3ce;pad
 </html>"""
 
 
-def _invoice(current):
-    return _draft(current, title="Счёт")
-
-
 def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=None, journal_provider=None):
     """Add only quote routes. The legacy commerce and automation routers remain independent."""
     if not access.protected:
@@ -417,6 +450,13 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
         journal = journal_provider() if journal_provider is not None else None
         return retained_requirements(journal, client, body.session_id)
 
+    def current_deal(db, client, session_id):
+        if session_id is None:
+            return None
+        return db.execute("""SELECT id, deal_version, payload FROM softline_quote_requests
+                             WHERE owner=? AND deal_session=? ORDER BY deal_version DESC LIMIT 1""",
+                          (client, str(session_id))).fetchone()
+
     @router.get("/access")
     def bootstrap(request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
@@ -426,7 +466,8 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
     def preview(body: Selection, request: Request, response: Response):
         client = owner(request)
         context = bound_context(client, body)
-        snapshot = _snapshot(catalog(), body, context)
+        with _db(path) as db:
+            snapshot = _snapshot(catalog(), body, context, current_deal(db, client, body.session_id))
         expires = int(time()) + 900
         token = _signature(secret, client, expires, snapshot, body.session_id, context)
         response.headers["Cache-Control"] = "no-store"
@@ -459,7 +500,8 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
             context = bound_context(client, body)
             try:
                 active = catalog()
-                snapshot = _snapshot(active, body, context)
+                prior = current_deal(db, client, body.session_id)
+                snapshot = _snapshot(active, body, context, prior)
             except HTTPException as error:
                 if error.status_code == 404:
                     raise HTTPException(409, STALE) from error
@@ -471,11 +513,17 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
                 "fingerprint": fingerprint, "confirmation_digest": confirmation_digest,
                 "status": snapshot["status"], "created_at": now(),
                 "payload": _json(_with_redacted_context(snapshot)),
+                "deal_session": str(body.session_id) if body.session_id else None,
+                "deal_version": snapshot.get("deal_version"),
             }
+            if prior is not None:
+                db.execute("UPDATE softline_quote_requests SET status='superseded' WHERE id=?", (prior["id"],))
             db.execute("""
                 INSERT INTO softline_quote_requests
-                    (id, owner, request_id, fingerprint, confirmation_digest, status, created_at, payload)
-                VALUES (:id, :owner, :request_id, :fingerprint, :confirmation_digest, :status, :created_at, :payload)
+                    (id, owner, request_id, fingerprint, confirmation_digest, status, created_at, payload,
+                     deal_session, deal_version)
+                VALUES (:id, :owner, :request_id, :fingerprint, :confirmation_digest, :status, :created_at, :payload,
+                        :deal_session, :deal_version)
             """, record)
             if commit_guard is not None:
                 try:
@@ -515,14 +563,85 @@ def mount_quote(app, catalog, db_path: Path, *, access: Access, commit_guard=Non
 
     @router.get("/requests/{request_id}/document")
     def document(request_id: UUID, request: Request):
-        return _html(_draft(owned(request_id, request)), "softline-quote-draft.html")
+        current = owned(request_id, request)
+        if current["status"] == "superseded":
+            raise HTTPException(409, "КП утратило силу. Откройте актуальную версию сделки.")
+        return _html(_draft(current), "softline-quote-draft.html")
+
+    @contextmanager
+    def billing_target(request_id, client=None, *, write=False, legacy_draft=False):
+        with _db(path, write=write) as db:
+            if not write:
+                db.execute("BEGIN")
+            row = db.execute("SELECT * FROM softline_quote_requests WHERE id=?", (str(request_id),)).fetchone()
+            if row is None or (client is not None and row["owner"] != client):
+                raise HTTPException(404, "Заявка не найдена.")
+            latest = current_deal(db, row["owner"], row["deal_session"])
+            sessionless_draft = legacy_draft and row["deal_session"] is None and not write
+            if row["status"] == "superseded" or (not sessionless_draft and (latest is None or latest["id"] != row["id"])):
+                raise HTTPException(409, "Для счёта нужна текущая версия сделки.")
+            current = _public(row)
+            active = catalog()
+            revision = current["catalog_revision"]
+            if active.manifest()["revision"] != revision:
+                raise HTTPException(409, STALE)
+            guard = commit_guard(active.path, revision) if commit_guard else nullcontext(True)
+            try:
+                with guard as valid:
+                    if not valid:
+                        raise HTTPException(409, STALE)
+                    for line in current["lines"]:
+                        offer = active.get(line["offer_id"])
+                        if offer is None or offer["source_revision"] != revision:
+                            raise HTTPException(409, STALE)
+                        fresh = _line(offer, line["quantity"])
+                        if any(line.get(key) != fresh.get(key) for key in set(fresh) | {"quantity_limits"} if key != "amount"):
+                            raise HTTPException(409, STALE)
+                    yield current
+                    if write:
+                        payload = json.loads(row["payload"])
+                        payload["billing"] = current["billing"]
+                        db.execute("UPDATE softline_quote_requests SET payload=?, status=? WHERE id=?",
+                                   (_json(payload), current["status"], row["id"]))
+                        db.commit()
+            except SnapshotError as error:
+                raise HTTPException(503, "Не удалось сверить текущий каталог.") from error
+
+    @router.post("/manager/requests/{request_id}/billing", dependencies=[Depends(access.require_manager)])
+    def propose_billing(request_id: UUID, body: BillingBasis, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with billing_target(request_id, write=True) as current:
+            proposal = calculate(current, body)
+            previous = current.get("billing") or {}
+            if any(previous.get(k) != v for k, v in proposal.items()):
+                current["billing"] = {**proposal, "proposal_id": str(uuid4()), "accepted": False}
+                if previous.get("accepted"):
+                    current["status"] = "needs_manager"
+        return current
+
+    @router.post("/requests/{request_id}/accept-invoice")
+    def accept_invoice(request_id: UUID, body: InvoiceConsent, request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        with billing_target(request_id, owner(request), write=True) as current:
+            bill = current.get("billing") or {}
+            if not body.confirmed or bill.get("proposal_id") != str(body.proposal_id):
+                raise HTTPException(409, "Подтвердите именно текущую сумму и условия счёта.")
+            if not bill["accepted"]:
+                if date.fromisoformat(bill["basis"]["due"]) < date.today():
+                    raise HTTPException(409, "Срок оплаты истёк. Запросите новые условия.")
+                bill["accepted"] = True
+            current["status"] = "invoice_accepted"
+        return current
 
     @router.get("/requests/{request_id}/invoice")
     def invoice(request_id: UUID, request: Request):
-        current = owned(request_id, request)
-        if current["status"] not in {"draft_ready", "agent_closed"}:
-            raise HTTPException(409, "Счёт собирается по подтверждённой цене каталога.")
-        return _html(_invoice(current), "softline-invoice.html")
+        with billing_target(request_id, owner(request), legacy_draft=True) as current:
+            if not current.get("deal_version") and not current.get("billing") and current["status"] in {"draft_ready", "agent_closed"}:
+                return _html(_draft(current, title="Счёт не выставлен · предварительный расчёт, не для оплаты"),
+                             "softline-estimate-draft.html")
+            if not (current.get("billing") or {}).get("accepted"):
+                raise HTTPException(409, "Для счёта необходимо подтвердить сумму и реквизиты.")
+            return _html(invoice_html(current), "softline-invoice.html")
 
     @router.post("/manager/requests/{request_id}/close", dependencies=[Depends(access.require_manager)])
     def close_request(request_id: UUID, response: Response):
