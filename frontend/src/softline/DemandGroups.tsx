@@ -19,35 +19,49 @@ type Group = {
   mentions: number;
   constraints: Constraints;
 };
+type Page = { groups: Group[]; total: number; offset: number; limit: number };
 const money: Record<Budget['currency'], string> = { rub: '₽', usd: '$', eur: '€' };
+const pageSize = 20;
 
 export function DemandGroups() {
-  const [groups, setGroups] = useState<Group[]>();
+  const [page, setPage] = useState<Page>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  async function refresh() {
+  async function refresh(offset = 0) {
     if (busy) return;
     setBusy(true);
     setError('');
     try {
-      const page = await api<{ groups?: Group[] }>('/api/softline/journal/manager/demand-groups');
-      setGroups(Array.isArray(page.groups) ? page.groups : []);
+      const loaded = await api<Page>(
+        `/api/softline/journal/manager/demand-groups?offset=${offset}&limit=${pageSize}`,
+      );
+      if (!Array.isArray(loaded.groups) || typeof loaded.total !== 'number') {
+        throw new Error('Сервер вернул неполный ответ. Повторите попытку.');
+      }
+      setPage({
+        groups: loaded.groups,
+        total: loaded.total,
+        offset: typeof loaded.offset === 'number' ? loaded.offset : offset,
+        limit: typeof loaded.limit === 'number' ? loaded.limit : pageSize,
+      });
     } catch (exc) {
-      setGroups(undefined);
+      setPage(undefined);
       setError(errorText(exc));
     } finally {
       setBusy(false);
     }
   }
-  return <section className="panel pad" aria-label="Повторяющиеся потребности">
+  const shown = page ? page.offset + page.groups.length : 0;
+  return <section className="panel pad" aria-label="Повторяющиеся потребности" data-demand-total={page?.total ?? ''}>
     <h2>Повторяющиеся потребности</h2>
     <p>Одинаковая задача и одинаковые ограничения у двух и более покупателей. Текст обращения не показывается.</p>
-    <button type="button" className="secondary" disabled={busy} onClick={() => void refresh()}>
-      {busy ? 'Загружаем…' : groups ? 'Обновить потребности' : 'Показать повторяющиеся потребности'}
+    <button type="button" className="secondary" disabled={busy} onClick={() => void refresh(page?.offset ?? 0)}>
+      {busy ? 'Загружаем…' : page ? 'Обновить потребности' : 'Показать повторяющиеся потребности'}
     </button>
     {error && <p role="alert">{error}</p>}
-    {groups?.length === 0 && <p>Повторов по двум и более покупателям нет.</p>}
-    {groups?.map(group => {
+    {page?.total === 0 && <p>Повторов по двум и более покупателям нет.</p>}
+    {page && page.total > 0 && <p>Группы {page.offset + 1}–{shown} из {page.total}.</p>}
+    {page?.groups.map(group => {
       const budget = group.constraints.budget;
       const mark = budget ? money[budget.currency] : '';
       return <article key={group.family + JSON.stringify(group.constraints)}
@@ -67,5 +81,7 @@ export function DemandGroups() {
         </ul>
       </article>;
     })}
+    {page && page.offset > 0 && <button type="button" onClick={() => void refresh(Math.max(0, page.offset - page.limit))}>Назад</button>}
+    {page && shown < page.total && <button type="button" onClick={() => void refresh(shown)}>Следующие группы</button>}
   </section>;
 }

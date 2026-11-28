@@ -14,10 +14,9 @@ The shared contest router is intentionally not modified. Inside
 
 from collections import defaultdict
 from decimal import Decimal
-import json
 import re
 
-from fastapi import Depends, Response
+from fastapi import Depends, Query, Response
 
 from backend.intent import fold
 
@@ -75,6 +74,18 @@ _STOP = frozenset(
 )
 _LICENSE_LABELS = {"new": "Первичная лицензия", "renewal": "Продление лицензии"}
 _UNIT_LABELS = {"devices": "Устройства", "seats": "Рабочие места"}
+_PAGE = 20
+_PAGE_MAX = 50
+# Retention is the condition. The cursor returns the owner and the question only.
+_QUESTIONS = """
+    SELECT owner_hash, json_extract(payload, '$.question') AS question
+    FROM softline_journal
+    WHERE created_at >= ?
+      AND json_valid(payload)
+      AND json_type(payload, '$.question') = 'text'
+      AND IFNULL(json_extract(payload, '$.outcome'), '') != 'manager_reply'
+      AND IFNULL(json_extract(payload, '$.actor_role'), '') != 'manager'
+"""
 
 
 def mount_demand_groups(app, journal, access):
@@ -84,37 +95,38 @@ def mount_demand_groups(app, journal, access):
         "/api/softline/journal/manager/demand-groups",
         dependencies=[Depends(access.require_manager)],
     )
-    def demand_groups(response: Response):
+    def demand_groups(
+        response: Response,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(_PAGE, ge=1, le=_PAGE_MAX),
+    ):
         response.headers["Cache-Control"] = "no-store"
-        return report(journal)
+        return report(journal, offset=offset, limit=limit)
 
     return demand_groups
 
 
-def report(journal) -> dict:
-    """Return groups of at least two distinct owners still inside retention."""
+def report(journal, *, offset=0, limit=_PAGE) -> dict:
+    """Return one stable page of groups and the total number of groups.
+
+    Rows are read one at a time. Answer text and other payload fields stay in
+    the database. Owner hashes are counted and then dropped.
+    """
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Demand group offset must be a non-negative integer")
+    if type(limit) is not int or not 1 <= limit <= _PAGE_MAX:
+        raise ValueError("Demand group page must contain between 1 and 50 groups")
     cutoff = journal._cutoff(journal.clock())
-    with journal._db() as db:
-        rows = db.execute(
-            "SELECT owner_hash, payload FROM softline_journal WHERE created_at >= ?",
-            (cutoff,),
-        ).fetchall()
     buckets = defaultdict(lambda: {"owners": set(), "mentions": 0})
-    for row in rows:
-        try:
-            body = json.loads(row["payload"])
-        except (TypeError, json.JSONDecodeError):
-            continue
-        if not isinstance(body, dict):
-            continue
-        if body.get("outcome") == "manager_reply" or body.get("actor_role") == "manager":
-            continue
-        key = _signature(body.get("question"))
-        if key is None:
-            continue
-        bucket = buckets[key]
-        bucket["owners"].add(row["owner_hash"])
-        bucket["mentions"] += 1
+    with journal._db() as db:
+        cursor = db.execute(_QUESTIONS, (cutoff,))
+        for row in cursor:
+            key = _signature(row["question"])
+            if key is None:
+                continue
+            bucket = buckets[key]
+            bucket["owners"].add(row["owner_hash"])
+            bucket["mentions"] += 1
     groups = []
     for key, bucket in buckets.items():
         owners = len(bucket["owners"])
@@ -142,11 +154,34 @@ def report(journal) -> dict:
             "mentions": bucket["mentions"],
             "constraints": constraints,
         })
-    groups.sort(key=lambda item: (
-        -item["owners"], -item["mentions"], item["family"],
-        item["constraints"].get("quantity") or 0, item["label"],
-    ))
-    return {"groups": groups}
+    del buckets
+    groups.sort(key=_order)
+    total = len(groups)
+    return {
+        "groups": groups[offset:offset + limit],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    }
+
+
+def _order(item):
+    constraints = item["constraints"]
+    budget = constraints.get("budget") or {}
+    quantity = constraints["quantity"] if "quantity" in constraints else -1
+    amount = Decimal(budget["amount"]) if budget.get("amount") else Decimal(-1)
+    return (
+        -item["owners"],
+        -item["mentions"],
+        item["family"],
+        constraints.get("unit") or "",
+        quantity,
+        constraints.get("license") or "",
+        constraints.get("platform") or "",
+        constraints.get("edition") or "",
+        budget.get("currency") or "",
+        amount,
+    )
 
 
 def _signature(question):
