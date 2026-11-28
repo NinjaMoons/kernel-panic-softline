@@ -586,8 +586,9 @@ def _fit_clarification():
             "offers": [], "sources": []}
 
 
-def _fit_scope(catalog, message):
-    if not _FIT_ASK.search(message) or not _FIT_DOMAIN.search(message) or not hasattr(catalog, "exact_identifier"):
+def _fit_scope(catalog, message, *, allow_statement=False):
+    asks_fit = _FIT_ASK.search(message) or (allow_statement and re.search(r"\b(?:нужен|нужна|нужно|нужны|требуется)\b", message))
+    if not asks_fit or not _FIT_DOMAIN.search(message) or not hasattr(catalog, "exact_identifier"):
         return None
     vendor = list(_VENDOR_CODE.finditer(message))
     references = [m for m in SKU_REFERENCE.finditer(message) if not any(v.start() <= m.start() < v.end() for v in vendor)]
@@ -636,6 +637,17 @@ def _fit_scope(catalog, message):
         if FACT_QUESTION.search(message) or _exact_sku_platform_ask(message):
             return None
     return _FitScope(row, needs, remaining)
+
+
+def explicit_fit_selection(evidence, message):
+    """A lookup miss may be repaired only for one exact item and fully parsed current requirements."""
+    from backend.intent import fold
+
+    scope = _fit_scope(evidence.catalog, fold(message), allow_statement=True)
+    if (isinstance(scope, _FitScope) and not scope.remaining and scope.needs == evidence.requirements
+            and _safe_row(scope.row, evidence.revision, evidence.allowed_ids)):
+        return scope.row["offer_id"]
+    return None
 
 
 def direct_mismatch_sources(evidence, message, checked, *, selected=None):

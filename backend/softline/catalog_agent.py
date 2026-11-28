@@ -222,7 +222,7 @@ def _handoff_question_labels(conditions):
     return labels
 
 
-def _amended_fit(evidence, sku, needs, assessments):
+def _selected_fit(evidence, sku, needs, assessments, *, amended):
     """Re-evaluate just the selected row; no previous facts or customer text supply evidence."""
     ref = "catalog:" + sku
     if not assessments.get(ref) or assessments[ref].get("status") != "checked":
@@ -234,7 +234,11 @@ def _amended_fit(evidence, sku, needs, assessments):
     if current.get("status") != "checked":
         return None
     sources = evidence.condition_sources(ref, current)
-    return _render_checked_fit(sku, needs, current, sources, amended=True)
+    if evidence.check(ref) != current:
+        return None
+    result = _render_checked_fit(sku, needs, current, sources, amended=amended)
+    result["state"].update(candidate_ids=[sku], selected_offer_id=sku)
+    return result
 
 
 def _render_checked_fit(sku, needs, current, sources, *, amended):
@@ -254,8 +258,7 @@ def _render_checked_fit(sku, needs, current, sources, *, amended):
     unknown = [labels.get(c["key"], c["key"]) for c in current["conditions"] if c["status"] == "unknown"]
     if unknown:
         lines.append("Передаю менеджеру условия, для которых в карточке недостаточно сведений.")
-    state = _state({"candidate_ids": [sku], "selected_offer_id": sku} if amended else None)
-    result = _result("\n".join(lines), state, "A", "unknown" if unknown else "answered")
+    result = _result("\n".join(lines), _state(None), "A", "unknown" if unknown else "answered")
     result.update(assessment=current, sources=sources, agent_requirements=needs)
     if unknown:
         result.update(escalate=True, manager_offer_ids=[sku], manager_question=[{"offer_id": sku, "fields": unknown}])
@@ -488,7 +491,7 @@ class CatalogAgent:
 
     def run(self, catalog, message, previous, selected_offer_id, *, quote_enabled=False, check_active=None,
             billing_operation=None, report_tool=None):
-        from .agent_evidence import EvidenceTools, direct_mismatch_sources
+        from .agent_evidence import EvidenceTools, direct_mismatch_sources, explicit_fit_selection
         from .journal import _tool_observation
 
         local = getattr(self.provider, "profile", "") == "ollama"
@@ -655,7 +658,7 @@ class CatalogAgent:
                                   and assessments.get(ref, {}).get("status") == "checked"
                                   and evidence.verified(ref, answer.field, answer.value)
                                   and (answer.action == "fact" or assessments[ref]["verdict"] == "supported"))
-                        result = _amended_fit(evidence, amended, needs, assessments)
+                        result = _selected_fit(evidence, amended, needs, assessments, amended=True)
                         if result is None:
                             result = _result("Не удалось проверить выбранную позицию в актуальном каталоге. "
                                              "Передаю вопрос менеджеру.", _state(None), "A", "unknown")
@@ -671,6 +674,15 @@ class CatalogAgent:
                         else:
                             trace["model_status"] = "unverified_plan"
                         return result, trace
+                    if (needs and not selected_offer_id and not pending_quote and not drafts and not evidence.rows
+                            and (answer.action == "clarify" or (answer.action == "handoff" and handoff))
+                            and any(obs["name"] == "search" and obs["status"] == "no_relevant_results"
+                                    for obs in trace["tool_observations"])):
+                        named = explicit_fit_selection(evidence, message)
+                        if named and (result := _selected_fit(evidence, named, needs, {}, amended=False)):
+                            trace.update(model_status="unverified_plan", server_checked=True)
+                            trace["tool_observations"].append(_tool_observation("check", "server_check", result["assessment"]))
+                            return result, trace
                     if answer.action == "handoff" and handoff and needs and len(evidence.rows) == len(assessments) == 1:
                         ref, previous_check = next(iter(assessments.items()))
                         row = evidence.rows.get(ref)
