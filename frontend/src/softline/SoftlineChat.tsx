@@ -310,6 +310,9 @@ function AnswerOrigin({ response }: { response: Consultation }) {
     return <p className="muted">Ответ подготовлен по локальным данным в резервном режиме.</p>;
   }
   if (!response.sources?.some(source => source.revision && sourceUrl(source.url))) return null;
+  if (info.mode === 'catalog_verified_fact') {
+    return <p className="muted">Значение взято из актуальной карточки каталога.</p>;
+  }
   if (info.mode === 'reviewed_memory' || info.mode === 'reviewed_knowledge') {
     return <p className="muted">Использованы сведения, подтверждённые менеджером.</p>;
   }

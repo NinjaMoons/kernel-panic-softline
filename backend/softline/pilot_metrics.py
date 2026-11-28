@@ -5,7 +5,7 @@ from .journal import _cost
 
 
 _MODES = {
-    "catalog_rules": "catalog", "question_hint": "catalog",
+    "catalog_rules": "catalog", "catalog_verified_fact": "catalog", "question_hint": "catalog",
     "api_agent": "cloud_model", "open_weight_agent": "local_model", "local_model": "local_model",
     "reviewed_memory": "reviewed", "reviewed_knowledge": "reviewed",
     "model_fallback": "fallback", "api_degraded": "fallback", "open_weight_degraded": "fallback",

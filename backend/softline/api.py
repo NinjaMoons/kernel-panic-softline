@@ -154,6 +154,7 @@ def contest_profile(root: Path):
     knowledge_enabled = os.getenv("IK5_SOFTLINE_KNOWLEDGE", "0") == "1"
     memory_enabled = os.getenv("IK5_SOFTLINE_SESSION_MEMORY", "0") == "1"
     reviewed_memory = os.getenv("IK5_SOFTLINE_REVIEWED_MEMORY", "0") == "1"
+    verified_facts = os.getenv("IK5_SOFTLINE_VERIFIED_CATALOG_FACT", "0") == "1"
     if reviewed_memory and not (knowledge_enabled and memory_enabled):
         raise ValueError("Reviewed catalog memory requires the knowledge registry and session memory")
     continuation_enabled = os.getenv("IK5_SOFTLINE_SESSION_CONTINUATION", "0") == "1"
@@ -364,6 +365,8 @@ def contest_profile(root: Path):
             features["session_memory"] = True
         if reviewed_memory:
             features["reviewed_memory"] = True
+        if verified_facts:
+            features["verified_catalog_fact"] = True
         if worker_seconds:
             features["session_memory_worker"] = True
         if continuation_enabled:
@@ -388,7 +391,7 @@ def contest_profile(root: Path):
         measured = None
         result = None
         planning = {}
-        memory_answer = False
+        catalog_mode = None
         if reviewed_memory and selected is None and not (previous or {}).get("agent_requirements"):
             from .feedback import REVIEW_TTL
             measured = TimedCatalog(catalog())
@@ -396,7 +399,14 @@ def contest_profile(root: Path):
             if result:
                 sku = result["sources"][0]["offer_id"]
                 result["state"] = _state({"candidate_ids": [sku], "selected_offer_id": sku})
-                memory_answer = True
+                catalog_mode = "reviewed_memory"
+        if verified_facts and result is None and selected is None and not (previous or {}).get("agent_requirements"):
+            from .verified_catalog_fact import verified_catalog_fact
+            measured = measured or TimedCatalog(catalog())
+            result = verified_catalog_fact(measured, body.message)
+            if result is not None:
+                catalog_mode = "catalog_verified_fact"
+                planning["model_applied"] = False
         if agent is not None and result is None:
             measured = TimedCatalog(catalog())
             try:
@@ -413,7 +423,7 @@ def contest_profile(root: Path):
                 planning = {"mode": "open_weight_degraded" if local else "api_degraded",
                             "model_status": "failed", "model_applied": False, "model_calls": None,
                             "input_tokens": None, "output_tokens": None, "provider_cost_usd": "0" if local else None}
-        mode = "reviewed_memory" if memory_answer else "api_agent" if result is not None else "catalog_rules"
+        mode = catalog_mode or ("api_agent" if result is not None else "catalog_rules")
         knowledge_lookup = False
         if result is None:
             needs = agent_requirements(body.message, previous)
