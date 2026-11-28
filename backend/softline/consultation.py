@@ -9,7 +9,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-from . import backup_scope, discovery_goals, family_choice, file_history, license_devices, mail_scope, pdf_scope, photo_editing
+from . import backup_scope, discovery_goals, family_choice, file_history, functional_discovery
+from . import license_devices, mail_scope, pdf_scope, photo_editing
 from .accounting_family import AccountingRequest, accounting_request, matches_primary
 from .budget import BUDGET, budget_amount, unresolved_price_cap
 from .commercial import after_sale_decision, card_attribute, commercial_policy
@@ -2108,6 +2109,14 @@ def consult(
                 return _goal_priority(current, pending)
     result = _consult_single(catalog, message, current, selected_offer_id=selected_offer_id,
                              product_hint=product_hint, discovery_hint=discovery_hint, confirmed_name=confirmed_name)
+    if (result["path"] == "B" and result["status"] in {"unknown", "clarify"} and not result["offers"]
+            and not (selected_offer_id or product_hint or discovery_hint or pending or result.get("documentation")
+                     or requires_exact_item(text))):
+        if choice := functional_discovery.discovery(catalog, text, current):
+            next_state = _state({"path": "B", "requirements": choice.requirements,
+                                 "clarification": "scope" if choice.status == "clarify" else "",
+                                 "candidate_ids": [row["offer_id"] for row in choice.rows]})
+            result = _result(choice.answer, next_state, "B", choice.status, choice.rows)
     if ((result["path"], result["status"]) == ("A", "clarify") and not result["offers"]
             and not (selected_offer_id or product_hint or discovery_hint)
             and (explicit := _explicit_fact_reference(catalog, message))):
