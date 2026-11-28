@@ -192,6 +192,25 @@ def turn(catalog, text, current, *, named_spans, render, limit):
         return None
     if len(rows) < 3 or not _same_group(rows, name):
         return None
+    if names and known and (variants := getattr(catalog, "variants", None)):
+        # A ranked first page is not the source family's full set of editions.
+        # Keep its order, then examine up to 50 source-group siblings for a confirmed fit.
+        seed = rows[0]
+        words = re.findall(r"\w+", name)
+        pool = {row["offer_id"]: row for row in rows}
+        for row in variants(seed["offer_id"], limit=50):
+            if (row.get("group_id") == seed["group_id"] and row.get("source_revision") == seed["source_revision"]
+                    and title_has_name(row, words) and build_anchor(row, "/name")):
+                pool.setdefault(row["offer_id"], row)
+        confirmed = []
+        for row in pool.values():
+            facts = _options(row)
+            if all(facts[key] and _fold(facts[key]) == value for key, value in known.items()):
+                confirmed.append(row)
+                if len(confirmed) == limit:
+                    break
+        if confirmed:
+            rows = confirmed
     rows = rows[:limit]
     facts = [_options(row) for row in rows]
     state = {} if names else dict(current)
