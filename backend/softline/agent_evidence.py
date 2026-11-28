@@ -586,7 +586,7 @@ def _fit_clarification():
             "offers": [], "sources": []}
 
 
-def _fit_scope(catalog, message, *, allow_statement=False):
+def _fit_scope(catalog, message, *, allow_statement=False, store_id_only=False):
     asks_fit = _FIT_ASK.search(message) or (allow_statement and re.search(r"\b(?:нужен|нужна|нужно|нужны|требуется)\b", message))
     if not asks_fit or not _FIT_DOMAIN.search(message) or not hasattr(catalog, "exact_identifier"):
         return None
@@ -617,7 +617,8 @@ def _fit_scope(catalog, message, *, allow_statement=False):
     if re.search(r"\b(?:или|либо|кроме|вместо)\b", rest):
         return {**clarification, "answer": "Какие условия должны выполняться одновременно для этой позиции?"}
     sku = (ref_match[1] if ref_match.lastindex else ref_match[0]).rstrip(".")
-    row = _exact_offer(catalog, sku, "vendor_code" if vendor else None)
+    namespace = "vendor_code" if vendor else "offer_id" if store_id_only else None
+    row = _exact_offer(catalog, sku, namespace)
     if row is None:
         return clarification
     from .agent_requirements import _COUNT as COUNT_REQUEST, _TERM as TERM_REQUEST
@@ -673,9 +674,9 @@ def direct_mismatch_sources(evidence, message, checked, *, selected=None):
     return sources
 
 
-def exact_fit_answer(catalog, message):
+def exact_fit_answer(catalog, message, *, store_id_only=False):
     """Check only the stated SKU and distinguish unchecked conditions from incompatibility."""
-    scope = _fit_scope(catalog, message)
+    scope = _fit_scope(catalog, message, store_id_only=store_id_only)
     if not isinstance(scope, _FitScope):
         return scope
     row, needs, remaining = scope

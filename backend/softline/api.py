@@ -561,7 +561,11 @@ def contest_profile(root: Path):
                 mode = "reviewed_knowledge"
             else:
                 measured = measured or TimedCatalog(catalog())
-                result = consult(measured, body.message, state, selected_offer_id=selected)
+                from .manufacturer_code import owner_fit_choice
+                result, state = owner_fit_choice(measured, journal, owner_session, state, body.message,
+                                                 selected, body.expected_event_id)
+                if result is None:
+                    result = consult(measured, body.message, state, selected_offer_id=selected)
                 hint_lookup = published_hints.get() if published_hints is not None else None
                 if hint_lookup and (enriched := hint_lookup.answer(measured, body.message, result)):
                     result, mode = enriched, "question_hint"
