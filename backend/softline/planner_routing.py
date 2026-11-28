@@ -1,10 +1,32 @@
 """Select the loopback structured planner only after a hosted egress refusal before inference."""
 from hashlib import sha256
+import json
+
+from .enrichment_contract import content_digest
 
 
 def policy_stamp(agent):
     """A receipt is reusable by this hosted profile only under the same outbound policy."""
-    return sha256((agent.provider_name + "\n" + agent.policy.model_dump_json()).encode()).hexdigest()
+    policy = agent.policy
+    scope = {"provider": agent.provider_name, "revision": policy.revision,
+             "question_hashes": sorted(set(policy.question_hashes)), "offer_ids": sorted(set(policy.offer_ids)),
+             "fields": sorted(set(policy.fields))}
+    return sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def exportable_fact(policy, message, revision, result):
+    """A locally revalidated single card can seed a later hosted turn only if it was in export scope."""
+    sources = result.get("sources") or []
+    if result.get("status") != "answered" or len(sources) != 1 or not policy.approves(message, revision):
+        return False
+    source = sources[0]
+    sku = source.get("offer_id")
+    value = source.get("value")
+    state = result.get("state") or {}
+    return (sku in policy.offer_ids and source.get("locator") in policy.fields and source.get("revision") == revision
+            and isinstance(value, str) and content_digest(value) == source.get("content_sha256")
+            and state.get("candidate_ids") == [sku]
+            and state.get("selected_offer_id") == sku)
 
 
 def cloud_history(previous, stamp):
